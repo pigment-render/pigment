@@ -5,6 +5,8 @@
 #![deny(unsafe_code)]
 
 pub mod blur;
+pub mod builder;
+pub mod cmd;
 pub mod encode;
 pub mod rng;
 #[allow(unsafe_code)]
