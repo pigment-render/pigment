@@ -1,0 +1,4 @@
+{
+  "extends": "../../packages/render/tsconfig.json",
+  "include": ["*.ts"]
+}

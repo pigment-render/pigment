@@ -1,0 +1,14 @@
+{
+  "name": "@pigment/render",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pigment: a fast renderer for generated images. Draw through one Canvas contract, get SVG or PNG.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p . && tsc --noEmit -p ../../docs/contract-check"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}
