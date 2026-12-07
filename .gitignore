@@ -2,3 +2,5 @@ target/
 node_modules/
 pkg/
 bench/out/
+packages/render/wasm/web/
+packages/render/wasm/node/

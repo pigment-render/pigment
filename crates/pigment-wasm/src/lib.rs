@@ -1,0 +1,98 @@
+//! WebAssembly binding for pigment-render.
+//!
+//! Externals cross the boundary in a flat form (no js-sys): one `Uint8Array` of every slot's
+//! premultiplied RGBA bytes back to back, and one `Uint32Array` of `[x, y, w, h]` per slot. The
+//! JS wrapper `packages/render/wasm/externals.mjs` turns `{ rgba, x, y, w, h }[]` into that form.
+//! Slot `n` is entry `n`. Errors throw a JS `Error` carrying the Rust error text.
+
+use pigment_render::encode::{EncodeMode, encode_png};
+use pigment_render::{External, Image, Quality};
+use wasm_bindgen::prelude::*;
+
+fn parse_externals<'a>(rgba: &'a [u8], meta: &[u32]) -> Result<Vec<External<'a>>, JsError> {
+    if !meta.len().is_multiple_of(4) {
+        return Err(JsError::new(
+            "external metadata must be [x, y, w, h] per slot",
+        ));
+    }
+    let mut out = Vec::with_capacity(meta.len() / 4);
+    let mut at = 0usize;
+    let (slots, _) = meta.as_chunks::<4>();
+    for m in slots {
+        let len = (m[2] as usize)
+            .checked_mul(m[3] as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| JsError::new("external size overflows"))?;
+        let end = at
+            .checked_add(len)
+            .filter(|&e| e <= rgba.len())
+            .ok_or_else(|| JsError::new("external pixels are shorter than their bounds"))?;
+        out.push(External {
+            rgba: &rgba[at..end],
+            bounds: (m[0], m[1], m[2], m[3]),
+        });
+        at = end;
+    }
+    Ok(out)
+}
+
+fn draw(cmds: &[u8], exact: bool, ext_rgba: &[u8], ext_meta: &[u32]) -> Result<Image, JsError> {
+    let externals = parse_externals(ext_rgba, ext_meta)?;
+    let quality = if exact { Quality::Exact } else { Quality::Fast };
+    pigment_render::render(cmds, quality, &externals).map_err(|e| JsError::new(&e.to_string()))
+}
+
+fn mode(encode: &str) -> Result<EncodeMode, JsError> {
+    match encode {
+        "small" => Ok(EncodeMode::Small),
+        "speed" => Ok(EncodeMode::Speed),
+        other => Err(JsError::new(&format!(
+            "encode must be \"small\" or \"speed\", got \"{other}\""
+        ))),
+    }
+}
+
+/// Renders a command buffer to premultiplied RGBA8 pixels.
+#[wasm_bindgen(js_name = renderFlat)]
+pub fn render_flat(
+    cmds: &[u8],
+    exact: bool,
+    ext_rgba: &[u8],
+    ext_meta: &[u32],
+) -> Result<Vec<u8>, JsError> {
+    Ok(draw(cmds, exact, ext_rgba, ext_meta)?.rgba)
+}
+
+/// Renders a command buffer straight to PNG bytes.
+#[wasm_bindgen(js_name = renderPngFlat)]
+pub fn render_png_flat(
+    cmds: &[u8],
+    exact: bool,
+    ext_rgba: &[u8],
+    ext_meta: &[u32],
+    encode: &str,
+    alpha: bool,
+) -> Result<Vec<u8>, JsError> {
+    let mode = mode(encode)?;
+    let img = draw(cmds, exact, ext_rgba, ext_meta)?;
+    Ok(encode_png(&img.rgba, img.width, img.height, alpha, mode))
+}
+
+/// Encodes premultiplied RGBA8 pixels as PNG.
+#[wasm_bindgen(js_name = encodePng)]
+pub fn encode_png_js(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    alpha: bool,
+    encode: &str,
+) -> Result<Vec<u8>, JsError> {
+    let mode = mode(encode)?;
+    let want = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if want != Some(rgba.len()) {
+        return Err(JsError::new("rgba buffer is not width * height * 4 bytes"));
+    }
+    Ok(encode_png(rgba, width, height, alpha, mode))
+}
