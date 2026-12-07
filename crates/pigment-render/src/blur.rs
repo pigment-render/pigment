@@ -113,6 +113,39 @@ pub fn box_blur(buf: &mut [f32], w: usize, h: usize, sigma: f32, tmp: &mut Vec<f
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// IIR blur attribution.
+//
+// The recursive (IIR) Gaussian below follows resvg's `filter/iir_blur.rs`
+// (https://github.com/linebender/resvg, Copyright 2020 the Resvg Authors, licensed Apache-2.0 OR
+// MIT), which is in turn based on Pascal Getreuer's gaussianiir
+// (http://www.getreuer.info/home/gaussianiir), an implementation of the method of Alvarez and
+// Mazorra, "Signal and Image Restoration using Shock Filters and Anisotropic Diffusion,"
+// SIAM J. on Numerical Analysis, vol. 31, no. 2, pp. 590-605, 1994. gaussianiir is distributed
+// under the Simplified BSD License, reproduced here as it requires:
+//
+// Copyright (c) 2011, Pascal Getreuer
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without modification, are permitted
+// provided that the following conditions are met:
+//
+// * Redistributions of source code must retain the above copyright notice, this list of
+//   conditions and the following disclaimer.
+// * Redistributions in binary form must reproduce the above copyright notice, this list of
+//   conditions and the following disclaimer in the documentation and/or other materials provided
+//   with the distribution.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
+// IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+// FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+// WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY
+// WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+// ---------------------------------------------------------------------------------------------
+
 /// Number of causal/anti-causal filter pairs per axis in [`iir`].
 const IIR_STEPS: i32 = 4;
 
