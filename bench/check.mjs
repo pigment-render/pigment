@@ -1,7 +1,7 @@
 // The benchmark's pass rule. Every engine needs fidelity numbers; Pigment must meet the full bar.
 export const BAR = { psnr: 45, within2: 0.95, within4: 0.995, maxErr: 16 };
 
-export const meetsBar = (f) => f.psnr >= BAR.psnr && f.within2 >= BAR.within2 && f.within4 >= BAR.within4 && f.maxErr <= BAR.maxErr;
+export const meetsBar = (f) => !!f && f.psnr >= BAR.psnr && f.within2 >= BAR.within2 && f.within4 >= BAR.within4 && f.maxErr <= BAR.maxErr;
 
 const isNum = (v) => typeof v === "number" && !Number.isNaN(v);
 export const hasFidelity = (f) => !!f && [f.psnr, f.within2, f.within4, f.maxErr].every(isNum);
