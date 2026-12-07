@@ -20,12 +20,15 @@
 //!   2 pixels (resvg's rule) or by the blur's reach. resvg never clips a group's content where it
 //!   crosses the canvas edge, and tiny-skia antialiases a path clipped at a pixmap edge
 //!   differently from an unclipped one, so a layer the size of the canvas would not match resvg.
-//!   Layers are clipped to the canvas grown by 2 canvas sizes each side (resvg's limit), or by the
-//!   blur's reach for groups with effects.
+//!   Every layer (plain or with effects) is clipped to the canvas grown by 2 canvas sizes each
+//!   side, resvg's limit. When that box would push live layer memory past the budget, the layer
+//!   is cut to the canvas grown by 64 pixels plus the blur's reach instead (it can then differ
+//!   from resvg on curves crossing the canvas edge).
 //! - The mask is luminance x alpha (`crate::layer::mask`), drawn at full resolution into a layer
 //!   of the same box. It is not clipped to the canvas.
 //! - Layer buffers come from a pool and are reused; at most [`crate::layer::MAX_LIVE_BYTES`] are
-//!   alive at once, past which the render fails with [`Error::Size`].
+//!   alive at once (blur scratch included); past it a layer falls back to the smaller box above,
+//!   and only if that does not fit either does the render fail with [`Error::Size`].
 //!
 //! # Externals
 //!
@@ -253,6 +256,10 @@ fn group(
     let Some(b) = layer_bounds(opts, children, user, ctx) else {
         return Ok(());
     };
+    let b = match fit_budget(b, opts, mask.is_some(), ctx, pool) {
+        Some(b) => b,
+        None => return Ok(()),
+    };
     let (w, h) = ((b.x1 - b.x0) as u32, (b.y1 - b.y0) as u32);
     let mut pm = pool.pixmap(w, h)?;
     let mut lt = Target {
@@ -262,7 +269,7 @@ fn group(
     };
     draw_ops(children, &mut lt, inner, ctx, pool)?;
     // The effect step. Task 6 adds Fast (coarse grid) here.
-    layer::effects(&mut pm, opts, pool);
+    layer::effects(&mut pm, opts, pool)?;
     if let Some(mask_ops) = mask {
         let mut mpm = pool.pixmap(w, h)?;
         let mut mt = Target {
@@ -295,30 +302,22 @@ fn layer_bounds(
     ctx: &Ctx,
 ) -> Option<Bounds> {
     let (w, h) = (i64::from(ctx.width), i64::from(ctx.height));
-    let canvas = Bounds {
-        x0: 0,
-        y0: 0,
-        x1: w,
-        y1: h,
-    };
     let effects = layer::has_effects(opts);
     let margin = i64::from(layer::effect_margin(opts));
-    // resvg's limit for any layer: the canvas grown by twice its size each side.
-    let limit = if effects {
-        canvas.grow(margin)
-    } else {
-        Bounds {
-            x0: -2 * w,
-            y0: -2 * h,
-            x1: 3 * w,
-            y1: 3 * h,
-        }
+    // resvg's limit for any layer, plain or filtered: the canvas grown by twice its size each
+    // side. A smaller limit would cut content crossing the canvas edge, and tiny-skia's edge
+    // clipper changes cut curves even inside the canvas.
+    let limit = Bounds {
+        x0: -2 * w,
+        y0: -2 * h,
+        x1: 3 * w,
+        y1: 3 * h,
     };
     let b = match opts.region {
         Some(r) => region_bounds(r, user)?,
         None => {
             let r = content_bounds(children, child_transform(opts, user), ctx)?;
-            let pad = if effects { margin } else { 2 };
+            let pad = if effects { margin.max(2) } else { 2 };
             // resvg: floor the origin, ceil the size, then pad.
             let (x0, y0) = (px(r.x().floor()), px(r.y().floor()));
             Bounds {
@@ -330,6 +329,42 @@ fn layer_bounds(
         }
     };
     b.intersect(limit)
+}
+
+/// How far past the canvas a layer reaches when its resvg-sized box does not fit the budget.
+const FALLBACK_MARGIN: i64 = 64;
+
+/// `b`, or, when the layer (with its mask layer and blur scratch) would push live layer bytes past
+/// [`layer::MAX_LIVE_BYTES`], `b` cut to the canvas grown by [`FALLBACK_MARGIN`] plus the blur's
+/// reach. The cut layer can differ from resvg on curves crossing the canvas edge (tiny-skia
+/// clips them), which is better than failing. `None` when the cut box is empty.
+fn fit_budget(b: Bounds, opts: &GroupOpts, masked: bool, ctx: &Ctx, pool: &Pool) -> Option<Bounds> {
+    let need = |b: Bounds| {
+        let (w, h) = ((b.x1 - b.x0) as usize, (b.y1 - b.y0) as usize);
+        let px = w.saturating_mul(h);
+        let layers = px
+            .saturating_mul(4)
+            .saturating_mul(if masked { 2 } else { 1 });
+        // The mask's luminance plane.
+        let lum = if masked { px } else { 0 };
+        let blur = if opts.blur > 0.0 {
+            layer::blur_scratch_bytes(w, h, opts.blur)
+        } else {
+            0
+        };
+        layers.saturating_add(lum).saturating_add(blur)
+    };
+    if pool.fits(need(b)) {
+        return Some(b);
+    }
+    let canvas = Bounds {
+        x0: 0,
+        y0: 0,
+        x1: i64::from(ctx.width),
+        y1: i64::from(ctx.height),
+    };
+    let reach = FALLBACK_MARGIN + i64::from(layer::effect_margin(opts));
+    b.intersect(canvas.grow(reach))
 }
 
 /// The pixel box of a region under `user`: resvg's rounding of a filter region (floor the

@@ -116,15 +116,22 @@ pub fn box_blur(buf: &mut [f32], w: usize, h: usize, sigma: f32, tmp: &mut Vec<f
 /// [`box_blur`] on 8-bit values (0..=255 held in f32), rounding to whole numbers after every
 /// pass, ties to even, as resvg's RGBA8 box blur does. Used where a layer must match resvg's
 /// 8-bit filter pipeline.
-pub fn box_blur_8bit(buf: &mut [f32], w: usize, h: usize, sigma: f32, tmp: &mut Vec<f32>) {
+/// `tmp` must hold `w * h` values and `acc` `w` (the caller allocates them, so it can account for
+/// the memory).
+pub fn box_blur_8bit(
+    buf: &mut [f32],
+    w: usize,
+    h: usize,
+    sigma: f32,
+    tmp: &mut [f32],
+    acc: &mut [f32],
+) {
     let radii = box_radii(sigma);
-    tmp.resize(w * h, 0.0);
-    let mut acc = vec![0f32; w];
     for &r in &radii {
         if r == 0 {
             continue;
         }
-        vert(buf, tmp, w, h, r, &mut acc);
+        vert(buf, tmp, w, h, r, acc);
         tmp.iter_mut().for_each(|v| *v = v.round_ties_even());
         horz(tmp, buf, w, h, r);
         buf.iter_mut().for_each(|v| *v = v.round_ties_even());
@@ -216,4 +223,42 @@ pub fn iir(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
     for v in buf.iter_mut() {
         *v *= gain;
     }
+}
+
+/// resvg's IIR blur for one channel, in its exact arithmetic: `buf` holds the channel as
+/// `value / 255` in f64, rows are filtered (`IIR_STEPS` rightward then leftward passes each),
+/// then columns, then one gain `(nu / lambda)^(2 * steps)` for both axes together. The caller
+/// truncates `value * 255` back to 8 bits, as resvg does. A sigma below [`MIN_SIGMA`] leaves
+/// `buf` unchanged.
+pub fn iir_8bit(buf: &mut [f64], w: usize, h: usize, sigma: f32) {
+    if sigma < MIN_SIGMA || w == 0 || h == 0 {
+        return;
+    }
+    let buf = &mut buf[..w * h];
+    let sigma = f64::from(sigma);
+    let steps = IIR_STEPS as usize;
+    let lambda = (sigma * sigma) / (2.0 * steps as f64);
+    let dnu = (1.0 + 2.0 * lambda - (1.0 + 4.0 * lambda).sqrt()) / (2.0 * lambda);
+    for row in buf.chunks_exact_mut(w) {
+        for _ in 0..steps {
+            for x in 1..w {
+                row[x] += dnu * row[x - 1];
+            }
+            for x in (1..w).rev() {
+                row[x - 1] += dnu * row[x];
+            }
+        }
+    }
+    for x in 0..w {
+        for _ in 0..steps {
+            for y in 1..h {
+                buf[y * w + x] += dnu * buf[(y - 1) * w + x];
+            }
+            for y in (1..h).rev() {
+                buf[(y - 1) * w + x] += dnu * buf[y * w + x];
+            }
+        }
+    }
+    let post_scale = ((dnu * dnu).sqrt() / (lambda * lambda).sqrt()).powi(2 * steps as i32);
+    buf.iter_mut().for_each(|v| *v *= post_scale);
 }

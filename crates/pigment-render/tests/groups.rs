@@ -900,3 +900,171 @@ fn external_not_premultiplied_is_clamped() {
     assert_eq!(pixel(&img, 1, 1), [100, 40, 0, 100]);
     assert_eq!(pixel(&img, 0, 0), [0, 0, 0, 0]);
 }
+
+/// Swap red and blue: a pointwise effect with no reach.
+const SWAP: [f32; 20] = [
+    0.0, 0.0, 1.0, 0.0, 0.0, //
+    0.0, 1.0, 0.0, 0.0, 0.0, //
+    1.0, 0.0, 0.0, 0.0, 0.0, //
+    0.0, 0.0, 0.0, 1.0, 0.0,
+];
+
+/// The stroked, rotated ellipse at the origin from Task 4's `transform_rotates`: it crosses the
+/// canvas edge, so tiny-skia's edge clipper would change it if its layer stopped at the canvas.
+fn edge_ellipse(b: &mut SceneBuilder) {
+    b.stroke(
+        Shape::Ellipse {
+            cx: 0.0,
+            cy: 0.0,
+            rx: 14.0,
+            ry: 8.0,
+        },
+        solid(0xdd4411, 1.0),
+        StrokeStyle {
+            width: 3.0,
+            ..StrokeStyle::default()
+        },
+        DrawOpts {
+            opacity: 1.0,
+            transform: Some(rotate(-25.0, 0.0, 0.0).map(|v| v * 1.5)),
+        },
+    );
+}
+
+const EDGE_ELLIPSE_SVG: &str = r##"<ellipse rx="14" ry="8" fill="none" stroke="#dd4411" stroke-width="3" transform="scale(1.5) rotate(-25)"/>"##;
+
+/// A colour matrix alone has no reach, but its layer must still hold content that crosses the
+/// canvas edge, as resvg's filter layer (the region, fitted to -2W..3W) does.
+#[test]
+fn color_matrix_group_across_canvas_edge() {
+    let (w, h) = (112, 96);
+    let mut b = SceneBuilder::new(w, h);
+    b.group(
+        GroupOpts {
+            color_matrix: Some(SWAP),
+            color_space: ColorSpace::Linear,
+            region: Some(region(-60.0, -60.0, 232.0, 216.0)),
+            ..GroupOpts::default()
+        },
+        None,
+        |b| {
+            edge_ellipse(b);
+            b.fill(
+                rect(60.0, 40.0, 30.0, 30.0),
+                solid(0x3366cc, 0.8),
+                DrawOpts::default(),
+            );
+        },
+    );
+    let img = exact(b);
+    let m = SWAP.map(|v| v.to_string()).join(" ");
+    let body = format!(
+        r##"<defs><filter id="f" filterUnits="userSpaceOnUse" x="-60" y="-60" width="232" height="216">
+              <feColorMatrix type="matrix" values="{m}"/></filter></defs>
+            <g filter="url(#f)">{EDGE_ELLIPSE_SVG}<rect x="60" y="40" width="30" height="30" fill="#3366cc" fill-opacity="0.8"/></g>"##
+    );
+    let f = assert_matches_svg(
+        "color_matrix_group_across_canvas_edge",
+        &img,
+        &body,
+        Region::all(w, h),
+    );
+    assert!(f.max_err <= 1, "{f}");
+}
+
+/// Small deviations use resvg's IIR blur; check them inside the canvas and across its edge, in
+/// both colour spaces.
+#[test]
+fn small_sigma_group_blur() {
+    let (w, h) = (96u32, 80u32);
+    for sigma in [1.0f32, 1.5] {
+        for (space, css) in [
+            (ColorSpace::Srgb, "sRGB"),
+            (ColorSpace::Linear, "linearRGB"),
+        ] {
+            for edge in [false, true] {
+                let mut b = SceneBuilder::new(w, h);
+                b.group(
+                    GroupOpts {
+                        blur: sigma,
+                        color_matrix: Some(SWAP),
+                        color_space: space,
+                        region: Some(region(-20.0, -20.0, 136.0, 120.0)),
+                        ..GroupOpts::default()
+                    },
+                    None,
+                    |b| {
+                        if edge {
+                            edge_ellipse(b);
+                        }
+                        b.fill(
+                            rect(40.0, 30.0, 30.0, 26.0),
+                            solid(0x33cc66, 0.9),
+                            DrawOpts::default(),
+                        );
+                        b.fill(
+                            Shape::Ellipse {
+                                cx: 60.0,
+                                cy: 55.0,
+                                rx: 14.0,
+                                ry: 9.0,
+                            },
+                            solid(0xffaa22, 1.0),
+                            DrawOpts::default(),
+                        );
+                    },
+                );
+                let img = exact(b);
+                let m = SWAP.map(|v| v.to_string()).join(" ");
+                let extra = if edge { EDGE_ELLIPSE_SVG } else { "" };
+                let body = format!(
+                    r##"<defs><filter id="f" filterUnits="userSpaceOnUse" x="-20" y="-20" width="136" height="120" color-interpolation-filters="{css}">
+                          <feColorMatrix type="matrix" values="{m}"/><feGaussianBlur stdDeviation="{sigma}"/></filter></defs>
+                        <g filter="url(#f)">{extra}<rect x="40" y="30" width="30" height="26" fill="#33cc66" fill-opacity="0.9"/>
+                          <ellipse cx="60" cy="55" rx="14" ry="9" fill="#ffaa22"/></g>"##
+                );
+                let f = assert_matches_svg(
+                    &format!("small_sigma_group_blur σ{sigma} {css} edge={edge}"),
+                    &img,
+                    &body,
+                    Region::all(w, h),
+                );
+                // The IIR path copies resvg's arithmetic, so only last-bit float noise remains.
+                assert!(f.max_err <= 1, "σ{sigma} {css} edge={edge}: {f}");
+            }
+        }
+    }
+}
+
+/// An overscanned glow at 8K: resvg's layer for it would be about 3W x 3H (1.2 GB), past the
+/// live-layer cap, so the layer falls back to the canvas plus a margin instead of failing.
+#[test]
+fn renders_8k_overscanned_group() {
+    let (w, h) = (7680u32, 4320u32);
+    let (wf, hf) = (w as f32, h as f32);
+    let mut b = SceneBuilder::new(w, h);
+    b.fill(
+        rect(0.0, 0.0, wf, hf),
+        solid(0x000000, 1.0),
+        DrawOpts::default(),
+    );
+    b.group(opacity(0.6), None, |b| {
+        b.fill(
+            Shape::Ellipse {
+                cx: wf / 2.0,
+                cy: hf / 2.0,
+                rx: wf * 1.5,
+                ry: hf * 1.5,
+            },
+            solid(0xffffff, 1.0),
+            DrawOpts::default(),
+        );
+    });
+    let t = Instant::now();
+    let img = exact(b);
+    println!("renders_8k_overscanned_group: {:?}", t.elapsed());
+    for (x, y) in [(0, 0), (w / 2, h / 2), (w - 1, h - 1)] {
+        let p = pixel(&img, x, y);
+        assert!(p[3] == 255 && p[0].abs_diff(153) <= 1, "({x}, {y}) {p:?}");
+    }
+}
