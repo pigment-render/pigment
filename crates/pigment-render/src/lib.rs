@@ -7,8 +7,12 @@
 pub mod blur;
 pub mod builder;
 pub mod cmd;
+mod draw;
 pub mod encode;
+mod render;
 pub mod rng;
 #[allow(unsafe_code)]
 mod simd;
 pub mod turb;
+
+pub use render::{Error, External, Image, Quality, render};
