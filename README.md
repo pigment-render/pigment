@@ -22,14 +22,14 @@ Seedwall's nebula wallpaper, drawn and saved as PNG. Each time is the median of 
 
 | Engine | 1080p | 4K | Looks the same as resvg |
 |---|---|---|---|
-| resvg, native | 536.7 ms | 2444.7 ms | reference |
-| resvg, WebAssembly | 1672.9 ms | 7283.8 ms | reference |
-| **Pigment, WebAssembly, Fast** | **86.2 ms** | **377.5 ms** | yes (52.8 dB, worst pixel 6 off) |
-| Pigment, WebAssembly, Exact | 682.8 ms | 2848.4 ms | yes (61.7 dB, worst pixel 4 off) |
+| resvg, native | 550.5 ms | 2300.6 ms | reference |
+| resvg, WebAssembly | 1690.2 ms | 7130.9 ms | reference |
+| **Pigment, WebAssembly, Fast** | **87.1 ms** | **371.4 ms** | yes (52.9 dB, worst pixel 5 off) |
+| Pigment, WebAssembly, Exact | 694.6 ms | 2837.1 ms | yes (61.7 dB, worst pixel 4 off) |
 
 Fast is about 19x faster than resvg in WebAssembly and about 6x faster than native resvg at 1080p. Exact is the careful reference mode and is slower than native resvg today. Pigment's fastest PNG setting writes larger files (7.6 MB against 2.7 MB at 1080p).
 
-The full results, with every scene, both PNG settings and the known misses, are in [`docs/benchmark.md`](docs/benchmark.md). To run it yourself: `node bench/run.mjs`. Numbers depend on the machine, so rerun before quoting them.
+Every Pigment row meets the quality bar on all five scenes at both sizes. The full results, with every scene and both PNG settings, are in [`docs/benchmark.md`](docs/benchmark.md). To run it yourself: `node bench/run.mjs`. Numbers depend on the machine, so rerun before quoting them.
 
 Stage 1 aims for 5 ms on nebula 1080p in WebAssembly. Work on that has not started yet.
 
