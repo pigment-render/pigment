@@ -542,6 +542,49 @@ fn case_noise_gas(space: ColorSpace) -> Case {
     }
 }
 
+/// nebula's "drift" gas on a phone canvas (Seedwall oled-quote, seed 1, 1179x2556): the
+/// filter region starts at x = 0, the canvas edge, and the blobs run past it, so the region cuts
+/// lit gas at the left edge. Fast was too bright in columns 0 to 3 there (max error 19).
+fn case_noise_cut_left() -> Case {
+    let (w, h) = (180, 420);
+    let mut opts = gas_opts(ColorSpace::Srgb);
+    opts.region = region(0.0, 0.0, 150.0, 380.0);
+    let blobs: Vec<(f32, f32, f32, f32, f32)> = BLOBS
+        .iter()
+        .enumerate()
+        .map(|(i, &(cx, cy, rx, ry, deg))| {
+            (cx - 70.0, cy + 45.0 * i as f32, rx * 1.4, ry * 1.4, deg)
+        })
+        .collect();
+    let mut svg = format!(
+        "{}<defs>{}{BLOB_GRADIENT}</defs>",
+        bg_svg(w, h),
+        noise_filter_svg(&opts)
+    );
+    svg.push_str(r#"<g filter="url(#gas)">"#);
+    for &(cx, cy, rx, ry, deg) in &blobs {
+        svg.push_str(&format!(
+            r#"<ellipse cx="{cx}" cy="{cy}" rx="{rx}" ry="{ry}" transform="rotate({deg} {cx} {cy})" fill="url(#blob)"/>"#
+        ));
+    }
+    svg.push_str("</g>");
+    Case {
+        name: "noise_layers_cut_at_left_edge",
+        w,
+        h,
+        view: (0.0, 0.0),
+        build: Box::new(move |b| {
+            background(b, w as f32, h as f32);
+            b.noise_layers(opts.clone(), |b| {
+                for &(cx, cy, rx, ry, deg) in &blobs {
+                    blob(b, cx, cy, rx, ry, deg);
+                }
+            });
+        }),
+        svg,
+    }
+}
+
 fn grain_opts(alpha: f32) -> GrainOpts {
     GrainOpts {
         source: NoiseSource {
@@ -601,6 +644,7 @@ fn all_cases() -> Vec<Case> {
         case_color_matrix(ColorSpace::Linear),
         case_noise_gas(ColorSpace::Srgb),
         case_noise_gas(ColorSpace::Linear),
+        case_noise_cut_left(),
         case_grain(),
     ]
 }
@@ -661,6 +705,25 @@ fn noise_layers_nebula_gas() {
 fn grain_tile_linear_stitched() {
     let f = case_grain().check(Quality::Exact);
     assert!(f.max_err <= 1, "Exact copies resvg's grain tile: {f}");
+}
+
+#[test]
+fn noise_layers_cut_at_left_edge_matches_resvg() {
+    let case = case_noise_cut_left();
+    case.check(Quality::Exact);
+    case.check(Quality::Fast);
+    // The columns at the cut on their own: the bar holds there too.
+    let want = case.reference();
+    let got = case.render(Quality::Fast);
+    let edge = Region {
+        x: 0,
+        y: 0,
+        w: 4,
+        h: case.h,
+    };
+    let f = fidelity(&got.rgba, &want, case.w, edge);
+    println!("fidelity {} Fast (columns 0 to 3): {f}", case.name);
+    assert_bar("left edge columns Fast", &f);
 }
 
 #[test]

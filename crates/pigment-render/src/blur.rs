@@ -113,6 +113,22 @@ pub fn box_blur(buf: &mut [f32], w: usize, h: usize, sigma: f32, tmp: &mut Vec<f
     }
 }
 
+/// The box approximation's passes along one axis applied to a line of `n` ones with zeros past
+/// its ends: how much of a constant survives at each position next to the buffer's edges (1 away
+/// from them). A rectangle's blur is the product of its two axes' profiles.
+pub fn box_profile(n: usize, sigma: f32) -> Vec<f32> {
+    let mut a = vec![1f32; n];
+    let mut b = vec![0f32; n];
+    for &r in &box_radii(sigma) {
+        if r == 0 {
+            continue;
+        }
+        horz(&a, &mut b, n, 1, r);
+        std::mem::swap(&mut a, &mut b);
+    }
+    a
+}
+
 /// [`box_blur`] on 8-bit values (0..=255 held in f32), rounding to whole numbers after every
 /// pass, ties to even, as resvg's RGBA8 box blur does. Used where a layer must match resvg's
 /// 8-bit filter pipeline.

@@ -27,7 +27,9 @@
 //!   (only where the shape shows), the colour matrix and the arithmetic composite per cell, the
 //!   blur on the grid; the merge, the conversion to sRGB and the composite run per output pixel.
 //!   Layers whose step is 1 (blur under 2, resvg's recursive blur, or none) are made as Exact
-//!   makes them (`effects::exact_layers`).
+//!   makes them (`effects::exact_layers`). A layer whose blur reaches content the noise box cuts
+//!   is divided by the box's blurred profile on the grid and multiplied back by it per pixel
+//!   (`normalise_edges`), so resvg's falloff at the cut lands on the right pixels.
 
 use tiny_skia as ts;
 
@@ -324,17 +326,68 @@ fn grid_planes(
 /// (`(w^2 - 1) / 12 / s^2`). Cells partly outside the box are scaled by their share inside it
 /// after each pass (`inside`). When nothing is near enough to the box edge to be cut, the five
 /// passes are folded into one kernel per axis.
+/// Whether the blur of `buf` (on `g`) by `sigma` reaches the layer box's edges: then resvg's
+/// zero padding there shapes the result.
+fn touches(buf: &[f32], g: &Grid, sigma: f32, inside: &Inside) -> bool {
+    reaches_edge(buf, g, &pass_kernels(sigma, g.s), inside)
+}
+
+fn reaches_edge(buf: &[f32], g: &Grid, kernels: &[Vec<f32>], inside: &Inside) -> bool {
+    let w = g.gw;
+    let reach: usize = kernels.iter().map(|k| k.len() / 2).sum::<usize>() + 1;
+    let near = |i: usize, lo: usize, hi: usize| i < lo + reach || i + reach >= hi;
+    buf.iter().enumerate().any(|(k, &v)| {
+        v != 0.0 && (near(k % w, inside.x_lo, inside.x_hi) || near(k / w, inside.y_lo, inside.y_hi))
+    })
+}
+
+/// The planes of a layer blurred (masked, see [`grid_blur`]) over content the box `b` cuts,
+/// divided by the box's own profile on the grid (the same masked passes applied to the cells'
+/// share of the box, per axis), with the cells where that profile is small extrapolated. What
+/// is left is smooth up to the edge and upsamples well; [`merge_onto`] multiplies it back by the
+/// profile per pixel ([`blur::box_profile`]), which carries the steep falloff resvg's zero
+/// padding gives at a cut edge. Cells cannot place that falloff: the grid's own falloff,
+/// interpolated, came out too bright in the first pixels (a cut at x = 0 read 19 levels off).
+fn normalise_edges(
+    planes: &mut [Vec<f32>],
+    g: &Grid,
+    sigma: f32,
+    inside: &Inside,
+    b: Bounds,
+) -> Edge {
+    let kernels = pass_kernels(sigma, g.s);
+    let profile = |share: &[f32]| {
+        let n = share.len();
+        let mut q = share.to_vec();
+        let mut t = vec![0f32; n];
+        for k in &kernels {
+            rows(&q, &mut t, n, k);
+            for ((o, &v), &f) in q.iter_mut().zip(&t).zip(share) {
+                *o = v * f;
+            }
+        }
+        q
+    };
+    let qx = profile(&inside.x);
+    let qy = profile(&inside.y);
+    for p in planes.iter_mut() {
+        extend_edges_by(p, g, &qx, &qy);
+    }
+    Edge {
+        x0: b.x0,
+        y0: b.y0,
+        x: blur::box_profile(b.width() as usize, sigma),
+        y: blur::box_profile(b.height() as usize, sigma),
+    }
+}
+
 fn grid_blur(buf: &mut [f32], g: &Grid, sigma: f32, inside: &Inside, tmp: &mut Vec<f32>) {
     let kernels = pass_kernels(sigma, g.s);
     if kernels.is_empty() {
         return;
     }
     let (w, h) = (g.gw, g.gh);
-    let reach: usize = kernels.iter().map(|k| k.len() / 2).sum::<usize>() + 1;
-    let near = |i: usize, lo: usize, hi: usize| i < lo + reach || i + reach >= hi;
-    let touches = buf.iter().enumerate().any(|(k, &v)| {
-        v != 0.0 && (near(k % w, inside.x_lo, inside.x_hi) || near(k / w, inside.y_lo, inside.y_hi))
-    });
+    let touches = reaches_edge(buf, g, &kernels, inside);
     tmp.clear();
     tmp.resize(w * h, 0.0);
     if !touches {
@@ -367,6 +420,12 @@ fn grid_blur(buf: &mut [f32], g: &Grid, sigma: f32, inside: &Inside, tmp: &mut V
 /// only steer the interpolation; without this it would lean towards the zeros past the edge and
 /// darken the last pixels inside.
 fn extend_edges(buf: &mut [f32], g: &Grid, inside: &Inside) {
+    extend_edges_by(buf, g, &inside.x, &inside.y);
+}
+
+/// [`extend_edges`] with the given weights per column (`wx`) and row (`wy`) in place of the
+/// cells' share of the box.
+fn extend_edges_by(buf: &mut [f32], g: &Grid, wx: &[f32], wy: &[f32]) {
     let (w, h) = (g.gw, g.gh);
     let fix = |line: &mut [f32], share: &[f32]| {
         let valid = |f: f32| f >= MIN_SHARE;
@@ -395,14 +454,14 @@ fn extend_edges(buf: &mut [f32], g: &Grid, inside: &Inside) {
         }
     };
     for row in buf.chunks_exact_mut(w) {
-        fix(row, &inside.x);
+        fix(row, wx);
     }
     let mut col = vec![0f32; h];
     for x in 0..w {
         for (y, c) in col.iter_mut().enumerate() {
             *c = buf[y * w + x];
         }
-        fix(&mut col, &inside.y);
+        fix(&mut col, wy);
         for (y, c) in col.iter().enumerate() {
             buf[y * w + x] = *c;
         }
@@ -600,6 +659,7 @@ pub(crate) fn group_layer(
             grid: g,
             color: Some(c),
             planes,
+            edge: None,
         }];
         merge_onto(tgt, &layers, b, false, opacity);
         return Ok(None);
@@ -610,6 +670,7 @@ pub(crate) fn group_layer(
             grid: g,
             color: flat,
             planes,
+            edge: None,
         }];
         let mut lt = Target {
             pm: pm.as_mut(),
@@ -758,6 +819,19 @@ struct Layer {
     grid: Grid,
     color: Option<[f32; 3]>,
     planes: Vec<Vec<f32>>,
+    /// For a layer blurred over content the box cuts: the planes hold the blur divided by the
+    /// box's own blurred profile (see [`normalise_edges`]), and the upsampled values are
+    /// multiplied back by the per-pixel profiles.
+    edge: Option<Edge>,
+}
+
+/// resvg's zero padding at the layer box's edges, per pixel: how much of a constant survives
+/// the blur at each column (`x`, from the box's left edge) and row (`y`, from its top).
+struct Edge {
+    x0: i64,
+    y0: i64,
+    x: Vec<f32>,
+    y: Vec<f32>,
 }
 
 /// Upsample `layers` (Catmull-Rom), merge them source-over in order, convert to sRGB when `linear`,
@@ -829,6 +903,15 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 for (u, r) in up[li].iter_mut().zip(&rows[li]) {
                     for (o, t) in u[s0..s1].iter_mut().zip(&tx[li][s0..s1]) {
                         *o = t.apply(r);
+                    }
+                }
+                if let Some(e) = &l.edge {
+                    let fy = e.y[(y - e.y0) as usize];
+                    let ex = &e.x[(x_lo + s0 as i64 - e.x0) as usize..][..s1 - s0];
+                    for u in up[li].iter_mut() {
+                        for (o, &fx) in u[s0..s1].iter_mut().zip(ex) {
+                            *o *= fx * fy;
+                        }
                     }
                 }
             }
@@ -1198,6 +1281,7 @@ pub(crate) fn noise_layers(
                 grid: g,
                 color: None,
                 planes,
+                edge: None,
             });
             continue;
         }
@@ -1248,17 +1332,28 @@ pub(crate) fn noise_layers(
             p
         };
         let color = flat.then(|| [m[4], m[9], m[14]].map(trunc8));
+        let mut edge = None;
         if l.blur >= blur::MIN_SIGMA {
             let inside = Inside::new(g, b);
+            let cut = planes
+                .last()
+                .is_some_and(|a| touches(a, g, l.blur, &inside));
             for p in planes.iter_mut() {
                 grid_blur(p, g, l.blur, &inside, &mut tmp);
-                extend_edges(p, g, &inside);
+            }
+            if cut {
+                edge = Some(normalise_edges(&mut planes, g, l.blur, &inside, b));
+            } else {
+                for p in planes.iter_mut() {
+                    extend_edges(p, g, &inside);
+                }
             }
         }
         layers.push(Layer {
             grid: *g,
             color,
             planes,
+            edge,
         });
     }
     merge_onto(
