@@ -153,8 +153,9 @@ Grain's tile size is written as `f32 tile_w`, `f32 tile_h`.
 
 ### Externals
 
-`slot` numbers the externals in call order: 0, 1, 2, and so on. The host supplies one rasterised
-image per slot, in that order. `bounds` are integer device pixels (pixels of the output image,
+`slot` numbers the externals in call order: 0, 1, 2, and so on, counted in byte order across the
+whole buffer (externals inside groups, masks and noise shape bodies included). The decoder rejects
+any other numbering with `slot`. The host supplies one rasterised image per slot, in that order. `bounds` are integer device pixels (pixels of the output image,
 after the crop), stored as `f32`.
 
 ### Defaults the writer fills in
@@ -204,8 +205,11 @@ same structs, so a test can build a scene and compare the decoded tree to a lite
 
 ## Validation
 
-`decode` never panics, never recurses (nesting uses an explicit stack) and never allocates more than
-a small multiple of the input length. Every error is a `DecodeError { offset, reason }`. `offset`
+`decode` never panics, never recurses (nesting uses an explicit stack) and uses memory linear in the
+input length: every count is checked against the bytes left before anything is allocated, a count
+reserves at most 4096 elements up front (`cmd::MAX_PREALLOC`; longer lists grow as their bytes are
+read), and the largest ratio of decoded to encoded size is a path segment (a 1 byte `close`
+becomes a 28 byte `Segment`). Every error is a `DecodeError { offset, reason }`. `offset`
 is the byte where the bad field starts, or where a missing byte should have been, and is never
 past the buffer length.
 
@@ -222,12 +226,25 @@ past the buffer length.
 | `mask` | `has_mask` is 1 and the next byte is not BeginMask |
 | `depth` | a container would open past depth 256 |
 | `source` | a noise layer's source index is not below the op's source count |
+| `slot` | an External slot is not the next in call order (0 for the first External, then 1, 2, ...); offset of the slot field |
 | `bounds` | an External bound is fractional or negative (offset of that field), or `x + w > width` (offset of `w`), or `y + h > height` (offset of `h`) |
 | `trailing` | bytes after the `end` byte |
 
-The decoder checks only the format. Values that are well formed but degenerate (zero size shapes,
-negative radii, zero blur, huge octave counts, a transform together with blur) pass through to the
-renderer, which draws nothing or returns its own error.
+Decoding checks the format only. Values that are well formed but out of range or degenerate pass
+through to the renderer, which handles them:
+
+- Colour channels, opacities and gradient stop offsets are clamped to 0..1 when rendering. Stop
+  offsets are also made non-decreasing (each is at least the one before it), as in SVG.
+- Degenerate geometry draws nothing: a rect with `w` or `h` at most 0, an ellipse with `rx` or
+  `ry` at most 0, a path with no segments or no area, a stroke `width` at most 0, an opacity of 0,
+  a gradient with no stops, and a singular shape or gradient transform. A negative rect `rx`
+  counts as 0.
+- A dash list that is odd repeats once (SVG); one with a negative entry or a zero total strokes
+  solid.
+- A linear gradient with `x1, y1` equal to `x2, y2`, or a radial gradient with `r` at most 0,
+  paints its last stop's colour (SVG).
+- Other degenerate values (zero blur, huge octave counts, a transform together with blur) are the
+  renderer's to handle: it draws nothing or returns its own error.
 
 ## Worked example
 

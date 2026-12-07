@@ -1,10 +1,12 @@
 //! The command buffer: the scene types shared by [`decode`] and [`crate::builder::SceneBuilder`],
 //! and the decoder. The byte layout is specified in `docs/command-buffer.md`; keep the two in step.
 //!
-//! [`decode`] never panics and never allocates more than a small multiple of the input length:
-//! every count is checked against the bytes left before anything is allocated, and nesting is
-//! tracked on an explicit stack capped at [`MAX_DEPTH`], so hostile input cannot exhaust the
-//! native or WASM stack.
+//! [`decode`] never panics and its memory is linear in the input length: every count is checked
+//! against the bytes left before anything is allocated, a count reserves at most
+//! [`MAX_PREALLOC`] elements up front (lists longer than that grow as their bytes are read), and
+//! nesting is tracked on an explicit stack capped at [`MAX_DEPTH`], so hostile input cannot
+//! exhaust the native or WASM stack. The largest ratio of decoded to encoded size is a path
+//! segment: a 1 byte `close` decodes to a 28 byte [`Segment`].
 
 use std::fmt;
 
@@ -326,6 +328,8 @@ pub fn decode(bytes: &[u8]) -> Result<Scene, DecodeError> {
         open: Open::Root,
         ops: Vec::new(),
     }];
+    // External slots must run 0, 1, 2, ... in byte order.
+    let mut next_slot: u64 = 0;
     loop {
         let at = r.p;
         let code = r.u8()?;
@@ -463,7 +467,7 @@ pub fn decode(bytes: &[u8]) -> Result<Scene, DecodeError> {
                     _ => LineJoin::Bevel,
                 };
                 let n = r.count(4)?;
-                let mut dash = Vec::with_capacity(n);
+                let mut dash = Vec::with_capacity(n.min(MAX_PREALLOC));
                 for _ in 0..n {
                     dash.push(r.f32()?);
                 }
@@ -500,7 +504,15 @@ pub fn decode(bytes: &[u8]) -> Result<Scene, DecodeError> {
                 })
             }
             op::EXTERNAL => {
+                let slot_at = r.p;
                 let slot = r.u32()?;
+                if u64::from(slot) != next_slot {
+                    return Err(DecodeError {
+                        offset: slot_at,
+                        reason: "slot",
+                    });
+                }
+                next_slot += 1;
                 let bounds = r.external_bounds(width, height)?;
                 Op::External { slot, bounds }
             }
@@ -711,7 +723,7 @@ impl Reader<'_> {
                     FillRule::NonZero
                 };
                 let n = self.count(1)?;
-                let mut segments = Vec::with_capacity(n);
+                let mut segments = Vec::with_capacity(n.min(MAX_PREALLOC));
                 for _ in 0..n {
                     let at = self.p;
                     segments.push(match self.u8()? {
@@ -756,7 +768,7 @@ impl Reader<'_> {
         };
         let transform = self.opt_matrix()?;
         let n = self.count(20)?;
-        let mut stops = Vec::with_capacity(n);
+        let mut stops = Vec::with_capacity(n.min(MAX_PREALLOC));
         for _ in 0..n {
             stops.push(Stop {
                 offset: self.f32()?,
@@ -851,12 +863,12 @@ impl Reader<'_> {
 
     fn noise_layers_opts(&mut self) -> Result<NoiseLayersOpts, DecodeError> {
         let n = self.count(SOURCE_SIZE)?;
-        let mut sources = Vec::with_capacity(n);
+        let mut sources = Vec::with_capacity(n.min(MAX_PREALLOC));
         for _ in 0..n {
             sources.push(self.noise_source()?);
         }
         let n = self.count(LAYER_SIZE)?;
-        let mut layers = Vec::with_capacity(n);
+        let mut layers = Vec::with_capacity(n.min(MAX_PREALLOC));
         for _ in 0..n {
             let at = self.p;
             let source = self.u32()?;
@@ -919,6 +931,9 @@ impl Reader<'_> {
     }
 }
 
+/// Most elements reserved up front from a count. Longer lists grow as their bytes are read, so a
+/// count can never reserve memory that the bytes behind it do not pay for.
+pub const MAX_PREALLOC: usize = 4096;
 /// Bytes in an encoded [`NoiseSource`].
 const SOURCE_SIZE: usize = 18;
 /// Bytes in an encoded [`NoiseLayer`].

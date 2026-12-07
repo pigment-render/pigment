@@ -1003,6 +1003,63 @@ fn rejects_bad_external_bounds() {
     }
 }
 
+/// External op with a 1 x 1 bound at the origin.
+fn external_op(v: &mut Vec<u8>, slot: u32) {
+    v.push(15);
+    u(v, slot);
+    for x in [0.0, 0.0, 1.0, 1.0] {
+        f(v, x);
+    }
+}
+
+#[test]
+fn rejects_external_slots_out_of_call_order() {
+    // Slots run 0, 1, 2, ... in byte order, nested containers included.
+    let mut ok = header(4, 4);
+    external_op(&mut ok, 0);
+    begin_group(&mut ok, 0);
+    external_op(&mut ok, 1);
+    ok.push(5); // EndGroup
+    external_op(&mut ok, 2);
+    ok.push(0);
+    let scene = decode(&ok).expect("in order");
+    let slots: Vec<u32> = scene
+        .ops
+        .iter()
+        .flat_map(|op| match op {
+            Op::External { slot, .. } => vec![*slot],
+            Op::Group { children, .. } => children
+                .iter()
+                .filter_map(|c| match c {
+                    Op::External { slot, .. } => Some(*slot),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        })
+        .collect();
+    assert_eq!(slots, [0, 1, 2]);
+
+    // Each list is the slots of consecutive externals; the bad one is the last. Header 20 bytes,
+    // each External 21 bytes with its slot 1 byte after the op code.
+    for slots in [&[1u32][..], &[0, 0], &[0, 2], &[0, 1, 1], &[u32::MAX]] {
+        let mut v = header(4, 4);
+        for &s in slots {
+            external_op(&mut v, s);
+        }
+        v.push(0);
+        let bad = slots.len() - 1;
+        assert_eq!(
+            err(&v),
+            DecodeError {
+                offset: 20 + 21 * bad + 1,
+                reason: "slot"
+            },
+            "{slots:?}"
+        );
+    }
+}
+
 #[test]
 fn rejects_oversize() {
     let end = |mut v: Vec<u8>| {
