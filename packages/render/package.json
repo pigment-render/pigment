@@ -5,10 +5,36 @@
   "description": "Pigment: a fast renderer for generated images. Draw through one Canvas contract, get SVG or PNG.",
   "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./internal": {
+      "types": "./dist/internal.d.ts",
+      "default": "./dist/internal.js"
+    }
+  },
+  "files": [
+    "dist",
+    "wasm/api.mjs",
+    "wasm/api.d.mts",
+    "wasm/externals.mjs",
+    "wasm/web",
+    "wasm/node"
+  ],
   "scripts": {
-    "typecheck": "tsc --noEmit -p . && tsc --noEmit -p ../../docs/contract-check"
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p . && tsc --noEmit -p tsconfig.build.json && tsc --noEmit -p tsconfig.test.json && tsc --noEmit -p ../../docs/contract-check"
   },
   "devDependencies": {
-    "typescript": "^7.0.2"
+    "@resvg/resvg-js": "^2.6.2",
+    "@types/node": "^22.20.7",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   }
 }
