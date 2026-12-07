@@ -1,4 +1,8 @@
-# Pigment
+<p align="center">
+  <img src="brand/mark.svg" alt="Pigment logo: a disc drawn half in coarse squares and half smooth" width="120">
+</p>
+
+<h1 align="center">Pigment</h1>
 
 A fast renderer for generated images. You describe a picture through one small drawing interface, `Canvas`: shapes, paths, gradients, groups with blur, colour matrices and masks, layered noise, and film grain. Pigment turns it into SVG or into PNG pixels from a Rust engine compiled to WebAssembly.
 
