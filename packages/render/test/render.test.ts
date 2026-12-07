@@ -139,6 +139,7 @@ describe("renderToPng options and externals", () => {
     await expect(renderToPng(withExternals, size, { rasterizeExternal: () => { throw new Error("sync"); } })).rejects.toThrow("sync");
     await expect(renderToPng(() => { throw new Error("draw failed"); }, size, { rasterizeExternal: resvgExternal() })).rejects.toThrow("draw failed");
     await expect(renderToPng((c) => c.group({ transform: [1, 0, 0, 1, 1, 1], blur: 2 }, () => {}), size, { rasterizeExternal: resvgExternal() })).rejects.toThrow(/transform/);
+    await expect(renderToPng((c) => c.fill({ kind: "path", path: "M0 0L1 1Z 2 2" }, { kind: "solid", color: "#fff" }), size, { rasterizeExternal: resvgExternal() })).rejects.toThrow(/after Z/);
   });
 
   it("rejects a rasterizer image of the wrong size, and a bad canvas size", async () => {

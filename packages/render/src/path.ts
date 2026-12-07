@@ -20,6 +20,8 @@ export class PathRecorder implements PathBuilder {
   close(): this { return this.add(4); }
   data(): PathData { return { verbs: this.verbs, coords: this.coords }; }
   private add(verb: number, ...c: number[]): this {
+    // tiny-skia would start a path that does not begin with a move at 0,0 while resvg draws nothing.
+    if (this.verbs.length === 0 && verb !== 0) throw new Error("path: a path starts with moveTo");
     this.verbs.push(verb);
     for (const v of c) this.coords.push(this.round(v));
     return this;
@@ -40,16 +42,25 @@ export function toD(p: PathData): string {
   return d;
 }
 
-/** Tight bounds of the path (curve extrema, not control points), as usvg's object bounding box. Null when empty. */
+/**
+ * Tight bounds of the path (curve extrema, not control points), as usvg's object bounding box
+ * (tiny-skia `compute_tight_bounds`): a move counts only once a segment follows it, and a close
+ * returns to the subpath start. Null when empty.
+ */
 export function pathBounds(p: PathData): { x0: number; y0: number; x1: number; y1: number } | null {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   const add = (x: number, y: number) => { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); };
   const c = p.coords;
-  let k = 0, cx = 0, cy = 0;
+  let k = 0, cx = 0, cy = 0, sx = 0, sy = 0;
+  let pending = false; // a move not yet followed by a segment
+  const start = () => { if (pending) { add(cx, cy); pending = false; } };
   for (const v of p.verbs) {
     switch (v) {
-      case 0: case 1: cx = c[k]!; cy = c[k + 1]!; add(cx, cy); k += 2; break;
+      case 0: cx = sx = c[k]!; cy = sy = c[k + 1]!; pending = true; k += 2; break;
+      case 1: start(); cx = c[k]!; cy = c[k + 1]!; add(cx, cy); k += 2; break;
+      case 4: pending = false; cx = sx; cy = sy; break;
       case 2: {
+        start();
         const [ax, ay, bx, by] = [c[k]!, c[k + 1]!, c[k + 2]!, c[k + 3]!];
         for (const t of [quadExtremum(cx, ax, bx), quadExtremum(cy, ay, by)]) {
           if (t > 0 && t < 1) { const u = 1 - t; add(u * u * cx + 2 * u * t * ax + t * t * bx, u * u * cy + 2 * u * t * ay + t * t * by); }
@@ -57,6 +68,7 @@ export function pathBounds(p: PathData): { x0: number; y0: number; x1: number; y
         add(bx, by); cx = bx; cy = by; k += 4; break;
       }
       case 3: {
+        start();
         const [ax, ay, bx, by, ex, ey] = [c[k]!, c[k + 1]!, c[k + 2]!, c[k + 3]!, c[k + 4]!, c[k + 5]!];
         for (const t of [...cubicExtrema(cx, ax, bx, ex), ...cubicExtrema(cy, ay, by, ey)]) {
           const u = 1 - t;
@@ -105,6 +117,7 @@ export function parsePath(d: string): PathData {
     const ch = s.peek();
     if (/[A-Za-z]/.test(ch)) { cmd = ch; s.next(); }
     else if (!cmd) s.fail("expected a command");
+    else if (cmd === "Z" || cmd === "z") s.fail("expected a command after Z");
     else if (cmd === "M") cmd = "L"; // pairs after a moveto are linetos
     else if (cmd === "m") cmd = "l";
     const rel = cmd === cmd.toLowerCase();

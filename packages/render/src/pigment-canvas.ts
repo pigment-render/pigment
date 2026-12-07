@@ -7,7 +7,7 @@
 
 import type { Canvas, ColorSpace, DrawOpts, GroupOpts, Matrix, NoiseLayer, NoiseSource, Paint, Region, Shape, Stop, StrokeStyle } from "./canvas.js";
 import { parseColor } from "./color.js";
-import { q } from "./num.js";
+import { q, qf, solidOpacity } from "./num.js";
 import { parsePath, pathBounds, PathRecorder } from "./path.js";
 import { CommandWriter, type WPaint, type WShape, type WSource, type WStop } from "./writer.js";
 
@@ -62,14 +62,16 @@ export class PigmentCanvas implements Canvas {
 
   fill(shape: Shape, paint: Paint, opts?: DrawOpts): void {
     const s = this.shape(shape);
-    this.out.fill(s, this.paint(paint, s), q(opts?.opacity ?? 1), matrix(opts?.transform));
+    const [p, opacity] = this.paintAndOpacity(paint, s, opts?.opacity);
+    this.out.fill(s, p, opacity, matrix(opts?.transform));
   }
 
   stroke(shape: Shape, paint: Paint, style: StrokeStyle, opts?: DrawOpts): void {
     const s = this.shape(shape);
+    const [p, opacity] = this.paintAndOpacity(paint, s, opts?.opacity);
     this.out.stroke(
       s,
-      this.paint(paint, s),
+      p,
       {
         width: q(style.width),
         cap: CAP[style.cap ?? "butt"],
@@ -77,7 +79,7 @@ export class PigmentCanvas implements Canvas {
         dash: (style.dash ?? []).map(q),
         dashOffset: q(style.dashOffset ?? 0),
       },
-      q(opts?.opacity ?? 1),
+      opacity,
       matrix(opts?.transform),
     );
   }
@@ -176,8 +178,17 @@ export class PigmentCanvas implements Canvas {
     }
   }
 
-  private paint(p: Paint, shape: WShape): WPaint {
-    if (p.kind === "solid") return { kind: "solid", color: parseColor(p.color, q(p.opacity ?? 1)) };
+  /**
+   * The paint and the op's opacity. A solid paint gets the paint opacity times the draw opacity,
+   * rounded exactly as SvgCanvas writes fill-opacity (`solidOpacity`), and draw opacity 1; a
+   * gradient keeps the draw opacity separate, as SvgCanvas does.
+   */
+  private paintAndOpacity(p: Paint, shape: WShape, drawOpacity: number | undefined): [WPaint, number] {
+    if (p.kind === "solid") return [{ kind: "solid", color: parseColor(p.color, solidOpacity(p.opacity, drawOpacity)) }, 1];
+    return [this.paint(p, shape), q(drawOpacity ?? 1)];
+  }
+
+  private paint(p: Exclude<Paint, { kind: "solid" }>, shape: WShape): WPaint {
     const stops = p.stops.map((s: Stop): WStop => ({ offset: q(s.offset), color: parseColor(s.color, q(s.opacity ?? 1)) }));
     const spread = SPREAD[p.spread ?? "pad"];
     let transform = matrix(p.transform);
@@ -197,7 +208,7 @@ function region(r: Region): Region {
 }
 
 function source(s: NoiseSource): WSource {
-  const [fx, fy] = typeof s.baseFrequency === "number" ? [s.baseFrequency, s.baseFrequency] : s.baseFrequency;
+  const [fx, fy] = typeof s.baseFrequency === "number" ? [qf(s.baseFrequency), qf(s.baseFrequency)] : [qf(s.baseFrequency[0]), qf(s.baseFrequency[1])];
   if (!Number.isInteger(s.octaves) || s.octaves < 0) throw new Error(`noise source: octaves must be a non-negative integer, got ${s.octaves}`);
   return { kind: s.type === "turbulence" ? 0 : 1, fx, fy, octaves: s.octaves, seed: Math.max(-2147483648, Math.min(2147483647, Math.trunc(s.seed))), stitch: !!s.stitch };
 }

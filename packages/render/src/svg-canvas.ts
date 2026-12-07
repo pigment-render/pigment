@@ -6,7 +6,7 @@
 
 import type { Canvas, ColorSpace, DrawOpts, GroupOpts, Matrix, NoiseLayer, NoiseSource, Paint, Region, Shape, StrokeStyle } from "./canvas.js";
 import { checkColor } from "./color.js";
-import { n, nm } from "./num.js";
+import { n, nm, qf, solidOpacity } from "./num.js";
 import { PathRecorder, toD } from "./path.js";
 import { checkGroup, colorMatrix } from "./pigment-canvas.js";
 
@@ -14,7 +14,7 @@ const esc = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g, "&lt;"
 const cif = (c: ColorSpace | undefined): string => (c === "srgb" ? ` color-interpolation-filters="sRGB"` : "");
 const mat = (m: Matrix): string => `matrix(${m.map(nm).join(" ")})`;
 const values = (m: readonly number[]): string => colorMatrix(m).map(n).join(" ");
-const freq = (f: number | [number, number]): string => (typeof f === "number" ? `${f}` : `${f[0]} ${f[1]}`);
+const freq = (f: number | [number, number]): string => (typeof f === "number" ? `${qf(f)}` : `${qf(f[0])} ${qf(f[1])}`);
 
 function turbulence(s: NoiseSource, result: string): string {
   return `<feTurbulence type="${s.type === "turbulence" ? "turbulence" : "fractalNoise"}" baseFrequency="${freq(s.baseFrequency)}" numOctaves="${s.octaves}" seed="${s.seed}"${s.stitch ? ` stitchTiles="stitch"` : ""}${result}/>`;
@@ -194,8 +194,8 @@ export class SvgCanvas implements Canvas {
     const draw = drawOpacity ?? 1;
     if (p.kind === "solid") {
       checkColor(p.color);
-      const op = Number(n(p.opacity ?? 1)) * Number(n(draw));
-      return ` ${prop}="${this.white ? "#fff" : p.color}"${op !== 1 ? ` ${prop}-opacity="${n(op)}"` : ""}`;
+      const op = solidOpacity(p.opacity, draw);
+      return ` ${prop}="${this.white ? "#fff" : p.color}"${op !== 1 ? ` ${prop}-opacity="${op}"` : ""}`;
     }
     const id = this.id();
     const stops = p.stops

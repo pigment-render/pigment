@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { CommandWriter, type WPaint } from "../src/writer";
 import { PigmentCanvas } from "../src/pigment-canvas";
-import { parsePath, PathRecorder } from "../src/path";
+import { parsePath, pathBounds, PathRecorder } from "../src/path";
+import { SvgCanvas } from "../src/svg-canvas";
 
 const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`../../../fixtures/${name}`, import.meta.url)));
 
@@ -106,7 +107,8 @@ describe("PigmentCanvas", () => {
     c.fill({ kind: "ellipse", cx: 4, cy: 4, rx: 2, ry: 3 }, { kind: "solid", color: "#336699", opacity: 0.5 }, { opacity: 0.25, transform: [1, 0, 0, 1, 2, 0] });
     c.stroke({ kind: "rect", x: 1, y: 1, w: 4, h: 4, rx: 1 }, { kind: "solid", color: "#ABCDEF" }, { width: 2 });
     const w = new CommandWriter(8, 8, 1, 2);
-    w.fill({ kind: "ellipse", cx: 4, cy: 4, rx: 2, ry: 3 }, { kind: "solid", color: [0x33 / 255, 0x66 / 255, 0x99 / 255, 0.5] }, 0.25, [1, 0, 0, 1, 2, 0]);
+    // Solid: paint opacity x draw opacity, rounded as SvgCanvas writes fill-opacity (0.125 -> 0.13), draw opacity 1.
+    w.fill({ kind: "ellipse", cx: 4, cy: 4, rx: 2, ry: 3 }, { kind: "solid", color: [0x33 / 255, 0x66 / 255, 0x99 / 255, 0.13] }, 1, [1, 0, 0, 1, 2, 0]);
     w.stroke({ kind: "rect", x: 1, y: 1, w: 4, h: 4, rx: 1 }, { kind: "solid", color: [0xab / 255, 0xcd / 255, 0xef / 255, 1] }, { width: 2, dash: [], dashOffset: 0, cap: 0, join: 0 }, 1);
     expect(finish(c)).toEqual(w.finish());
   });
@@ -157,7 +159,8 @@ describe("PigmentCanvas", () => {
     );
     c.grain({ source: { type: "fractalNoise", baseFrequency: [0.8, 0.9], octaves: 2, seed: 3, stitch: true }, matrix: m, tile: { w: 16, h: 8 } });
     const w = new CommandWriter(32, 32);
-    w.beginNoiseLayers({ sources: [{ kind: 0, fx: 0.0123456, fy: 0.0123456, octaves: 2, seed: -3, stitch: false }], layers: [{ source: 0, matrix: m.map((v) => Math.round(v * 100) / 100), opacity: 1, blur: 0 }], region: { x: 0, y: 0, w: 32, h: 32 }, colorSpace: 0, opacity: 1 });
+    // baseFrequency rounded to 6 decimals (R4), as SvgCanvas writes it.
+    w.beginNoiseLayers({ sources: [{ kind: 0, fx: 0.012346, fy: 0.012346, octaves: 2, seed: -3, stitch: false }], layers: [{ source: 0, matrix: m.map((v) => Math.round(v * 100) / 100), opacity: 1, blur: 0 }], region: { x: 0, y: 0, w: 32, h: 32 }, colorSpace: 0, opacity: 1 });
     w.fill({ kind: "rect", x: 0, y: 0, w: 32, h: 32, rx: 0 }, { kind: "solid", color: [1, 1, 1, 1] }, 1);
     w.endShape();
     w.grain({ source: { kind: 1, fx: 0.8, fy: 0.9, octaves: 2, seed: 3, stitch: true }, matrix: m.map((v) => Math.round(v * 100) / 100), tileW: 16, tileH: 8, colorSpace: 1, opacity: 1 });
@@ -258,14 +261,59 @@ describe("path parser", () => {
     }
   });
 
+  it("numbers after Z are an error, not an endless loop (I1)", () => {
+    expect(() => parsePath("M0 0L1 1Z 2 2")).toThrow(/after Z/);
+    expect(() => parsePath("M0 0L1 1z,3")).toThrow(/after Z/);
+    expect(segs("M0 0L1 1ZL2 2")).toEqual([[0, 0, 0], [1, 1, 1], [4], [1, 2, 2]]);
+  });
+
+  it("tight bounds: a close returns to the subpath start; a move counts only when a segment follows (M3)", () => {
+    // After Z the current point is (0, 0), so the quad's lowest point is y -5 (from (10, 10) it would be -3.33).
+    expect(pathBounds(parsePath("M0 0L10 0L10 10ZQ5 -10 10 0"))).toEqual({ x0: 0, y0: -5, x1: 10, y1: 10 });
+    expect(pathBounds(parsePath("M100 100M0 0L10 10M50 50"))).toEqual({ x0: 0, y0: 0, x1: 10, y1: 10 });
+    expect(pathBounds(parsePath("M5 5"))).toBeNull();
+  });
+
   it("rejects garbage", () => {
     expect(() => parsePath("M0 0 X 1 2")).toThrow(/path/);
     expect(() => parsePath("L1 2")).toThrow(/path/); // SVG: a path starts with a moveto
+  });
+
+  it("PathRecorder refuses a path that does not start with moveTo (M4)", () => {
+    expect(() => new PathRecorder().lineTo(1, 1)).toThrow(/moveTo/);
+    expect(() => new PigmentCanvas(8, 8).fill({ kind: "path", path: (p) => p.lineTo(1, 1) }, { kind: "solid", color: "#fff" })).toThrow(/moveTo/);
   });
 
   it("PathRecorder records builder calls", () => {
     const r = new PathRecorder();
     r.moveTo(1, 2).lineTo(3, 4).close();
     expect(r.data()).toEqual({ verbs: [0, 1, 4], coords: [1, 2, 3, 4] });
+  });
+});
+
+describe("both adapters see the same numbers", () => {
+  it("solid opacity: the bytes carry n(n(paint) x n(draw)), the number SvgCanvas writes (M5)", () => {
+    const draw = (c: import("../src/canvas").Canvas) => c.fill({ kind: "rect", x: 0, y: 0, w: 4, h: 4 }, { kind: "solid", color: "#fff", opacity: 0.333 }, { opacity: 0.777 });
+    const svg = new SvgCanvas(4, 4);
+    draw(svg);
+    // n(0.333) x n(0.777) = 0.33 x 0.78 = 0.2574 -> 0.26
+    expect(svg.toSvg()).toContain(`fill-opacity="0.26"`);
+    const pc = new PigmentCanvas(4, 4);
+    draw(pc);
+    const w = new CommandWriter(4, 4);
+    w.fill({ kind: "rect", x: 0, y: 0, w: 4, h: 4, rx: 0 }, { kind: "solid", color: [1, 1, 1, 0.26] }, 1);
+    expect(pc.finish().cmds).toEqual(w.finish());
+  });
+
+  it("baseFrequency is rounded to 6 decimals in both (M9)", () => {
+    const draw = (c: import("../src/canvas").Canvas) => c.grain({ source: { type: "fractalNoise", baseFrequency: [0.0123456789, 0.5], octaves: 1, seed: 1 }, matrix: new Array(20).fill(0), tile: { w: 8, h: 8 } });
+    const svg = new SvgCanvas(8, 8);
+    draw(svg);
+    expect(svg.toSvg()).toContain(`baseFrequency="0.012346 0.5"`);
+    const pc = new PigmentCanvas(8, 8);
+    draw(pc);
+    const w = new CommandWriter(8, 8);
+    w.grain({ source: { kind: 1, fx: 0.012346, fy: 0.5, octaves: 1, seed: 1, stitch: false }, matrix: new Array(20).fill(0), tileW: 8, tileH: 8, colorSpace: 1, opacity: 1 });
+    expect(pc.finish().cmds).toEqual(w.finish());
   });
 });
