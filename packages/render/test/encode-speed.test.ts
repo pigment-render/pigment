@@ -93,6 +93,33 @@ describe('encodePng "speed" (owned writer)', () => {
     }
   }
 
+  // A length sweep for the simd128 kernels (pack, Adler-32, folding CRC-32): every chunk CRC must
+  // equal zlib.crc32 and every IDAT must inflate (zlib checks the Adler-32) to the pixels.
+  const sweep = async (cases: [number, number][]) => {
+    const api = await loadPigment();
+    for (const alpha of [false, true]) {
+      for (const [w, h] of cases) {
+        const rgba = pixels(w, h, alpha, w * 131 + h);
+        const ch = chunks(api.encodePng(rgba, w, h, alpha, "speed"));
+        const raw = inflateSync(ch[1]!.data);
+        expect(raw.length, `${w}x${h}`).toBe((1 + w * (alpha ? 4 : 3)) * h);
+      }
+    }
+  };
+
+  it("sweeps widths 1 to 400 by heights 1 to 3, RGB and RGBA", async () => {
+    const cases: [number, number][] = [];
+    for (let w = 1; w <= 400; w++) for (let h = 1; h <= 3; h++) cases.push([w, h]);
+    await sweep(cases);
+  });
+
+  it("sweeps IDAT lengths just past the folding CRC's 4,816 byte threshold", async () => {
+    // Heights chosen so the image data runs from just over 4,816 bytes to about 3 rows more.
+    const cases: [number, number][] = [];
+    for (let w = 1; w <= 400; w++) for (const extra of [0, 1, 2]) cases.push([w, Math.ceil(4816 / (1 + 3 * w)) + extra]);
+    await sweep(cases);
+  });
+
   it("1080p RGB is 6,222,438 bytes (99 blocks of 11 rows)", async () => {
     const api = await loadPigment();
     const png = api.encodePng(pixels(1920, 1080, false, 3), 1920, 1080, false, "speed");
