@@ -13,6 +13,13 @@ if [ "$1" = "--profile" ]; then
   rm -rf "$OUT"
   wasm-bindgen --target nodejs --out-dir "$OUT" target/profile/wasm32-unknown-unknown/wasm-release/pigment_wasm.wasm
   echo '{ "type": "commonjs" }' > "$OUT/package.json"
+  # The same optimisation as the production build, so the stage times compare.
+  if command -v wasm-opt >/dev/null 2>&1; then
+    wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int \
+      "$OUT/pigment_wasm_bg.wasm" -o "$OUT/pigment_wasm_bg.wasm"
+  else
+    echo "wasm-opt not found: skipping (install binaryen for a smaller build)"
+  fi
   ls -l "$OUT/pigment_wasm_bg.wasm"
   exit 0
 fi

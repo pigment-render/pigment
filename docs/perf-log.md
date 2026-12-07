@@ -14,6 +14,7 @@ node bench/perf.mjs --gate            # exits 0 only when the total is at most 5
 - Total: building the command buffer in JS (PigmentCanvas) plus one `renderPng` call (decode, draw, encode, copy out) on the production build.
 - Per stage: the `profile` cargo feature times exclusive spans (`crates/pigment-render/src/profile.rs`). "fill" and "stars" are top-level paths split by device box size (under 128 x 128 pixels counts as stars). "group" is Fast's coarse groups (the haze), "mask" the noise layers' shape mask, "noise" the turbulence and its colour matrix, "blur" every blur, "composite" upsampling and merging grid layers onto the canvas. "boundary" is the call's wall time outside every span (glue and the copy of the PNG out to JS). The profile build is a little slower than production, so the stages add up to slightly more than the total.
 - Machine: Apple M4, Node 22.20.0, rustc 1.100.1, wasm32 with simd128.
+- Both builds run the same `wasm-opt -O3` step when binaryen is installed. It is not installed on this machine, so every round so far was measured without wasm-opt, on both builds alike.
 
 ## Rounds
 

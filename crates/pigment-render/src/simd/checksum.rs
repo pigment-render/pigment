@@ -4,12 +4,17 @@
 //! # CRC-32 by folding with a sparse multiple
 //!
 //! A CRC does not change when a multiple of its generator polynomial is XORed into the message.
-//! The CRC-32 polynomial has the multiple
-//! `x^(128*300) + x^(128*211) + x^(128*183) + x^(128*145) + 1`, whose exponents are whole
-//! 16-byte vectors apart. So vector `i` (counting from the start) can be cancelled by XORing it
-//! into the vectors 145, 183, 211 and 300 places later: no tables, no shifts, no multiply, one
-//! XOR per term. Done in order, every vector but the last 300 cancels; those 300, with what was
-//! XORed into them, have the same CRC as the whole message (`fold`).
+//! The CRC-32 polynomial g(x) divides
+//! `m(x) = x^(128*300) + x^(128*155) + x^(128*117) + x^(128*89) + 1`, whose exponents are whole
+//! 16-byte vectors apart. The first byte of a message is its highest-degree term, so a vector
+//! `v` at degree `d` cancels when `v * x^(d - 128*300) * m(x)` is XORed in: its leading term is
+//! `v` itself, and the other four land `300 - 155 = 145`, `300 - 117 = 183`, `300 - 89 = 211` and
+//! `300 - 0 = 300` vectors later in the message. That is why `FOLD` lists 300 minus each lower
+//! exponent: vector `i` (counting from the start) is XORed into vectors `i + 145`, `i + 183`,
+//! `i + 211` and `i + 300`. No tables, no shifts, no multiply, one XOR per term. Done in order,
+//! every vector but the last 300 cancels; those 300, with what was XORed into them, have the
+//! same CRC as the whole message (`fold`). (Check: the sum of `x^(128 e) mod g(x)` over the
+//! exponents 300, 155, 117, 89 and 0 is 0.)
 //!
 //! The method follows Sam Russell's Chorba ("Chorba: A novel CRC32 implementation",
 //! arXiv:2412.16398, 2024), which cancels with sparse multiples instead of tables. The multiple
@@ -23,7 +28,8 @@
 //! stay under 5552 bytes so nothing overflows before the modulo, the shape of Chromium zlib's
 //! `adler32_simd.c`.
 
-/// The sparse multiple's offsets in 16-byte vectors, the largest last.
+/// How far ahead (in 16-byte vectors) each vector is XORed: 300 minus the sparse multiple's
+/// lower exponents 155, 117, 89 and 0 (in units of 128 bits), the largest last.
 pub(crate) const FOLD: [usize; 4] = [145, 183, 211, 300];
 /// History the fold needs, in vectors: the largest offset.
 pub(crate) const FOLD_SPAN: usize = 300;
@@ -195,5 +201,54 @@ mod imp {
         let a2 = u64::from(*s1) + sum1;
         *s1 = (a2 % base) as u32;
         *s2 = (b2 % base) as u32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FOLD, FOLD_SPAN};
+
+    /// `x^e mod g(x)`, g the CRC-32 polynomial 0x104C11DB7 (bit k is the coefficient of x^k).
+    fn x_pow_mod(e: u64) -> u64 {
+        const G: u64 = 0x1_04C1_1DB7;
+        let mulmod = |mut a: u64, mut b: u64| {
+            let mut p = 0;
+            while b != 0 {
+                if b & 1 != 0 {
+                    p ^= a;
+                }
+                b >>= 1;
+                a <<= 1;
+                if a >> 32 & 1 != 0 {
+                    a ^= G;
+                }
+            }
+            p
+        };
+        let (mut r, mut b, mut e) = (1, 2, e);
+        while e != 0 {
+            if e & 1 != 0 {
+                r = mulmod(r, b);
+            }
+            b = mulmod(b, b);
+            e >>= 1;
+        }
+        r
+    }
+
+    #[test]
+    fn fold_offsets_come_from_a_multiple_of_the_crc32_polynomial() {
+        // Exponents (in 128-bit units): FOLD_SPAN, and FOLD_SPAN minus each offset.
+        let mut sum = x_pow_mod(128 * FOLD_SPAN as u64);
+        for o in FOLD {
+            sum ^= x_pow_mod(128 * (FOLD_SPAN - o) as u64);
+        }
+        assert_eq!(sum, 0);
+        assert_eq!(FOLD.map(|o| FOLD_SPAN - o), [155, 117, 89, 0]);
+        // The polynomial the old comment named is not a multiple.
+        let wrong = [300u64, 211, 183, 145, 0]
+            .iter()
+            .fold(0, |s, &e| s ^ x_pow_mod(128 * e));
+        assert_ne!(wrong, 0);
     }
 }
