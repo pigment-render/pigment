@@ -9,6 +9,7 @@ pub mod builder;
 pub mod cmd;
 mod draw;
 pub mod encode;
+mod layer;
 mod render;
 pub mod rng;
 #[allow(unsafe_code)]

@@ -1,16 +1,48 @@
 //! The public entry point: decode a command buffer and draw its scene.
 //!
 //! The canvas starts transparent; [`Image::rgba`] is premultiplied RGBA8. Device pixel (0, 0) is
-//! scene point (`view_x`, `view_y`). This stage draws fills and strokes; groups, masks and
-//! externals (Task 5) and noise and grain (Task 6) return [`Error::Unsupported`], so nothing is
-//! dropped silently.
+//! scene point (`view_x`, `view_y`). This stage draws fills, strokes, groups (with masks, colour
+//! matrix and blur) and externals; noise layers and grain (Task 6) return [`Error::Unsupported`],
+//! so nothing is dropped silently.
+//!
+//! # Groups
+//!
+//! A group with opacity 1, no mask, no region and no effect draws its children straight onto its
+//! parent (resvg's non-isolated group). Any other group draws into a layer (`crate::layer`):
+//! children, then colour matrix, then blur, then mask, then composite with opacity.
+//!
+//! - `transform` applies to the children only. The region and the mask are in the parent's user
+//!   space (at the top level, the canvas's).
+//! - With a `region`, the layer is the region's pixel box (`floor(x)`, `floor(y)`, `ceil(w)`,
+//!   `ceil(h)`, resvg's rounding of a filter region) and clips the children; a region with no area
+//!   draws nothing. With effects it is the filter region.
+//! - Without a region, the layer is the device box of everything the children can touch, grown by
+//!   2 pixels (resvg's rule) or by the blur's reach. resvg never clips a group's content where it
+//!   crosses the canvas edge, and tiny-skia antialiases a path clipped at a pixmap edge
+//!   differently from an unclipped one, so a layer the size of the canvas would not match resvg.
+//!   Layers are clipped to the canvas grown by 2 canvas sizes each side (resvg's limit), or by the
+//!   blur's reach for groups with effects.
+//! - The mask is luminance x alpha (`crate::layer::mask`), drawn at full resolution into a layer
+//!   of the same box. It is not clipped to the canvas.
+//! - Layer buffers come from a pool and are reused; at most [`crate::layer::MAX_LIVE_BYTES`] are
+//!   alive at once, past which the render fails with [`Error::Size`].
+//!
+//! # Externals
+//!
+//! Every external slot is checked before anything is drawn, including those in invisible groups
+//! (as is the rule that a group's transform cannot go with blur or a colour matrix:
+//! [`Error::Invalid`]).
+//! The image is composited source-over at its bounds, which are output pixels: an enclosing
+//! group's opacity, mask and effects apply to it, its transform does not. Colour channels above
+//! alpha (not premultiplied) are clamped to alpha.
 
 use std::fmt;
 
 use tiny_skia as ts;
 
-use crate::cmd::{DecodeError, Op, Region, decode};
+use crate::cmd::{DecodeError, GroupOpts, Op, Region, decode};
 use crate::draw;
+use crate::layer::{self, Pool};
 
 /// How hard to work. `Exact` is the reference; `Fast` may compute blurred content on a coarser
 /// grid but must still meet the fidelity bar. Geometry is drawn the same in both.
@@ -37,15 +69,19 @@ pub struct Image {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The command buffer is malformed.
     Decode(DecodeError),
-    /// The canvas could not be allocated.
+    /// The canvas, or a layer, could not be allocated.
     Size,
     /// External slot `n` has no image, or its image does not match the op's bounds.
     External(u32),
     /// The scene uses an op this renderer does not draw yet.
     Unsupported(&'static str),
+    /// The scene is well formed but breaks a drawing rule: a group with a transform and an
+    /// effect (blur or colour matrix).
+    Invalid(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -55,6 +91,7 @@ impl fmt::Display for Error {
             Error::Size => f.write_str("canvas too large to allocate"),
             Error::External(slot) => write!(f, "external slot {slot}: missing or wrong size"),
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Error::Invalid(what) => write!(f, "invalid scene: {what}"),
         }
     }
 }
@@ -77,13 +114,22 @@ impl From<DecodeError> for Error {
 /// Decode `cmds` and draw it. `externals[n]` supplies slot `n`.
 pub fn render(cmds: &[u8], quality: Quality, externals: &[External]) -> Result<Image, Error> {
     let scene = decode(cmds)?;
-    let mut pixmap = ts::Pixmap::new(scene.width, scene.height).ok_or(Error::Size)?;
     let ctx = Ctx {
         quality,
         externals,
-        base: ts::Transform::from_translate(-scene.view_x, -scene.view_y),
+        width: scene.width,
+        height: scene.height,
     };
-    draw_ops(&scene.ops, &mut pixmap.as_mut(), &ctx)?;
+    check(&scene.ops, &ctx)?;
+    let mut pixmap = ts::Pixmap::new(scene.width, scene.height).ok_or(Error::Size)?;
+    let mut pool = Pool::default();
+    let mut target = Target {
+        pm: pixmap.as_mut(),
+        ox: 0,
+        oy: 0,
+    };
+    let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
+    draw_ops(&scene.ops, &mut target, user, &ctx, &mut pool)?;
     Ok(Image {
         width: scene.width,
         height: scene.height,
@@ -93,34 +139,355 @@ pub fn render(cmds: &[u8], quality: Quality, externals: &[External]) -> Result<I
 
 /// What every op needs besides its target.
 struct Ctx<'a, 'e> {
-    #[allow(dead_code)] // Read by effects (Task 6).
+    #[allow(dead_code)] // Read by Fast effects (Task 6).
     quality: Quality,
     externals: &'a [External<'e>],
-    /// Scene to device: the crop translation.
-    base: ts::Transform,
+    /// The output canvas size.
+    width: u32,
+    height: u32,
 }
 
-/// Draw `ops` in paint order onto `canvas`.
-fn draw_ops(ops: &[Op], canvas: &mut ts::PixmapMut, ctx: &Ctx) -> Result<(), Error> {
+/// A pixmap and where it sits: its pixel (0, 0) is device pixel (`ox`, `oy`).
+struct Target<'p> {
+    pm: ts::PixmapMut<'p>,
+    ox: i32,
+    oy: i32,
+}
+
+impl Target<'_> {
+    /// `user` (user space to device) followed by the move into this pixmap.
+    fn local(&self, user: ts::Transform) -> ts::Transform {
+        user.post_translate(-self.ox as f32, -self.oy as f32)
+    }
+}
+
+/// A box of device pixels, `x0..x1` by `y0..y1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bounds {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+}
+
+impl Bounds {
+    fn intersect(self, o: Bounds) -> Option<Bounds> {
+        let b = Bounds {
+            x0: self.x0.max(o.x0),
+            y0: self.y0.max(o.y0),
+            x1: self.x1.min(o.x1),
+            y1: self.y1.min(o.y1),
+        };
+        (b.x0 < b.x1 && b.y0 < b.y1).then_some(b)
+    }
+
+    fn grow(self, d: i64) -> Bounds {
+        Bounds {
+            x0: self.x0 - d,
+            y0: self.y0 - d,
+            x1: self.x1 + d,
+            y1: self.y1 + d,
+        }
+    }
+}
+
+/// A float clamped far outside any canvas, so it converts to `i64` safely.
+fn px(v: f32) -> i64 {
+    v.clamp(-1e9, 1e9) as i64
+}
+
+/// Draw `ops` in paint order onto `tgt`. `user` maps user space to device pixels.
+fn draw_ops(
+    ops: &[Op],
+    tgt: &mut Target,
+    user: ts::Transform,
+    ctx: &Ctx,
+    pool: &mut Pool,
+) -> Result<(), Error> {
+    let local = tgt.local(user);
     for op in ops {
         match op {
-            Op::Fill { shape, paint, opts } => draw::fill(canvas, shape, paint, opts, ctx.base),
+            Op::Fill { shape, paint, opts } => draw::fill(&mut tgt.pm, shape, paint, opts, local),
             Op::Stroke {
                 shape,
                 paint,
                 style,
                 opts,
-            } => draw::stroke(canvas, shape, paint, style, opts, ctx.base),
+            } => draw::stroke(&mut tgt.pm, shape, paint, style, opts, local),
             Op::External { slot, bounds } => {
-                external(ctx, *slot, bounds)?;
-                // TODO(Task 5): composite the external image.
-                return Err(Error::Unsupported("external"));
+                let rgba = external(ctx, *slot, bounds)?;
+                composite_external(tgt, rgba, bounds, pool)?;
             }
-            // TODO(Task 5): groups and masks.
-            Op::Group { .. } => return Err(Error::Unsupported("group")),
+            Op::Group {
+                opts,
+                mask,
+                children,
+            } => group(opts, mask.as_deref(), children, tgt, user, ctx, pool)?,
             // TODO(Task 6): noise layers and grain.
             Op::NoiseLayers { .. } => return Err(Error::Unsupported("noise layers")),
             Op::Grain(_) => return Err(Error::Unsupported("grain")),
+        }
+    }
+    Ok(())
+}
+
+fn group(
+    opts: &GroupOpts,
+    mask: Option<&[Op]>,
+    children: &[Op],
+    tgt: &mut Target,
+    user: ts::Transform,
+    ctx: &Ctx,
+    pool: &mut Pool,
+) -> Result<(), Error> {
+    let opacity = draw::unit(opts.opacity);
+    // Fully transparent, or an empty mask (which hides everything): nothing shows.
+    if opacity == 0.0 || mask.is_some_and(|m| m.is_empty()) {
+        return Ok(());
+    }
+    let inner = child_transform(opts, user);
+    let effects = layer::has_effects(opts);
+    if opacity == 1.0 && mask.is_none() && opts.region.is_none() && !effects {
+        return draw_ops(children, tgt, inner, ctx, pool);
+    }
+    let Some(b) = layer_bounds(opts, children, user, ctx) else {
+        return Ok(());
+    };
+    let (w, h) = ((b.x1 - b.x0) as u32, (b.y1 - b.y0) as u32);
+    let mut pm = pool.pixmap(w, h)?;
+    let mut lt = Target {
+        pm: pm.as_mut(),
+        ox: b.x0 as i32,
+        oy: b.y0 as i32,
+    };
+    draw_ops(children, &mut lt, inner, ctx, pool)?;
+    // The effect step. Task 6 adds Fast (coarse grid) here.
+    layer::effects(&mut pm, opts, pool);
+    if let Some(mask_ops) = mask {
+        let mut mpm = pool.pixmap(w, h)?;
+        let mut mt = Target {
+            pm: mpm.as_mut(),
+            ox: b.x0 as i32,
+            oy: b.y0 as i32,
+        };
+        draw_ops(mask_ops, &mut mt, user, ctx, pool)?;
+        layer::mask(&mut pm, &mpm, pool)?;
+        pool.give(mpm.take());
+    }
+    composite(tgt, &pm, b, opacity);
+    pool.give(pm.take());
+    Ok(())
+}
+
+/// The transform for a group's children.
+fn child_transform(opts: &GroupOpts, user: ts::Transform) -> ts::Transform {
+    match &opts.transform {
+        Some(m) => user.pre_concat(draw::transform(m)),
+        None => user,
+    }
+}
+
+/// The device box of a group's layer (see the module docs), or `None` when it draws nothing.
+fn layer_bounds(
+    opts: &GroupOpts,
+    children: &[Op],
+    user: ts::Transform,
+    ctx: &Ctx,
+) -> Option<Bounds> {
+    let (w, h) = (i64::from(ctx.width), i64::from(ctx.height));
+    let canvas = Bounds {
+        x0: 0,
+        y0: 0,
+        x1: w,
+        y1: h,
+    };
+    let effects = layer::has_effects(opts);
+    let margin = i64::from(layer::effect_margin(opts));
+    // resvg's limit for any layer: the canvas grown by twice its size each side.
+    let limit = if effects {
+        canvas.grow(margin)
+    } else {
+        Bounds {
+            x0: -2 * w,
+            y0: -2 * h,
+            x1: 3 * w,
+            y1: 3 * h,
+        }
+    };
+    let b = match opts.region {
+        Some(r) => region_bounds(r, user)?,
+        None => {
+            let r = content_bounds(children, child_transform(opts, user), ctx)?;
+            let pad = if effects { margin } else { 2 };
+            // resvg: floor the origin, ceil the size, then pad.
+            let (x0, y0) = (px(r.x().floor()), px(r.y().floor()));
+            Bounds {
+                x0: x0 - pad,
+                y0: y0 - pad,
+                x1: x0 + px(r.width().ceil()) + pad,
+                y1: y0 + px(r.height().ceil()) + pad,
+            }
+        }
+    };
+    b.intersect(limit)
+}
+
+/// The pixel box of a region under `user`: resvg's rounding of a filter region (floor the
+/// origin, ceil the size). `None` when the region has no area.
+fn region_bounds(r: Region, user: ts::Transform) -> Option<Bounds> {
+    if r.w <= 0.0 || r.h <= 0.0 {
+        return None;
+    }
+    let d = ts::Rect::from_xywh(r.x, r.y, r.w, r.h)?.transform(user)?;
+    let (x0, y0) = (px(d.x().floor()), px(d.y().floor()));
+    Some(Bounds {
+        x0,
+        y0,
+        x1: x0 + px(d.width().ceil()).max(1),
+        y1: y0 + px(d.height().ceil()).max(1),
+    })
+}
+
+/// A device box holding everything `ops` can draw (conservative), or `None` when they draw
+/// nothing.
+fn content_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Option<ts::Rect> {
+    let mut acc: Option<ts::Rect> = None;
+    for op in ops {
+        let r = match op {
+            Op::Fill { shape, opts, .. } => draw::bounds(shape, None, opts, user),
+            Op::Stroke {
+                shape, style, opts, ..
+            } => draw::bounds(shape, Some(style), opts, user),
+            Op::Group { opts, children, .. } => {
+                if draw::unit(opts.opacity) == 0.0 {
+                    None
+                } else {
+                    layer_bounds(opts, children, user, ctx).and_then(|b| {
+                        ts::Rect::from_ltrb(b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32)
+                    })
+                }
+            }
+            Op::External { bounds, .. } => {
+                ts::Rect::from_xywh(bounds.x, bounds.y, bounds.w, bounds.h)
+            }
+            Op::NoiseLayers { opts, .. } => {
+                let r = opts.region;
+                ts::Rect::from_xywh(r.x, r.y, r.w, r.h).and_then(|r| r.transform(user))
+            }
+            Op::Grain(_) => ts::Rect::from_xywh(0.0, 0.0, ctx.width as f32, ctx.height as f32),
+        };
+        if let Some(r) = r {
+            acc = Some(match acc {
+                Some(a) => a.join(&r).unwrap_or(a),
+                None => r,
+            });
+        }
+    }
+    acc
+}
+
+/// Draw `layer` (placed at `b`) onto `tgt` with `opacity`, the way resvg composites a group layer:
+/// a pattern of the layer filling its box.
+fn composite(tgt: &mut Target, layer: &ts::Pixmap, b: Bounds, opacity: f32) {
+    let (dx, dy) = (
+        (b.x0 - i64::from(tgt.ox)) as f32,
+        (b.y0 - i64::from(tgt.oy)) as f32,
+    );
+    let Some(rect) = ts::Rect::from_xywh(dx, dy, layer.width() as f32, layer.height() as f32)
+    else {
+        return;
+    };
+    let paint = ts::Paint {
+        shader: ts::Pattern::new(
+            layer.as_ref(),
+            ts::SpreadMode::Pad,
+            ts::FilterQuality::Bilinear,
+            opacity,
+            ts::Transform::from_translate(dx, dy),
+        ),
+        anti_alias: true,
+        ..ts::Paint::default()
+    };
+    tgt.pm.fill_path(
+        &ts::PathBuilder::from_rect(rect),
+        &paint,
+        ts::FillRule::Winding,
+        ts::Transform::identity(),
+        None,
+    );
+}
+
+/// Composite a checked external image source-over at its bounds.
+fn composite_external(
+    tgt: &mut Target,
+    rgba: &[u8],
+    bounds: &Region,
+    pool: &mut Pool,
+) -> Result<(), Error> {
+    let (w, h) = (bounds.w as u32, bounds.h as u32);
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
+    let premultiplied = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
+    let mut fixed = None;
+    if !premultiplied {
+        let mut v = pool.bytes(rgba.len())?;
+        for (d, s) in v
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(rgba.as_chunks::<4>().0.iter())
+        {
+            let a = s[3];
+            d.copy_from_slice(&[s[0].min(a), s[1].min(a), s[2].min(a), a]);
+        }
+        fixed = Some(v);
+    }
+    let src = fixed.as_deref().unwrap_or(rgba);
+    if let Some(img) = ts::PixmapRef::from_bytes(src, w, h) {
+        tgt.pm.draw_pixmap(
+            bounds.x as i32 - tgt.ox,
+            bounds.y as i32 - tgt.oy,
+            img,
+            &ts::PixmapPaint::default(),
+            ts::Transform::identity(),
+            None,
+        );
+    }
+    if let Some(v) = fixed {
+        pool.give(v);
+    }
+    Ok(())
+}
+
+/// Check the scene before drawing anything: every external slot (in masks, children and noise
+/// shape bodies too, visible or not) and the rule that a group's transform cannot go with an
+/// effect (blur and colour matrix run in the parent's pixel grid, which a transform would bend).
+fn check(ops: &[Op], ctx: &Ctx) -> Result<(), Error> {
+    for op in ops {
+        match op {
+            Op::External { slot, bounds } => {
+                external(ctx, *slot, bounds)?;
+            }
+            Op::Group {
+                opts,
+                mask,
+                children,
+            } => {
+                if opts.transform.is_some() && layer::has_effects(opts) {
+                    return Err(Error::Invalid("group transform with blur or colour matrix"));
+                }
+                if let Some(m) = mask {
+                    check(m, ctx)?;
+                }
+                check(children, ctx)?;
+            }
+            Op::NoiseLayers { shape, .. } => check(shape, ctx)?,
+            Op::Fill { .. } | Op::Stroke { .. } | Op::Grain(_) => {}
         }
     }
     Ok(())

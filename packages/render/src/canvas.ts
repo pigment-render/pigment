@@ -16,7 +16,11 @@ export type ColorSpace = "srgb" | "linear"; // SVG color-interpolation-filters; 
 export interface DrawOpts { opacity?: number; transform?: Matrix }
 export interface NoiseSource { type: "turbulence" | "fractalNoise"; baseFrequency: number | [number, number]; octaves: number; seed: number; stitch?: boolean }
 export interface NoiseLayer { source: number; matrix: number[]; opacity?: number; blur?: number }
-export interface GroupOpts { opacity?: number; region?: Region; transform?: Matrix; blur?: number; colorMatrix?: number[]; colorSpace?: ColorSpace; mask?: (c: Canvas) => void }
+export interface GroupOpts {
+  opacity?: number; region?: Region; transform?: Matrix; blur?: number; colorMatrix?: number[]; colorSpace?: ColorSpace;
+  /** SVG luminance mask (mask-type luminance, the default) in the parent's user space over the whole canvas, not moved by `transform`: mask value = (0.2126 r + 0.7152 g + 0.0722 b) x alpha of the drawn mask, on sRGB values (resvg's and tiny-skia's formula). */
+  mask?: (c: Canvas) => void;
+}
 export interface Canvas {
   readonly width: number;
   readonly height: number;

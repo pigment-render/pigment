@@ -113,6 +113,24 @@ pub fn box_blur(buf: &mut [f32], w: usize, h: usize, sigma: f32, tmp: &mut Vec<f
     }
 }
 
+/// [`box_blur`] on 8-bit values (0..=255 held in f32), rounding to whole numbers after every
+/// pass, ties to even, as resvg's RGBA8 box blur does. Used where a layer must match resvg's
+/// 8-bit filter pipeline.
+pub fn box_blur_8bit(buf: &mut [f32], w: usize, h: usize, sigma: f32, tmp: &mut Vec<f32>) {
+    let radii = box_radii(sigma);
+    tmp.resize(w * h, 0.0);
+    let mut acc = vec![0f32; w];
+    for &r in &radii {
+        if r == 0 {
+            continue;
+        }
+        vert(buf, tmp, w, h, r, &mut acc);
+        tmp.iter_mut().for_each(|v| *v = v.round_ties_even());
+        horz(tmp, buf, w, h, r);
+        buf.iter_mut().for_each(|v| *v = v.round_ties_even());
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // IIR blur attribution.
 //

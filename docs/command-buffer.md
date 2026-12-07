@@ -158,6 +158,16 @@ whole buffer (externals inside groups, masks and noise shape bodies included). T
 any other numbering with `slot`. The host supplies one rasterised image per slot, in that order. `bounds` are integer device pixels (pixels of the output image,
 after the crop), stored as `f32`.
 
+### Groups
+
+A group's `transform` applies to its children only; its `region` and mask body are in the
+parent's user space (at the top level, the canvas's). `region` is the layer's box: it clips the
+children, and with blur or a colour matrix it is the filter region. The mask is a luminance mask
+(luminance x alpha, as `canvas.ts` documents). A blur of 0 or less is none. The decoder accepts a
+transform together with blur or a colour matrix (the format can express it), but the renderer
+rejects such a scene before drawing with `Error::Invalid`. The full rendering rules are in
+`crates/pigment-render/src/render.rs`.
+
 ### Defaults the writer fills in
 
 Absent optional numbers are written as these values (not as absent): opacity 1, blur 0, dash

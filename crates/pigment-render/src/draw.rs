@@ -67,6 +67,28 @@ pub(crate) fn stroke(
     canvas.stroke_path(&path, &paint, &stroke, ts, None);
 }
 
+/// A device-space box holding every pixel a fill (`stroke` `None`) or stroke of `shape` can touch,
+/// before antialiasing. Conservative: control points bound curves, and a stroke grows the box by
+/// half its width times the miter limit (which covers joins and square caps). `None` when the
+/// shape draws nothing.
+pub(crate) fn bounds(
+    shape: &Shape,
+    stroke: Option<&StrokeStyle>,
+    opts: &DrawOpts,
+    base: ts::Transform,
+) -> Option<ts::Rect> {
+    let ts = full_transform(opts, base)?;
+    let mut r = path(shape)?.bounds();
+    if let Some(s) = stroke {
+        if s.width <= 0.0 {
+            return None;
+        }
+        let e = s.width / 2.0 * MITER_LIMIT;
+        r = r.outset(e, e)?;
+    }
+    r.transform(ts)
+}
+
 /// `base * opts.transform`, or `None` when it is singular or not finite (nothing would show).
 fn full_transform(opts: &DrawOpts, base: ts::Transform) -> Option<ts::Transform> {
     let ts = match &opts.transform {
@@ -295,6 +317,6 @@ fn spread_mode(s: Spread) -> ts::SpreadMode {
 }
 
 /// Clamp to 0..1. Decoded numbers are finite, so no NaN reaches here.
-fn unit(v: f32) -> f32 {
+pub(crate) fn unit(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
 }

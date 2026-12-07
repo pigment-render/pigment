@@ -6,8 +6,8 @@ mod common;
 use common::{Region, assert_matches_svg, pixel};
 use pigment_render::builder::SceneBuilder;
 use pigment_render::cmd::{
-    DrawOpts, FillRule, GroupOpts, LineCap, LineJoin, Matrix, Paint, Region as CmdRegion, Segment,
-    Shape, Spread, Stop, StrokeStyle,
+    ColorSpace, DrawOpts, FillRule, GrainOpts, GroupOpts, LineCap, LineJoin, Matrix, NoiseKind,
+    NoiseSource, Paint, Region as CmdRegion, Segment, Shape, Spread, Stop, StrokeStyle,
 };
 use pigment_render::{Error, External, Image, Quality, render};
 
@@ -652,25 +652,72 @@ fn external_slot_without_image_errors() {
     ));
 }
 
-/// Ops that later tasks implement return an error instead of silently drawing nothing.
+/// Ops that later tasks implement (noise layers and grain, Task 6) return an error instead of
+/// silently drawing nothing, also inside a group.
 #[test]
 fn unimplemented_ops_error() {
     let mut b = SceneBuilder::new(16, 16);
     b.group(GroupOpts::default(), None, |b| {
-        b.fill(
-            Shape::Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 4.0,
-                h: 4.0,
-                rx: 0.0,
+        b.grain(GrainOpts {
+            source: NoiseSource {
+                kind: NoiseKind::FractalNoise,
+                base_frequency: [0.8, 0.8],
+                octaves: 2,
+                seed: 1,
+                stitch: true,
             },
-            Paint::Solid(hex(0xffffff, 1.0)),
-            DrawOpts::default(),
-        );
+            matrix: [0.0; 20],
+            tile_w: 16.0,
+            tile_h: 16.0,
+            color_space: ColorSpace::Linear,
+            opacity: 0.1,
+        });
     });
     assert!(matches!(
         render(&b.finish(), Quality::Exact, &[]),
         Err(Error::Unsupported(_))
     ));
+}
+
+/// A focal point outside the circle: SVG 1.1 moves it onto the circle's edge; resvg (usvg) does
+/// the same before rendering, so the picture must match resvg.
+#[test]
+fn radial_focal_outside_circle() {
+    let mut b = SceneBuilder::new(100, 90);
+    b.fill(
+        Shape::Rect {
+            x: 5.0,
+            y: 5.0,
+            w: 90.0,
+            h: 80.0,
+            rx: 0.0,
+        },
+        Paint::Radial {
+            cx: 50.0,
+            cy: 45.0,
+            r: 20.0,
+            fx: 85.0,
+            fy: 60.0,
+            spread: Spread::Pad,
+            transform: None,
+            stops: vec![
+                stop(0.0, hex(0xffeeaa, 1.0)),
+                stop(0.5, hex(0xff4400, 0.8)),
+                stop(1.0, hex(0x2200aa, 1.0)),
+            ],
+        },
+        DrawOpts::default(),
+    );
+    let img = exact(b);
+    assert_matches_svg(
+        "radial_focal_outside_circle",
+        &img,
+        r##"<defs><radialGradient id="g" gradientUnits="userSpaceOnUse" cx="50" cy="45" r="20" fx="85" fy="60">
+              <stop offset="0" stop-color="#ffeeaa"/>
+              <stop offset="0.5" stop-color="#ff4400" stop-opacity="0.8"/>
+              <stop offset="1" stop-color="#2200aa"/>
+            </radialGradient></defs>
+            <rect x="5" y="5" width="90" height="80" fill="url(#g)"/>"##,
+        Region::around(5.0, 5.0, 95.0, 85.0, 1),
+    );
 }
