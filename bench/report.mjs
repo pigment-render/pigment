@@ -9,9 +9,12 @@ const ms = (v) => v.toFixed(1);
 const kb = (b) => (b >= 1024 * 1024 ? `${(b / 1024 / 1024).toFixed(1)} MB` : `${Math.round(b / 1024)} KB`);
 const pct = (v) => `${(v * 100).toFixed(3)}%`;
 const db = (v) => (v >= 999 ? "exact" : v.toFixed(2));
-const verdict = (row) => (row.engine === "resvg-js" ? "reference" : row.passesBar ? "pass" : "fail");
+const verdict = (row) => (row.engine === "resvg-js" ? "reference" : row.engine === "resvg-wasm" ? "context" : row.passesBar ? "pass" : "fail");
+const isNative = (x) => x.engine.startsWith("pigment-native");
+// Older results carried an absolute local path in the scene source: show a relative description instead.
+const clean = (t) => t.replace(/, from \/\S+ \(src\/generators\/nebula\.ts\)/, " (src/generators/nebula.ts, Seedwall branch pigment-nebula)");
 
-const engineOrder = ["resvg-js", "resvg-wasm", "pigment-wasm-fast", "pigment-wasm-exact", "pigment-native-fast", "pigment-native-exact"];
+const engineOrder = ["resvg-js", "resvg-wasm", "pigment-wasm-fast", "pigment-wasm-exact"];
 const lines = [];
 const w = (s = "") => lines.push(s);
 
@@ -29,16 +32,16 @@ w("node bench/run.mjs --check   # runs everything, exits non-zero if the fidelit
 w("node bench/report.mjs        # rewrites this page from bench/out/results.json");
 w("```");
 w();
-w("Set `SEEDWALL_DIR` to point the nebula scenes at another Seedwall checkout. The native Rust row needs a Rust toolchain; set `NO_NATIVE=1` to skip it.");
+w("Set `SEEDWALL_DIR` to point the nebula scenes at another Seedwall checkout. The native Rust table needs a Rust toolchain; set `NO_NATIVE=1` to skip it.");
 w();
 w("## Method");
 w();
 w(`- Each scene is drawn once through the Canvas contract. resvg gets the SVG from \`SvgCanvas\`; Pigment gets the command buffer from \`PigmentCanvas\`. The same drawing code feeds both.`);
 w(`- Timing is the median of ${r.config.runs} runs after ${r.config.warmups} warm-ups, in milliseconds, at 1920x1080 and 3840x2160.`);
 w("- Draw time includes building the scene (the SVG string, or the command buffer) and rasterising it. Encode time is PNG encoding of the finished pixels. They are reported separately.");
-w("- Fidelity: every engine is compared with resvg-js (native) on the same scene's `SvgCanvas` SVG, over every pixel and channel. The bar is PSNR at least 45 dB, at least 95% of pixels within 2 levels, at least 99.5% within 4 levels, and no pixel off by more than 16. Pigment must meet all four. resvg-wasm is shown for context.");
+w("- Fidelity: every engine is compared with resvg-js (native) on the same scene's `SvgCanvas` SVG, over every pixel and channel. The bar is PSNR at least 45 dB, at least 95% of pixels within 2 levels, at least 99.5% within 4 levels, and no pixel off by more than 16. Pigment WASM Fast and Exact must meet all four; rows that miss are marked fail and listed under Fidelity misses. resvg-wasm is shown for context. PSNR is computed over all four RGBA channels; these scenes are opaque, so alpha is always 255 (the same as the test helper in packages/render/test/helpers.ts).");
 w("- Pigment encodes two ways. \"small\" compresses harder, \"speed\" encodes faster and writes a much larger file. Both sizes are shown so the trade is visible. Pigment writes an RGB PNG for these opaque images; resvg writes RGBA.");
-w("- Fast mode may compute blurred content on a coarser grid, inside the fidelity bar. Exact is the reference path.");
+w("- Fast mode may compute blurred content on a coarser grid. It is meant to stay inside the fidelity bar; rows that miss it are marked fail and listed below. Exact is the reference path.");
 w("- sharp from SVG is not included: it rasterises with librsvg, a different reference, and a planning review judged adding it premature.");
 w();
 w("## Machine");
@@ -52,15 +55,15 @@ w(`- Generated: ${r.generatedAt}`);
 w();
 w("## Scene sources");
 w();
-w(`- Nebula scenes use ${r.nebulaSource}.`);
-for (const s of r.scenes.filter((s) => !s.id.includes("nebula") && s.id !== "milky-way")) w(`- ${s.title}: ${s.source}`);
+w(`- Nebula scenes use ${clean(r.nebulaSource)}.`);
+for (const s of r.scenes.filter((s) => !s.id.includes("nebula") && s.id !== "milky-way")) w(`- ${s.title}: ${clean(s.source)}`);
 w();
 
 for (const scene of r.scenes) {
   w(`## ${scene.title}`);
   w();
   for (const size of ["1080p", "4K"]) {
-    const rows = r.rows.filter((x) => x.scene === scene.id && x.size === size).sort((a, b) => engineOrder.indexOf(a.engine) - engineOrder.indexOf(b.engine));
+    const rows = r.rows.filter((x) => x.scene === scene.id && x.size === size && !isNative(x)).sort((a, b) => engineOrder.indexOf(a.engine) - engineOrder.indexOf(b.engine));
     if (!rows.length) continue;
     w(`### ${size} (${rows[0].width}x${rows[0].height})`);
     w();
@@ -73,22 +76,45 @@ for (const scene of r.scenes) {
       w(`| ${row.label} | ${ms(row.drawMs)} | ${enc} | ${totals} | ${db(f.psnr)} | ${pct(f.within2)} | ${pct(f.within4)} | ${f.maxErr} | ${verdict(row)} |`);
     }
     w();
-    const notes = rows.filter((x) => x.fidelityNote && x.engine !== "resvg-js");
-    for (const n of notes) w(`${n.label}: fidelity is ${n.fidelityNote}.`);
-    if (notes.length) w();
+    const ref = rows.find((x) => x.engine === "resvg-js");
+    for (const [eng, name] of [["pigment-wasm-fast", "Fast"], ["pigment-wasm-exact", "Exact"]]) {
+      const row = rows.find((x) => x.engine === eng);
+      if (ref && row && row.drawMs > ref.drawMs) w(`Pigment ${name} is slower than resvg-js here on draw (${ms(row.drawMs)} vs ${ms(ref.drawMs)} ms).`);
+      if (ref && row) {
+        const best = Math.min(...row.encodes.map((e) => row.drawMs + e.ms));
+        if (best > ref.drawMs + ref.encodes[0].ms) w(`Pigment ${name} is slower than resvg-js here on draw plus encode (best ${ms(best)} vs ${ms(ref.drawMs + ref.encodes[0].ms)} ms).`);
+      }
+    }
+    w();
   }
 }
 
+const nat = r.rows.filter(isNative);
+if (nat.length) {
+  w("## Native Rust (a Rust copy of the scene, not comparable to the rows above)");
+  w();
+  w("These rows come from one run of `cargo run --release --bin nebula-bench`, which draws its own Rust copy of the nebula violet scene at 1920x1080 (not Seedwall's draw code, not the SvgCanvas SVG) and does its own warm-up and median of 9. Its fidelity is measured against Pigment native Exact on that Rust scene, not against resvg-js, so there is no bar verdict here.");
+  w();
+  w("| Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | Fidelity vs Pigment Exact |");
+  w("|---|---|---|---|---|");
+  for (const row of nat) {
+    const enc = row.encodes.map((e) => `${e.name} ${ms(e.ms)} (${kb(e.bytes)})`).join("; ");
+    const totals = row.encodes.map((e) => `${e.name} ${ms(row.drawMs + e.ms)}`).join("; ");
+    const f = row.engine === "pigment-native-fast" && row.fidelity && row.fidelityNote !== "not measured" ? `PSNR ${db(row.fidelity.psnr)} dB, ${pct(row.fidelity.within2)} within 2, ${pct(row.fidelity.within4)} within 4, max error ${row.fidelity.maxErr}` : "not measured (it is the reference)";
+    w(`| ${row.label} | ${ms(row.drawMs)} | ${enc} | ${totals} | ${f} |`);
+  }
+  w();
+}
+
 const fails = r.rows.filter((x) => x.engine.startsWith("pigment-wasm") && !x.passesBar);
-w("## Fidelity misses");
+w("## Known misses");
 w();
 if (!fails.length) w("Every Pigment WASM row meets the bar.");
-for (const x of fails) w(`- ${x.label}, ${x.scene} ${x.size}: PSNR ${db(x.fidelity.psnr)} dB, ${pct(x.fidelity.within2)} within 2, ${pct(x.fidelity.within4)} within 4, max error ${x.fidelity.maxErr} (the limit is 16). This is a real miss, not hidden, and it is the first thing tuning must fix.`);
+else { w("Pigment WASM rows that miss the bar. The native table has no verdicts, so it is not part of this list."); w(); }
+for (const x of fails) w(`- ${x.label}, ${x.scene} ${x.size}: PSNR ${db(x.fidelity.psnr)} dB, ${pct(x.fidelity.within2)} within 2, ${pct(x.fidelity.within4)} within 4, max error ${x.fidelity.maxErr} (the limit is 16). This row is marked fail in its table.`);
 w();
 w("## Reading the numbers");
 w();
-w("- Where Pigment is slower than resvg on a scene, the table says so. The tuning work in stage 1 aims at the nebula and the other blur and noise heavy scenes, not the plain gradient.");
-w("- The native Rust rows come from `cargo run --release --bin nebula-bench`, which draws its own Rust copy of the nebula violet scene at 1080p. Its Fast fidelity is Fast against Exact on that scene; its Exact row reuses the WASM Exact fidelity because it is the same Rust code.");
 w("- Numbers depend on the machine. Rerun on yours before quoting them.");
 w();
 

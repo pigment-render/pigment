@@ -21,7 +21,7 @@ export interface NebulaSource { label: string; scenes: Scene[] }
 export async function loadNebulaScenes(): Promise<NebulaSource | undefined> {
   const dir = resolve(process.env.SEEDWALL_DIR ?? WORKTREE);
   let root = dir;
-  let label = `Seedwall's real nebula draw(), from ${dir} (src/generators/nebula.ts)`;
+  let label = "Seedwall's real nebula draw() (src/generators/nebula.ts, Seedwall branch pigment-nebula)";
   let draw: Draw | undefined;
   if (existsSync(`${dir}/src/generators/nebula.ts`)) {
     draw = ((await import(pathToFileURL(`${dir}/src/generators/nebula.ts`).href)) as { nebula: Gen }).nebula.draw;

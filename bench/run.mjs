@@ -31,11 +31,11 @@ if (args.has("--validate")) process.exit(validate() ? 0 : 1);
 
 // ---------- helpers ----------
 const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
-function time(fn) {
+function time(fn, dispose = () => {}) {
   let last;
-  for (let i = 0; i < WARMUPS; i++) last = fn();
+  for (let i = 0; i < WARMUPS; i++) { dispose(last); last = fn(); }
   const t = [];
-  for (let i = 0; i < RUNS; i++) { const s = performance.now(); last = fn(); t.push(performance.now() - s); }
+  for (let i = 0; i < RUNS; i++) { dispose(last); const s = performance.now(); last = fn(); t.push(performance.now() - s); }
   return { ms: median(t), last };
 }
 
@@ -91,9 +91,12 @@ for (const scene of scenes) {
     const enc = time(() => ref.last.asPng());
     add({ ...base, engine: "resvg-js", label: "resvg-js (native)", drawMs: ref.ms, encodes: [{ name: "default", ms: enc.ms, bytes: enc.last.length }], fidelity: full, fidelityNote: "the reference" });
 
-    const wasm = time(() => new ResvgWasm(svgOf(), { font: { loadSystemFonts: false } }).render());
+    // Free the wasm objects after each run so memory does not grow across runs.
+    const wasm = time(() => { const r = new ResvgWasm(svgOf(), { font: { loadSystemFonts: false } }); const img = r.render(); r.free(); return img; }, (img) => img?.free());
     const wenc = time(() => wasm.last.asPng());
-    add({ ...base, engine: "resvg-wasm", label: "resvg-wasm", drawMs: wasm.ms, encodes: [{ name: "default", ms: wenc.ms, bytes: wenc.last.length }], fidelity: fidelity(new Uint8Array(wasm.last.pixels), refPixels, size.w) });
+    const wfid = fidelity(new Uint8Array(wasm.last.pixels), refPixels, size.w);
+    wasm.last.free();
+    add({ ...base, engine: "resvg-wasm", label: "resvg-wasm", drawMs: wasm.ms, encodes: [{ name: "default", ms: wenc.ms, bytes: wenc.last.length }], fidelity: wfid });
 
     for (const exact of [false, true]) {
       const draw = time(() => {
@@ -121,10 +124,9 @@ if (!process.env.NO_NATIVE && scenes.some((s) => s.id === "nebula-violet")) {
     const fe = out.match(/Fast vs Exact: PSNR ([\d.]+) dB, ([\d.]+)% within ±2, ([\d.]+)% within ±4, max error (\d+)/);
     const f = line("Fast"), e = line("Exact");
     if (!f || !e || !fe) throw new Error("could not read nebula-bench output");
-    const wasmExact = rows.find((r) => r.scene === "nebula-violet" && r.size === "1080p" && r.engine === "pigment-wasm-exact");
     const mk = (m, engine, label, fid, note) => ({ scene: "nebula-violet", size: "1080p", width: 1920, height: 1080, engine, label, drawMs: +m[1], encodes: [{ name: "small", ms: +m[2], bytes: +m[3] * 1024 }, { name: "speed", ms: +m[4], bytes: +m[5] * 1024 }], fidelity: fid, fidelityNote: note });
-    add(mk(f, "pigment-native-fast", "Pigment native Fast", { psnr: +fe[1], within2: +fe[2] / 100, within4: +fe[3] / 100, maxErr: +fe[4], pixels: 1920 * 1080 }, "Fast against Native Exact, from nebula-bench (its own Rust scene)"));
-    if (wasmExact) add(mk(e, "pigment-native-exact", "Pigment native Exact", wasmExact.fidelity, "same Rust code as the WASM Exact row; numbers copied from that row"));
+    add(mk(f, "pigment-native-fast", "Pigment native Fast", { psnr: +fe[1], within2: +fe[2] / 100, within4: +fe[3] / 100, maxErr: +fe[4], pixels: 1920 * 1080 }, "vs Pigment native Exact on the Rust copy of the scene"));
+    add(mk(e, "pigment-native-exact", "Pigment native Exact", null, "not measured"));
     native = out;
   } catch (err) {
     console.error(`native row skipped: ${err.message}`);
