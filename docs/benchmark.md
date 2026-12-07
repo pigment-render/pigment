@@ -31,7 +31,8 @@ Set `SEEDWALL_DIR` to point the nebula scenes at another Seedwall checkout. The 
 - Node: v22.20.0
 - Rust: rustc 1.100.1 (20ddd0171 2026-11-25)
 - Versions: @pigment/render 0.0.0, pigment-render crate 0.1.0, @resvg/resvg-js 2.6.2, @resvg/resvg-wasm 2.6.2
-- Generated: 2026-12-07T21:04:46.017Z
+- Generated: 2026-12-07T21:03:20.000Z
+- Native Rust rows taken separately: 2026-12-07T21:04:46.017Z (repository at 203e606)
 
 ## Scene sources
 
@@ -172,7 +173,7 @@ Pigment Exact is slower than resvg-js here on draw (41.2 vs 30.5 ms).
 
 ## Native Rust (a Rust copy of the scene, not comparable to the rows above)
 
-These rows come from one run of `cargo run --release --bin nebula-bench`, which draws its own Rust copy of the nebula violet scene at 1920x1080 (not Seedwall's draw code, not the SvgCanvas SVG) and does its own warm-up and median of 9. Its fidelity is measured against Pigment native Exact on that Rust scene, not against resvg-js, so there is no bar verdict here.
+These rows come from one run of `cargo run --release --bin nebula-bench`, which draws its own Rust copy of the nebula violet scene at 1920x1080 (not Seedwall's draw code, not the SvgCanvas SVG) and does its own warm-up and median of 9. These rows were taken in a separate pass at 2026-12-07T21:04:46.017Z, not in the run at 2026-12-07T21:03:20.000Z that produced the other tables. Its fidelity is measured against Pigment native Exact on that Rust scene, not against resvg-js, so there is no bar verdict here.
 
 | Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | Fidelity vs Pigment Exact |
 |---|---|---|---|---|

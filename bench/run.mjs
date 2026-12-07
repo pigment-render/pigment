@@ -78,7 +78,11 @@ let scenes = [...(nebula?.scenes ?? []), ogCard, noise, gradient];
 if (process.env.SCENES) scenes = scenes.filter((s) => process.env.SCENES.split(",").includes(s.id));
 
 const nativeOnly = args.has("--native-only"); // redo only the native rows, keeping the other rows of the existing results.json
-const rows = nativeOnly ? JSON.parse(readFileSync(OUT, "utf8")).rows.filter((r) => !r.engine.startsWith("pigment-native")) : [];
+let prev;
+if (nativeOnly) {
+  try { prev = JSON.parse(readFileSync(OUT, "utf8")); } catch { console.error("--native-only needs an existing bench/out/results.json: run `node bench/run.mjs` first"); process.exit(1); }
+}
+const rows = [];
 const add = (row) => { rows.push(row); console.log(`${row.scene} ${row.size} ${row.label}: draw ${row.drawMs.toFixed(1)} ms, ${row.encodes.map((e) => `${e.name} ${e.ms.toFixed(1)} ms ${(e.bytes / 1024).toFixed(0)} KB`).join(", ")}`); };
 
 for (const scene of nativeOnly ? [] : scenes) {
@@ -135,6 +139,15 @@ if (!process.env.NO_NATIVE && scenes.some((s) => s.id === "nebula-violet")) {
   } catch (err) {
     console.error(`native row skipped: ${err.message}`);
   }
+}
+
+if (nativeOnly) {
+  // Replace the old native rows only after a successful native run; otherwise leave the file untouched.
+  if (!rows.length) { console.error("native run failed: bench/out/results.json left untouched"); process.exit(1); }
+  const merged = { ...prev, nativeGeneratedAt: new Date().toISOString(), nativeBuild: sh("git", ["rev-parse", "--short", "HEAD"]), rows: [...prev.rows.filter((r) => !r.engine.startsWith("pigment-native")), ...rows.map((r) => ({ ...r, passesBar: null }))] };
+  writeFileSync(OUT, JSON.stringify(merged, null, 2));
+  console.log(`wrote ${OUT} (native rows only)`);
+  process.exit(args.has("--check") ? (validate() ? 0 : 1) : 0);
 }
 
 const results = {

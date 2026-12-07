@@ -52,6 +52,7 @@ w(`- Node: ${r.machine.node}`);
 w(`- Rust: ${r.machine.rust}`);
 w(`- Versions: @pigment/render ${r.versions.pigmentRender}, pigment-render crate ${r.versions.pigmentRenderCrate}, @resvg/resvg-js ${r.versions.resvgJs}, @resvg/resvg-wasm ${r.versions.resvgWasm}`);
 w(`- Generated: ${r.generatedAt}`);
+if (r.nativeGeneratedAt) w(`- Native Rust rows taken separately: ${r.nativeGeneratedAt}${r.nativeBuild ? ` (repository at ${r.nativeBuild})` : ""}`);
 w();
 w("## Scene sources");
 w();
@@ -93,7 +94,8 @@ const nat = r.rows.filter(isNative);
 if (nat.length) {
   w("## Native Rust (a Rust copy of the scene, not comparable to the rows above)");
   w();
-  w("These rows come from one run of `cargo run --release --bin nebula-bench`, which draws its own Rust copy of the nebula violet scene at 1920x1080 (not Seedwall's draw code, not the SvgCanvas SVG) and does its own warm-up and median of 9. Its fidelity is measured against Pigment native Exact on that Rust scene, not against resvg-js, so there is no bar verdict here.");
+  const sep = r.nativeGeneratedAt && r.nativeGeneratedAt !== r.generatedAt ? ` These rows were taken in a separate pass at ${r.nativeGeneratedAt}, not in the run at ${r.generatedAt} that produced the other tables.` : "";
+  w(`These rows come from one run of \`cargo run --release --bin nebula-bench\`, which draws its own Rust copy of the nebula violet scene at 1920x1080 (not Seedwall's draw code, not the SvgCanvas SVG) and does its own warm-up and median of 9.${sep} Its fidelity is measured against Pigment native Exact on that Rust scene, not against resvg-js, so there is no bar verdict here.`);
   w();
   w("| Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | Fidelity vs Pigment Exact |");
   w("|---|---|---|---|---|");
