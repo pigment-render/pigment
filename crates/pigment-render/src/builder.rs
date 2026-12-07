@@ -150,6 +150,18 @@ impl SceneBuilder {
         slot
     }
 
+    /// Append the ops of another builder's finished buffer (its header and `End` byte dropped).
+    /// For writers that build a body separately (`crate::scenes`); the spliced ops must not
+    /// contain externals, whose slots would not be renumbered.
+    #[doc(hidden)]
+    pub fn raw_ops(&mut self, finished: &[u8]) {
+        const HEADER: usize = 20;
+        if finished.len() > HEADER {
+            self.buf
+                .extend_from_slice(&finished[HEADER..finished.len() - 1]);
+        }
+    }
+
     /// Close the buffer (writes `End`) and return its bytes.
     pub fn finish(mut self) -> Vec<u8> {
         self.u8(op::END);

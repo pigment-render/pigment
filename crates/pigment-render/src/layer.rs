@@ -170,13 +170,13 @@ pub(crate) fn mask(
     Ok(())
 }
 
-struct Tables {
-    to_linear: [u8; 256],
-    to_srgb: [u8; 256],
+pub(crate) struct Tables {
+    pub(crate) to_linear: [u8; 256],
+    pub(crate) to_srgb: [u8; 256],
 }
 
 /// resvg's 8-bit sRGB <-> linearRGB tables (`round(255 * f(i / 255))`, checked equal to them).
-fn tables() -> &'static Tables {
+pub(crate) fn tables() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
     T.get_or_init(|| {
         let mut t = Tables {
@@ -203,7 +203,7 @@ fn tables() -> &'static Tables {
 }
 
 /// resvg's `demultiply_alpha`: `c / a` rounded, on 8-bit channels.
-fn demultiply(p: &mut [u8]) {
+pub(crate) fn demultiply(p: &mut [u8]) {
     let a = f32::from(p[3]) / 255.0;
     for c in &mut p[..3] {
         *c = (f32::from(*c) / a + 0.5) as u8;
@@ -211,7 +211,7 @@ fn demultiply(p: &mut [u8]) {
 }
 
 /// resvg's `multiply_alpha`.
-fn multiply(p: &mut [u8]) {
+pub(crate) fn multiply(p: &mut [u8]) {
     let a = f32::from(p[3]) / 255.0;
     for c in &mut p[..3] {
         *c = (f32::from(*c) * a + 0.5) as u8;
@@ -220,7 +220,7 @@ fn multiply(p: &mut [u8]) {
 
 /// Unpremultiply, map the colour channels through `table`, premultiply (resvg's colour space
 /// conversion of a premultiplied image).
-fn convert(data: &mut [u8], table: &[u8; 256]) {
+pub(crate) fn convert(data: &mut [u8], table: &[u8; 256]) {
     for p in data.as_chunks_mut::<4>().0.iter_mut() {
         demultiply(p);
         for c in &mut p[..3] {
@@ -231,8 +231,9 @@ fn convert(data: &mut [u8], table: &[u8; 256]) {
 }
 
 /// `feColorMatrix type="matrix"` on unpremultiplied 8-bit channels, as resvg does.
-fn color_matrix(data: &mut [u8], m: &ColorMatrix) {
-    let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+pub(crate) fn color_matrix(data: &mut [u8], m: &ColorMatrix) {
+    // resvg's `from_normalized` truncates.
+    let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
     for p in data.as_chunks_mut::<4>().0.iter_mut() {
         demultiply(p);
         let [r, g, b, a] = [p[0], p[1], p[2], p[3]].map(|c| f32::from(c) / 255.0);
@@ -247,7 +248,7 @@ fn color_matrix(data: &mut [u8], m: &ColorMatrix) {
 /// resvg's 8-bit arithmetic: the box blur rounds every pass (ties to even); the IIR (sigma < 2)
 /// runs in f64 on `value / 255` and truncates. Its scratch counts toward the live-byte budget
 /// while in use.
-fn blur_rgba(
+pub(crate) fn blur_rgba(
     data: &mut [u8],
     w: usize,
     h: usize,

@@ -104,6 +104,59 @@ fn ellipse_edge_antialias() {
     assert!(img.rgba.chunks(4).any(|p| p[3] > 0 && p[3] < 255));
 }
 
+/// Small circles and rounded corners far from the origin: their curves must be the cubics usvg
+/// makes from arcs (in f64), or sub-pixel shapes cover pixels differently.
+#[test]
+fn small_curves_far_from_origin_match_usvg() {
+    let (w, h) = (480u32, 270u32);
+    let dots = [
+        (397.51617f32, 163.40799f32, 0.6768667f32),
+        (350.41364, 8.691133, 0.8784641),
+        (261.63898, 7.5819616, 0.8483547),
+        (108.772766, 0.49670628, 0.16200018),
+        (441.27, 233.9, 1.37),
+    ];
+    let mut b = SceneBuilder::new(w, h);
+    let mut svg = String::new();
+    for &(cx, cy, r) in &dots {
+        b.fill(
+            Shape::Ellipse {
+                cx,
+                cy,
+                rx: r,
+                ry: r,
+            },
+            Paint::Solid(hex(0xfff4e8, 1.0)),
+            DrawOpts::default(),
+        );
+        svg.push_str(&format!(
+            r##"<ellipse cx="{cx}" cy="{cy}" rx="{r}" ry="{r}" fill="#fff4e8"/>"##
+        ));
+    }
+    b.fill(
+        Shape::Rect {
+            x: 301.3,
+            y: 201.7,
+            w: 3.1,
+            h: 2.3,
+            rx: 0.9,
+        },
+        Paint::Solid(hex(0x88ccff, 1.0)),
+        DrawOpts::default(),
+    );
+    svg.push_str(
+        r##"<rect x="301.3" y="201.7" width="3.1" height="2.3" rx="0.9" fill="#88ccff"/>"##,
+    );
+    let img = exact(b);
+    let f = assert_matches_svg(
+        "small_curves_far_from_origin",
+        &img,
+        &svg,
+        Region::all(w, h),
+    );
+    assert_eq!(f.max_err, 0, "same cubics as usvg: {f}");
+}
+
 #[test]
 fn evenodd_hole() {
     let square = |x: f32, y: f32, s: f32| {
@@ -652,10 +705,9 @@ fn external_slot_without_image_errors() {
     ));
 }
 
-/// Ops that later tasks implement (noise layers and grain, Task 6) return an error instead of
-/// silently drawing nothing, also inside a group.
+/// Grain inside a group draws (Task 6 implemented it; it used to be an `Unsupported` error).
 #[test]
-fn unimplemented_ops_error() {
+fn grain_inside_group_draws() {
     let mut b = SceneBuilder::new(16, 16);
     b.group(GroupOpts::default(), None, |b| {
         b.grain(GrainOpts {
@@ -666,17 +718,23 @@ fn unimplemented_ops_error() {
                 seed: 1,
                 stitch: true,
             },
-            matrix: [0.0; 20],
+            matrix: [
+                0.0, 0.0, 0.0, 0.0, 1.0, //
+                0.0, 0.0, 0.0, 0.0, 1.0, //
+                0.0, 0.0, 0.0, 0.0, 1.0, //
+                0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
             tile_w: 16.0,
             tile_h: 16.0,
             color_space: ColorSpace::Linear,
-            opacity: 0.1,
+            opacity: 0.5,
         });
     });
-    assert!(matches!(
-        render(&b.finish(), Quality::Exact, &[]),
-        Err(Error::Unsupported(_))
-    ));
+    let img = exact(b);
+    assert!(
+        img.rgba.chunks(4).all(|p| p[3] > 0),
+        "grain covers the canvas"
+    );
 }
 
 /// A focal point outside the circle: SVG 1.1 moves it onto the circle's edge; resvg (usvg) does

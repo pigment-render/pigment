@@ -8,10 +8,14 @@ pub mod blur;
 pub mod builder;
 pub mod cmd;
 mod draw;
+mod effects;
 pub mod encode;
+mod fast;
 mod layer;
 mod render;
 pub mod rng;
+#[doc(hidden)]
+pub mod scenes;
 #[allow(unsafe_code)]
 mod simd;
 pub mod turb;

@@ -7,6 +7,7 @@ description = "Pigment's drawing engine: renders a Canvas command buffer to pixe
 
 [dependencies]
 fdeflate = "0.3"
+kurbo = "0.13"
 png = "0.18"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 

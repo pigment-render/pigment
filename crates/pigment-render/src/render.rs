@@ -1,9 +1,9 @@
 //! The public entry point: decode a command buffer and draw its scene.
 //!
 //! The canvas starts transparent; [`Image::rgba`] is premultiplied RGBA8. Device pixel (0, 0) is
-//! scene point (`view_x`, `view_y`). This stage draws fills, strokes, groups (with masks, colour
-//! matrix and blur) and externals; noise layers and grain (Task 6) return [`Error::Unsupported`],
-//! so nothing is dropped silently.
+//! scene point (`view_x`, `view_y`). It draws fills, strokes, groups (with masks, colour matrix
+//! and blur), externals, noise layers and grain (`crate::effects`). In [`Quality::Fast`], blurred
+//! content is computed on a coarse grid (`crate::fast`).
 //!
 //! # Groups
 //!
@@ -44,8 +44,8 @@ use std::fmt;
 use tiny_skia as ts;
 
 use crate::cmd::{DecodeError, GroupOpts, Op, Region, decode};
-use crate::draw;
 use crate::layer::{self, Pool};
+use crate::{draw, effects, fast};
 
 /// How hard to work. `Exact` is the reference; `Fast` may compute blurred content on a coarser
 /// grid but must still meet the fidelity bar. Geometry is drawn the same in both.
@@ -122,6 +122,7 @@ pub fn render(cmds: &[u8], quality: Quality, externals: &[External]) -> Result<I
         externals,
         width: scene.width,
         height: scene.height,
+        anchor: (-scene.view_x, -scene.view_y),
     };
     check(&scene.ops, &ctx)?;
     let mut pixmap = ts::Pixmap::new(scene.width, scene.height).ok_or(Error::Size)?;
@@ -141,40 +142,50 @@ pub fn render(cmds: &[u8], quality: Quality, externals: &[External]) -> Result<I
 }
 
 /// What every op needs besides its target.
-struct Ctx<'a, 'e> {
-    #[allow(dead_code)] // Read by Fast effects (Task 6).
-    quality: Quality,
+pub(crate) struct Ctx<'a, 'e> {
+    pub(crate) quality: Quality,
     externals: &'a [External<'e>],
     /// The output canvas size.
-    width: u32,
-    height: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    /// Where scene point (0, 0) lands in device pixels: Fast's coarse grids are anchored here,
+    /// so a crop computes the same cells as the full scene.
+    pub(crate) anchor: (f32, f32),
 }
 
 /// A pixmap and where it sits: its pixel (0, 0) is device pixel (`ox`, `oy`).
-struct Target<'p> {
-    pm: ts::PixmapMut<'p>,
-    ox: i32,
-    oy: i32,
+pub(crate) struct Target<'p> {
+    pub(crate) pm: ts::PixmapMut<'p>,
+    pub(crate) ox: i32,
+    pub(crate) oy: i32,
 }
 
 impl Target<'_> {
     /// `user` (user space to device) followed by the move into this pixmap.
-    fn local(&self, user: ts::Transform) -> ts::Transform {
+    pub(crate) fn local(&self, user: ts::Transform) -> ts::Transform {
         user.post_translate(-self.ox as f32, -self.oy as f32)
     }
 }
 
 /// A box of device pixels, `x0..x1` by `y0..y1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Bounds {
-    x0: i64,
-    y0: i64,
-    x1: i64,
-    y1: i64,
+pub(crate) struct Bounds {
+    pub(crate) x0: i64,
+    pub(crate) y0: i64,
+    pub(crate) x1: i64,
+    pub(crate) y1: i64,
 }
 
 impl Bounds {
-    fn intersect(self, o: Bounds) -> Option<Bounds> {
+    pub(crate) fn width(self) -> u32 {
+        (self.x1 - self.x0) as u32
+    }
+
+    pub(crate) fn height(self) -> u32 {
+        (self.y1 - self.y0) as u32
+    }
+
+    pub(crate) fn intersect(self, o: Bounds) -> Option<Bounds> {
         let b = Bounds {
             x0: self.x0.max(o.x0),
             y0: self.y0.max(o.y0),
@@ -184,7 +195,7 @@ impl Bounds {
         (b.x0 < b.x1 && b.y0 < b.y1).then_some(b)
     }
 
-    fn grow(self, d: i64) -> Bounds {
+    pub(crate) fn grow(self, d: i64) -> Bounds {
         Bounds {
             x0: self.x0 - d,
             y0: self.y0 - d,
@@ -200,7 +211,7 @@ fn px(v: f32) -> i64 {
 }
 
 /// Draw `ops` in paint order onto `tgt`. `user` maps user space to device pixels.
-fn draw_ops(
+pub(crate) fn draw_ops(
     ops: &[Op],
     tgt: &mut Target,
     user: ts::Transform,
@@ -226,9 +237,10 @@ fn draw_ops(
                 mask,
                 children,
             } => group(opts, mask.as_deref(), children, tgt, user, ctx, pool)?,
-            // TODO(Task 6): noise layers and grain.
-            Op::NoiseLayers { .. } => return Err(Error::Unsupported("noise layers")),
-            Op::Grain(_) => return Err(Error::Unsupported("grain")),
+            Op::NoiseLayers { opts, shape } => {
+                effects::noise_layers(opts, shape, tgt, user, ctx, pool)?
+            }
+            Op::Grain(opts) => effects::grain(opts, tgt, user, ctx, pool)?,
         }
     }
     Ok(())
@@ -260,16 +272,25 @@ fn group(
         Some(b) => b,
         None => return Ok(()),
     };
-    let (w, h) = ((b.x1 - b.x0) as u32, (b.y1 - b.y0) as u32);
-    let mut pm = pool.pixmap(w, h)?;
-    let mut lt = Target {
-        pm: pm.as_mut(),
-        ox: b.x0 as i32,
-        oy: b.y0 as i32,
+    let (w, h) = (b.width(), b.height());
+    let mut pm = if ctx.quality == Quality::Fast && fast::coarse(opts) {
+        // Children and effects on the coarse grid; `None` when it already composited the layer.
+        let direct = mask.is_none().then_some(opacity);
+        match fast::group_layer(opts, children, b, direct, tgt, inner, ctx, pool)? {
+            Some(pm) => pm,
+            None => return Ok(()),
+        }
+    } else {
+        let mut pm = pool.pixmap(w, h)?;
+        let mut lt = Target {
+            pm: pm.as_mut(),
+            ox: b.x0 as i32,
+            oy: b.y0 as i32,
+        };
+        draw_ops(children, &mut lt, inner, ctx, pool)?;
+        layer::effects(&mut pm, opts, pool)?;
+        pm
     };
-    draw_ops(children, &mut lt, inner, ctx, pool)?;
-    // The effect step. Task 6 adds Fast (coarse grid) here.
-    layer::effects(&mut pm, opts, pool)?;
     if let Some(mask_ops) = mask {
         let mut mpm = pool.pixmap(w, h)?;
         let mut mt = Target {
@@ -295,24 +316,14 @@ fn child_transform(opts: &GroupOpts, user: ts::Transform) -> ts::Transform {
 }
 
 /// The device box of a group's layer (see the module docs), or `None` when it draws nothing.
-fn layer_bounds(
+pub(crate) fn layer_bounds(
     opts: &GroupOpts,
     children: &[Op],
     user: ts::Transform,
     ctx: &Ctx,
 ) -> Option<Bounds> {
-    let (w, h) = (i64::from(ctx.width), i64::from(ctx.height));
     let effects = layer::has_effects(opts);
     let margin = i64::from(layer::effect_margin(opts));
-    // resvg's limit for any layer, plain or filtered: the canvas grown by twice its size each
-    // side. A smaller limit would cut content crossing the canvas edge, and tiny-skia's edge
-    // clipper changes cut curves even inside the canvas.
-    let limit = Bounds {
-        x0: -2 * w,
-        y0: -2 * h,
-        x1: 3 * w,
-        y1: 3 * h,
-    };
     let b = match opts.region {
         Some(r) => region_bounds(r, user)?,
         None => {
@@ -328,7 +339,32 @@ fn layer_bounds(
             }
         }
     };
-    b.intersect(limit)
+    b.intersect(layer_limit(ctx))
+}
+
+/// resvg's limit for any layer, plain or filtered: the canvas grown by twice its size each side.
+/// A smaller limit would cut content crossing the canvas edge, and tiny-skia's edge clipper
+/// changes cut curves even inside the canvas.
+pub(crate) fn layer_limit(ctx: &Ctx) -> Bounds {
+    let (w, h) = (i64::from(ctx.width), i64::from(ctx.height));
+    Bounds {
+        x0: -2 * w,
+        y0: -2 * h,
+        x1: 3 * w,
+        y1: 3 * h,
+    }
+}
+
+/// The canvas grown by [`FALLBACK_MARGIN`] plus `reach`: where a layer that does not fit the
+/// memory budget is cut to.
+pub(crate) fn fallback_box(ctx: &Ctx, reach: i64) -> Bounds {
+    Bounds {
+        x0: 0,
+        y0: 0,
+        x1: i64::from(ctx.width),
+        y1: i64::from(ctx.height),
+    }
+    .grow(FALLBACK_MARGIN + reach)
 }
 
 /// How far past the canvas a layer reaches when its resvg-sized box does not fit the budget.
@@ -357,19 +393,12 @@ fn fit_budget(b: Bounds, opts: &GroupOpts, masked: bool, ctx: &Ctx, pool: &Pool)
     if pool.fits(need(b)) {
         return Some(b);
     }
-    let canvas = Bounds {
-        x0: 0,
-        y0: 0,
-        x1: i64::from(ctx.width),
-        y1: i64::from(ctx.height),
-    };
-    let reach = FALLBACK_MARGIN + i64::from(layer::effect_margin(opts));
-    b.intersect(canvas.grow(reach))
+    b.intersect(fallback_box(ctx, i64::from(layer::effect_margin(opts))))
 }
 
 /// The pixel box of a region under `user`: resvg's rounding of a filter region (floor the
 /// origin, ceil the size). `None` when the region has no area.
-fn region_bounds(r: Region, user: ts::Transform) -> Option<Bounds> {
+pub(crate) fn region_bounds(r: Region, user: ts::Transform) -> Option<Bounds> {
     if r.w <= 0.0 || r.h <= 0.0 {
         return None;
     }
@@ -423,7 +452,7 @@ fn content_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Option<ts::Rect
 
 /// Draw `layer` (placed at `b`) onto `tgt` with `opacity`, the way resvg composites a group layer:
 /// a pattern of the layer filling its box.
-fn composite(tgt: &mut Target, layer: &ts::Pixmap, b: Bounds, opacity: f32) {
+pub(crate) fn composite(tgt: &mut Target, layer: &ts::Pixmap, b: Bounds, opacity: f32) {
     let (dx, dy) = (
         (b.x0 - i64::from(tgt.ox)) as f32,
         (b.y0 - i64::from(tgt.oy)) as f32,

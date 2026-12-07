@@ -15,8 +15,6 @@ use crate::cmd::{
 
 /// SVG's default `stroke-miterlimit`.
 const MITER_LIMIT: f32 = 4.0;
-/// Bezier handle length for a quarter ellipse, as a fraction of the radius.
-const KAPPA: f32 = 0.552_284_8;
 
 /// An SVG-order matrix as a tiny-skia transform.
 pub(crate) fn transform(m: &Matrix) -> ts::Transform {
@@ -153,32 +151,59 @@ fn path(shape: &Shape) -> Option<ts::Path> {
     pb.finish()
 }
 
-/// Four quarter-ellipse cubics, starting at the rightmost point and going clockwise (on screen),
-/// the way usvg converts `<ellipse>` (an arc per quadrant).
+/// Four quarter-ellipse arcs, starting at the rightmost point and going clockwise (on screen),
+/// as usvg converts `<ellipse>`.
 fn ellipse(pb: &mut ts::PathBuilder, cx: f32, cy: f32, rx: f32, ry: f32) {
-    let (kx, ky) = (rx * KAPPA, ry * KAPPA);
     pb.move_to(cx + rx, cy);
-    pb.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
-    pb.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
-    pb.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
-    pb.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+    arc_to(pb, rx, ry, cx, cy + ry);
+    arc_to(pb, rx, ry, cx - rx, cy);
+    arc_to(pb, rx, ry, cx, cy - ry);
+    arc_to(pb, rx, ry, cx + rx, cy);
     pb.close();
 }
 
-/// A rect with quarter-ellipse corners, in SVG's order: top edge first, clockwise on screen.
+/// A rect with quarter-ellipse corners, in usvg's order: top edge first, clockwise on screen.
 fn rounded_rect(pb: &mut ts::PathBuilder, x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) {
-    let (r, b) = (x + w, y + h);
-    let (kx, ky) = (rx * KAPPA, ry * KAPPA);
     pb.move_to(x + rx, y);
-    pb.line_to(r - rx, y);
-    pb.cubic_to(r - rx + kx, y, r, y + ry - ky, r, y + ry);
-    pb.line_to(r, b - ry);
-    pb.cubic_to(r, b - ry + ky, r - rx + kx, b, r - rx, b);
-    pb.line_to(x + rx, b);
-    pb.cubic_to(x + rx - kx, b, x, b - ry + ky, x, b - ry);
+    pb.line_to(x + w - rx, y);
+    arc_to(pb, rx, ry, x + w, y + ry);
+    pb.line_to(x + w, y + h - ry);
+    arc_to(pb, rx, ry, x + w - rx, y + h);
+    pb.line_to(x + rx, y + h);
+    arc_to(pb, rx, ry, x, y + h - ry);
     pb.line_to(x, y + ry);
-    pb.cubic_to(x, y + ry - ky, x + rx - kx, y, x + rx, y);
+    arc_to(pb, rx, ry, x + rx, y);
     pb.close();
+}
+
+/// SVG's small clockwise arc from the last point to `(x, y)`, as the cubics usvg makes of it
+/// (kurbo, in f64). Small curves far from the origin cover pixels differently when the control
+/// points are rounded differently, so this copies usvg rather than using a handle constant.
+fn arc_to(pb: &mut ts::PathBuilder, rx: f32, ry: f32, x: f32, y: f32) {
+    let Some(from) = pb.last_point() else {
+        return;
+    };
+    let arc = kurbo::SvgArc {
+        from: kurbo::Point::new(f64::from(from.x), f64::from(from.y)),
+        to: kurbo::Point::new(f64::from(x), f64::from(y)),
+        radii: kurbo::Vec2::new(f64::from(rx), f64::from(ry)),
+        x_rotation: 0.0,
+        large_arc: false,
+        sweep: true,
+    };
+    match kurbo::Arc::from_svg_arc(&arc) {
+        Some(arc) => arc.to_cubic_beziers(0.1, |p1, p2, p| {
+            pb.cubic_to(
+                p1.x as f32,
+                p1.y as f32,
+                p2.x as f32,
+                p2.y as f32,
+                p.x as f32,
+                p.y as f32,
+            );
+        }),
+        None => pb.line_to(x, y),
+    }
 }
 
 /// tiny-skia's stroke for `style`, or `None` when the width is not positive.

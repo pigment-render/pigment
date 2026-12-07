@@ -401,3 +401,179 @@ impl ReferenceTurbulence {
         sum
     }
 }
+
+/// resvg's feTurbulence in its own f64 arithmetic, all four channels per call (they share the
+/// lattice lookups; each channel's arithmetic is exactly resvg's). Used where a render must match
+/// resvg to the bit (Exact noise layers and grain tiles).
+pub struct ExactTurbulence {
+    sel: [u16; B_LEN],
+    /// `g[lattice][channel] = [gx, gy]`.
+    g: Vec<[[f64; 2]; 4]>,
+}
+
+/// One feTurbulence primitive as resvg evaluates it over a `tile_w` x `tile_h` pixel region.
+#[derive(Clone, Copy, Debug)]
+pub struct ExactParams {
+    /// Base frequency, already adjusted for stitching when `stitch` is set.
+    pub freq: (f64, f64),
+    pub octaves: u32,
+    pub fractal: bool,
+    pub stitch: bool,
+    /// Width and height of the filter region in pixels (resvg's stitch tile).
+    pub tile_w: f64,
+    pub tile_h: f64,
+}
+
+impl ExactParams {
+    /// resvg's setup: with `stitch`, each base frequency moves to the nearer of the two that fit a
+    /// whole number of lattice cells into the region (`tile_w` x `tile_h` pixels).
+    pub fn new(
+        freq: (f64, f64),
+        octaves: u32,
+        fractal: bool,
+        stitch: bool,
+        tile_w: f64,
+        tile_h: f64,
+    ) -> Self {
+        let adj = |f: f64, size: f64| {
+            if !stitch || f == 0.0 {
+                return f;
+            }
+            let lo = (size * f).floor() / size;
+            let hi = (size * f).ceil() / size;
+            if f / lo < hi / f { lo } else { hi }
+        };
+        ExactParams {
+            freq: (adj(freq.0, tile_w), adj(freq.1, tile_h)),
+            octaves,
+            fractal,
+            stitch,
+            tile_w,
+            tile_h,
+        }
+    }
+}
+
+impl ExactTurbulence {
+    pub fn new(seed: i32) -> Self {
+        let (sel, g) = lattice(seed);
+        let g = (0..B_LEN)
+            .map(|i| [g[0][i], g[1][i], g[2][i], g[3][i]])
+            .collect();
+        ExactTurbulence { sel, g }
+    }
+
+    /// The four turbulence sums at noise point (`x`, `y`) for the pixel at (`px`, `py`) of the
+    /// filter region (resvg derives its stitch wrap from the pixel position, not the point).
+    pub fn sums(&self, x: f64, y: f64, px: f64, py: f64, p: &ExactParams) -> [f64; 4] {
+        let (fx, fy) = p.freq;
+        let mut stitch = p.stitch.then(|| {
+            let width = (p.tile_w * fx + 0.5) as i32;
+            let height = (p.tile_h * fy + 0.5) as i32;
+            Stitch {
+                width,
+                height,
+                wrap_x: (px * fx + PERLIN_N + width as f64) as i32,
+                wrap_y: (py * fy + PERLIN_N + height as f64) as i32,
+            }
+        });
+        let (mut x, mut y) = (x * fx, y * fy);
+        let mut ratio = 1.0;
+        let mut sum = [0f64; 4];
+        for _ in 0..p.octaves {
+            let n = self.noise4(x, y, &stitch);
+            for k in 0..4 {
+                sum[k] += if p.fractal { n[k] } else { n[k].abs() } / ratio;
+            }
+            x *= 2.0;
+            y *= 2.0;
+            ratio *= 2.0;
+            if let Some(s) = stitch.as_mut() {
+                s.width *= 2;
+                s.wrap_x = 2 * s.wrap_x - PERLIN_N as i32;
+                s.height *= 2;
+                s.wrap_y = 2 * s.wrap_y - PERLIN_N as i32;
+            }
+        }
+        sum
+    }
+
+    /// The RGBA8 resvg's feTurbulence writes (not premultiplied).
+    pub fn pixel(&self, x: f64, y: f64, px: f64, py: f64, p: &ExactParams) -> [u8; 4] {
+        let s = self.sums(x, y, px, py, p);
+        s.map(|v| {
+            let n = if p.fractal {
+                (v * 255.0 + 255.0) / 2.0
+            } else {
+                v * 255.0
+            };
+            // resvg: f32_bound(0, n as f32, 255) + 0.5, truncated.
+            let n = n as f32;
+            let n = if n > 255.0 {
+                255.0
+            } else if n >= 0.0 {
+                n
+            } else {
+                0.0
+            };
+            (n + 0.5) as u8
+        })
+    }
+
+    #[inline(always)]
+    fn noise4(&self, x: f64, y: f64, stitch: &Option<Stitch>) -> [f64; 4] {
+        let t = x + PERLIN_N;
+        let mut bx0 = t as i32;
+        let mut bx1 = bx0 + 1;
+        let rx0 = t - t as i64 as f64;
+        let rx1 = rx0 - 1.0;
+        let t = y + PERLIN_N;
+        let mut by0 = t as i32;
+        let mut by1 = by0 + 1;
+        let ry0 = t - t as i64 as f64;
+        let ry1 = ry0 - 1.0;
+        if let Some(s) = stitch {
+            if bx0 >= s.wrap_x {
+                bx0 -= s.width;
+            }
+            if bx1 >= s.wrap_x {
+                bx1 -= s.width;
+            }
+            if by0 >= s.wrap_y {
+                by0 -= s.height;
+            }
+            if by1 >= s.wrap_y {
+                by1 -= s.height;
+            }
+        }
+        let (bx0, bx1, by0, by1) = (
+            (bx0 & BM) as usize,
+            (bx1 & BM) as usize,
+            (by0 & BM) as usize,
+            (by1 & BM) as usize,
+        );
+        // Masked to 0..=255 and `sel` holds 0..=255, so every index is below B_LEN.
+        let sel = |k: usize| self.sel[k] as usize;
+        let i = sel(bx0);
+        let j = sel(bx1);
+        let (b00, b10, b01, b11) = (sel(i + by0), sel(j + by0), sel(i + by1), sel(j + by1));
+        let sx = rx0 * rx0 * (3.0 - 2.0 * rx0);
+        let sy = ry0 * ry0 * (3.0 - 2.0 * ry0);
+        let lerp = |t: f64, a: f64, b: f64| a + t * (b - a);
+        let mut out = [0f64; 4];
+        for (k, o) in out.iter_mut().enumerate() {
+            let q = self.g[b00][k];
+            let u = rx0 * q[0] + ry0 * q[1];
+            let q = self.g[b10][k];
+            let v = rx1 * q[0] + ry0 * q[1];
+            let a = lerp(sx, u, v);
+            let q = self.g[b01][k];
+            let u = rx0 * q[0] + ry1 * q[1];
+            let q = self.g[b11][k];
+            let v = rx1 * q[0] + ry1 * q[1];
+            let b = lerp(sx, u, v);
+            *o = lerp(sy, a, b);
+        }
+        out
+    }
+}

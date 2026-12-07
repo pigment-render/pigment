@@ -1,0 +1,1094 @@
+//! Fast quality: content that will be blurred is computed on a coarse grid.
+//!
+//! Content blurred with deviation σ (device pixels) is computed on a grid of step
+//! `s = clamp(round(0.75 σ), 1, 16)` ([`step`]), per layer, anchored to scene coordinates (cell
+//! edges at scene multiples of `s`, so a crop computes the same cells as the full scene), blurred
+//! there with `σ / s`, and upsampled (Catmull-Rom). Masks and everything after the blur run at
+//! full resolution. A layer whose content is one flat colour times coverage keeps alpha only and
+//! blurs one channel. Arithmetic is f32 instead of resvg's 8-bit steps (the 8-bit truncations of
+//! the noise pipeline, and the 8-bit linearRGB to sRGB conversion, are kept: they shift the
+//! result visibly).
+//!
+//! The grid blur copies resvg's box blur (σ >= 2): its five box passes, each turned into a box of
+//! the same variance in cells, with the cells outside the layer box cleared after each pass the
+//! way resvg pads each pass with transparent pixels (`grid_blur`). Near the box edge the cells
+//! are then extended past it (`extend_edges`) so the upsampling does not lean on those zeros.
+//!
+//! - Groups with a blur whose step is above 1: the children are drawn straight into the grid (at
+//!   up to 4 x 4 pixels per cell, then averaged) when nothing in them depends on the device pixel
+//!   grid, else drawn at full resolution and averaged down. Cells half outside the layer box
+//!   count only the part inside it. The colour space conversion runs on the drawing, the colour
+//!   matrix on the grid, the conversion back to sRGB after upsampling.
+//! - Noise layers: per layer, the step of its blur. The shape's alpha is drawn once (on the grid
+//!   of the steps' common divisor, summed into the others), the turbulence is computed per cell
+//!   (only where the shape shows), the colour matrix and the arithmetic composite per cell, the
+//!   blur on the grid; the merge, the conversion to sRGB and the composite run per output pixel.
+//!   Layers whose step is 1 (blur under 2, resvg's recursive blur, or none) are made as Exact
+//!   makes them (`effects::exact_layers`).
+
+use tiny_skia as ts;
+
+use crate::blur;
+use crate::cmd::{ColorSpace, GroupOpts, NoiseKind, NoiseLayersOpts, NoiseSource, Op, Paint};
+use crate::draw;
+use crate::layer::{self, Pool};
+use crate::render::{Bounds, Ctx, Error, Target, draw_ops};
+use crate::turb::{ExactParams, ExactTurbulence, Turbulence};
+
+/// Drawing pixels per cell side when content is drawn straight into a grid.
+const SUPERSAMPLE: usize = 4;
+
+/// The largest grid step.
+pub(crate) const MAX_STEP: usize = 16;
+
+/// The grid step for content blurred with deviation `sigma` (device pixels).
+pub(crate) fn step(sigma: f32) -> usize {
+    let s = (0.75 * sigma).round();
+    if s.is_nan() {
+        1
+    } else {
+        s.clamp(1.0, MAX_STEP as f32) as usize
+    }
+}
+
+/// Whether a group's blur runs on a coarse grid in Fast.
+pub(crate) fn coarse(opts: &GroupOpts) -> bool {
+    opts.blur >= blur::MIN_SIGMA && step(opts.blur) > 1
+}
+
+/// A grid of `gw` x `gh` cells of `s` device pixels; cell (i, j) covers device x from
+/// `x0 + i s` to `x0 + (i + 1) s` (and likewise y).
+#[derive(Clone, Copy, Debug)]
+struct Grid {
+    x0: f64,
+    y0: f64,
+    s: usize,
+    gw: usize,
+    gh: usize,
+}
+
+impl Grid {
+    /// The cells (anchored at `anchor`, the device position of scene point (0, 0)) that cover `b`,
+    /// plus one on each side.
+    fn covering(b: Bounds, s: usize, anchor: (f32, f32)) -> Grid {
+        let sf = s as f64;
+        let (ax, ay) = (f64::from(anchor.0), f64::from(anchor.1));
+        // One empty cell past each side: the blur spreads into it as it would past the layer
+        // box, so upsampling near the box edge interpolates the falloff instead of clamping.
+        let kx0 = ((b.x0 as f64 - ax) / sf).floor() - 1.0;
+        let kx1 = ((b.x1 as f64 - ax) / sf).ceil() + 1.0;
+        let ky0 = ((b.y0 as f64 - ay) / sf).floor() - 1.0;
+        let ky1 = ((b.y1 as f64 - ay) / sf).ceil() + 1.0;
+        Grid {
+            x0: ax + kx0 * sf,
+            y0: ay + ky0 * sf,
+            s,
+            gw: ((kx1 - kx0) as usize).max(1),
+            gh: ((ky1 - ky0) as usize).max(1),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.gw * self.gh
+    }
+}
+
+/// The share of each of `n` cells (from device `origin`, `s` wide) inside device `lo..hi`.
+fn cover(origin: f64, s: usize, n: usize, lo: i64, hi: i64) -> Vec<f32> {
+    let sf = s as f64;
+    (0..n)
+        .map(|i| {
+            let c0 = origin + i as f64 * sf;
+            let inside = (c0 + sf).min(hi as f64) - c0.max(lo as f64);
+            (inside.max(0.0) / sf) as f32
+        })
+        .collect()
+}
+
+/// An interpolation tap: four cells and their weights.
+#[derive(Clone, Copy, Debug)]
+struct Tap {
+    i: [u32; 4],
+    w: [f32; 4],
+}
+
+impl Tap {
+    #[inline(always)]
+    fn apply(&self, p: &[f32]) -> f32 {
+        let i = self.i.map(|v| v as usize);
+        p[i[0]] * self.w[0] + p[i[1]] * self.w[1] + p[i[2]] * self.w[2] + p[i[3]] * self.w[3]
+    }
+}
+
+/// Catmull-Rom taps for device pixels `lo..hi` over `n` cell centres (cell `i` centred at
+/// `origin + (i + 0.5) s`); cells past the ends repeat the end cell. A cubic, not bilinear: the
+/// grid is about one blur deviation per cell, where a straight line between cells is visibly
+/// off on blurred edges.
+fn taps(origin: f64, s: usize, n: usize, lo: i64, hi: i64) -> Vec<Tap> {
+    let last = n as i64 - 1;
+    (lo..hi)
+        .map(|p| {
+            let g = (p as f64 + 0.5 - origin) / s as f64 - 0.5;
+            let i = g.floor();
+            let t = (g - i) as f32;
+            let i = i as i64;
+            let (t2, t3) = (t * t, t * t * t);
+            let w = [
+                (-t3 + 2.0 * t2 - t) * 0.5,
+                (3.0 * t3 - 5.0 * t2 + 2.0) * 0.5,
+                (-3.0 * t3 + 4.0 * t2 + t) * 0.5,
+                (t3 - t2) * 0.5,
+            ];
+            let at = |k: i64| (i + k).clamp(0, last.max(0)) as u32;
+            Tap {
+                i: [at(-1), at(0), at(1), at(2)],
+                w,
+            }
+        })
+        .collect()
+}
+
+/// Whether `ops` can be drawn at the grid's scale: nothing in them is tied to the device pixel
+/// grid (blurs and colour matrices, noise, grain) or placed in device pixels (externals).
+fn scalable(ops: &[Op]) -> bool {
+    ops.iter().all(|op| match op {
+        Op::Fill { .. } | Op::Stroke { .. } => true,
+        Op::Group {
+            opts,
+            mask,
+            children,
+        } => {
+            !layer::has_effects(opts) && mask.as_deref().is_none_or(scalable) && scalable(children)
+        }
+        _ => false,
+    })
+}
+
+/// The one colour (straight sRGB 0..1) every leaf of `ops` paints with, if there is one: the
+/// layer is then that colour times its alpha.
+fn flat_color(ops: &[Op]) -> Option<[f32; 3]> {
+    fn walk(ops: &[Op], c: &mut Option<[f32; 3]>) -> bool {
+        for op in ops {
+            match op {
+                Op::Fill {
+                    paint: Paint::Solid(col),
+                    ..
+                }
+                | Op::Stroke {
+                    paint: Paint::Solid(col),
+                    ..
+                } => {
+                    let rgb = [draw::unit(col[0]), draw::unit(col[1]), draw::unit(col[2])];
+                    match c {
+                        None => *c = Some(rgb),
+                        Some(p) if *p == rgb => {}
+                        Some(_) => return false,
+                    }
+                }
+                Op::Group { opts, children, .. } if opts.color_matrix.is_none() => {
+                    if !walk(children, c) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+    let mut c = None;
+    if walk(ops, &mut c) { c } else { None }
+}
+
+/// `ops` drawn into the grid as premultiplied 0..1 planes, `[a]` when `alpha_only` else
+/// `[r, g, b, a]`, each cell counting only its part inside `b`. `full` caches a full resolution
+/// drawing of `ops` over `b` between calls (for content that cannot be drawn scaled).
+#[allow(clippy::too_many_arguments)]
+fn grid_planes(
+    ops: &[Op],
+    g: &Grid,
+    b: Bounds,
+    user: ts::Transform,
+    ctx: &Ctx,
+    pool: &mut Pool,
+    alpha_only: bool,
+    linear: bool,
+    max_q: usize,
+    full: &mut Option<ts::Pixmap>,
+) -> Result<Vec<Vec<f32>>, Error> {
+    let n = g.len();
+    let channels: &[usize] = if alpha_only { &[3] } else { &[0, 1, 2, 3] };
+    let mut planes = vec![vec![0f32; n]; channels.len()];
+    if scalable(ops) && full.is_none() {
+        // Drawn at `q` pixels per cell and averaged down: tiny-skia places antialiased edges to
+        // a quarter of a pixel, which at one pixel per cell would move edges by up to s / 8.
+        let q = g.s.min(max_q).max(1);
+        let (pw, ph) = (g.gw * q, g.gh * q);
+        let mut pm = pool.pixmap(pw as u32, ph as u32)?;
+        let k = q as f32 / g.s as f32;
+        let t = user
+            .post_translate(-g.x0 as f32, -g.y0 as f32)
+            .post_scale(k, k);
+        {
+            let mut tgt = Target {
+                pm: pm.as_mut(),
+                ox: 0,
+                oy: 0,
+            };
+            draw_ops(ops, &mut tgt, t, ctx, pool)?;
+        }
+        if linear {
+            layer::convert(pm.data_mut(), &layer::tables().to_linear);
+        }
+        let data = pm.data();
+        for y in 0..ph {
+            let row = &data[y * pw * 4..(y + 1) * pw * 4];
+            let base = (y / q) * g.gw;
+            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                let cell = base + x / q;
+                for (p, &c) in planes.iter_mut().zip(channels) {
+                    p[cell] += f32::from(px[c]);
+                }
+            }
+        }
+        pool.give(pm.take());
+        let wx = cover(g.x0, g.s, g.gw, b.x0, b.x1);
+        let wy = cover(g.y0, g.s, g.gh, b.y0, b.y1);
+        let norm = 1.0 / (255.0 * (q * q) as f32);
+        for p in planes.iter_mut() {
+            for (row, &fy) in p.chunks_exact_mut(g.gw).zip(&wy) {
+                for (v, &fx) in row.iter_mut().zip(&wx) {
+                    *v *= fx * fy * norm;
+                }
+            }
+        }
+        return Ok(planes);
+    }
+    if full.is_none() {
+        let mut pm = pool.pixmap(b.width(), b.height())?;
+        let mut tgt = Target {
+            pm: pm.as_mut(),
+            ox: b.x0 as i32,
+            oy: b.y0 as i32,
+        };
+        draw_ops(ops, &mut tgt, user, ctx, pool)?;
+        if linear {
+            layer::convert(pm.data_mut(), &layer::tables().to_linear);
+        }
+        *full = Some(pm);
+    }
+    let Some(pm) = full.as_ref() else {
+        return Ok(planes);
+    };
+    // Average the full resolution pixels into the cells holding their centres.
+    let (w, h) = (b.width() as usize, b.height() as usize);
+    let sf = g.s as f64;
+    let cell = |p: i64, origin: f64, n: usize| {
+        (((p as f64 + 0.5 - origin) / sf).floor().max(0.0) as usize).min(n - 1)
+    };
+    let cx: Vec<usize> = (0..w).map(|x| cell(b.x0 + x as i64, g.x0, g.gw)).collect();
+    let data = pm.data();
+    for y in 0..h {
+        let j = cell(b.y0 + y as i64, g.y0, g.gh);
+        let row = &data[y * w * 4..(y + 1) * w * 4];
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+            let k = j * g.gw + cx[x];
+            for (p, &c) in planes.iter_mut().zip(channels) {
+                p[k] += f32::from(px[c]);
+            }
+        }
+    }
+    let norm = 1.0 / (255.0 * (g.s * g.s) as f32);
+    for p in planes.iter_mut() {
+        p.iter_mut().for_each(|v| *v *= norm);
+    }
+    Ok(planes)
+}
+
+/// The grid blur copies resvg's: five box passes per axis, with everything outside the layer
+/// box cleared after each pass (resvg pads each pass with transparent pixels). A box `w` pixels
+/// wide becomes, on the grid, a box with fractional end taps of the same variance in cells
+/// (`(w^2 - 1) / 12 / s^2`). Cells partly outside the box are scaled by their share inside it
+/// after each pass (`inside`). When nothing is near enough to the box edge to be cut, the five
+/// passes are folded into one kernel per axis.
+fn grid_blur(buf: &mut [f32], g: &Grid, sigma: f32, inside: &Inside, tmp: &mut Vec<f32>) {
+    let kernels = pass_kernels(sigma, g.s);
+    if kernels.is_empty() {
+        return;
+    }
+    let (w, h) = (g.gw, g.gh);
+    let reach: usize = kernels.iter().map(|k| k.len() / 2).sum::<usize>() + 1;
+    let near = |i: usize, lo: usize, hi: usize| i < lo + reach || i + reach >= hi;
+    let touches = buf.iter().enumerate().any(|(k, &v)| {
+        v != 0.0 && (near(k % w, inside.x_lo, inside.x_hi) || near(k / w, inside.y_lo, inside.y_hi))
+    });
+    tmp.clear();
+    tmp.resize(w * h, 0.0);
+    if !touches {
+        let k = kernels
+            .iter()
+            .skip(1)
+            .fold(kernels[0].clone(), |acc, k| convolve(&acc, k));
+        cols(buf, tmp, w, h, &k);
+        rows(tmp, buf, w, &k);
+        return;
+    }
+    for k in &kernels {
+        cols(buf, tmp, w, h, k);
+        for (row, &wy) in tmp.chunks_exact_mut(w).zip(&inside.y) {
+            row.iter_mut().for_each(|v| *v *= wy);
+        }
+        rows(tmp, buf, w, k);
+        for row in buf.chunks_exact_mut(w) {
+            for (v, &wx) in row.iter_mut().zip(&inside.x) {
+                *v *= wx;
+            }
+        }
+    }
+}
+
+/// Prepares blurred cells for upsampling near the layer box edge, where resvg's result stops
+/// sharply: a cell mostly inside the box holds its inside part's average times its share, so it
+/// is divided by the share; cells outside (or barely inside) are extrapolated linearly from the
+/// two nearest inside ones, per axis. Only pixels inside the box are written, so these cells
+/// only steer the interpolation; without this it would lean towards the zeros past the edge and
+/// darken the last pixels inside.
+fn extend_edges(buf: &mut [f32], g: &Grid, inside: &Inside) {
+    let (w, h) = (g.gw, g.gh);
+    let fix = |line: &mut [f32], share: &[f32]| {
+        let valid = |f: f32| f >= MIN_SHARE;
+        for (v, &f) in line.iter_mut().zip(share) {
+            if valid(f) && f < 1.0 {
+                *v /= f;
+            }
+        }
+        let Some(lo) = share.iter().position(|&f| valid(f)) else {
+            return;
+        };
+        let hi = share.iter().rposition(|&f| valid(f)).unwrap_or(lo);
+        let extrapolate = |line: &[f32], a: usize, b: usize, d: f32| {
+            let va = line[a];
+            if a == b {
+                va
+            } else {
+                (va + (va - line[b]) * d).max(0.0)
+            }
+        };
+        for i in 0..lo {
+            line[i] = extrapolate(line, lo, (lo + 1).min(hi), (lo - i) as f32);
+        }
+        for i in hi + 1..line.len() {
+            line[i] = extrapolate(line, hi, hi.saturating_sub(1).max(lo), (i - hi) as f32);
+        }
+    };
+    for row in buf.chunks_exact_mut(w) {
+        fix(row, &inside.x);
+    }
+    let mut col = vec![0f32; h];
+    for x in 0..w {
+        for (y, c) in col.iter_mut().enumerate() {
+            *c = buf[y * w + x];
+        }
+        fix(&mut col, &inside.y);
+        for (y, c) in col.iter().enumerate() {
+            buf[y * w + x] = *c;
+        }
+    }
+}
+
+/// The least share inside the layer box for a cell's value to be trusted near the edge.
+const MIN_SHARE: f32 = 0.25;
+
+/// The five pass kernels (odd length, normalised) for a blur of `sigma` pixels on a grid of step
+/// `s`: resvg's boxes for sigma >= 2, else five equal passes of a Gaussian's variance (resvg's
+/// IIR filter there approximates a Gaussian). Empty when there is no blur.
+fn pass_kernels(sigma: f32, s: usize) -> Vec<Vec<f32>> {
+    if sigma < blur::MIN_SIGMA {
+        return Vec::new();
+    }
+    let s2 = (s * s) as f32;
+    let variances: Vec<f32> = if sigma >= blur::BOX_THRESHOLD {
+        blur::box_radii(sigma)
+            .iter()
+            .map(|&r| (r * (r + 1)) as f32 / 3.0 / s2)
+            .collect()
+    } else {
+        vec![sigma * sigma / 5.0 / s2; 5]
+    };
+    variances
+        .into_iter()
+        .filter(|&v| v > 0.0)
+        .map(box_kernel)
+        .collect()
+}
+
+/// A symmetric box with fractional end taps whose variance is `v` (cells squared): weight 1 for
+/// `|d| <= n`, `f` at `|d| = n + 1`.
+fn box_kernel(v: f32) -> Vec<f32> {
+    let mut n = 0usize;
+    loop {
+        let nf = n as f32;
+        let sn = nf * (nf + 1.0) * (2.0 * nf + 1.0) / 3.0;
+        let f = (v * (2.0 * nf + 1.0) - sn) / (2.0 * ((nf + 1.0) * (nf + 1.0) - v));
+        if (0.0..=1.0).contains(&f) || n > 4096 {
+            let f = f.clamp(0.0, 1.0);
+            let mut k = vec![1.0f32; 2 * n + 3];
+            k[0] = f;
+            k[2 * n + 2] = f;
+            let t: f32 = k.iter().sum();
+            k.iter_mut().for_each(|x| *x /= t);
+            return k;
+        }
+        n += 1;
+    }
+}
+
+/// The full convolution of two odd kernels.
+fn convolve(a: &[f32], b: &[f32]) -> Vec<f32> {
+    let mut out = vec![0f32; a.len() + b.len() - 1];
+    for (i, &x) in a.iter().enumerate() {
+        for (j, &y) in b.iter().enumerate() {
+            out[i + j] += x * y;
+        }
+    }
+    out
+}
+
+/// Each row of `src` (`w` wide) convolved with the odd kernel `k` into `dst`, zeros outside.
+/// Tap by tap over whole rows, which vectorises.
+fn rows(src: &[f32], dst: &mut [f32], w: usize, k: &[f32]) {
+    let r = k.len() / 2;
+    for (s, d) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+        d.fill(0.0);
+        if s.iter().all(|&v| v == 0.0) {
+            continue;
+        }
+        for (j, &kv) in k.iter().enumerate() {
+            // dst[x] += kv * src[x + j - r], for the x where that source exists.
+            if j >= r {
+                let o = j - r;
+                if o < w {
+                    for (dv, sv) in d[..w - o].iter_mut().zip(&s[o..]) {
+                        *dv += kv * sv;
+                    }
+                }
+            } else {
+                let o = r - j;
+                if o < w {
+                    for (dv, sv) in d[o..].iter_mut().zip(&s[..w - o]) {
+                        *dv += kv * sv;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Each column of `src` (`w` x `h`) convolved with the odd kernel `k` into `dst`, zeros outside.
+fn cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, k: &[f32]) {
+    let r = k.len() / 2;
+    dst.fill(0.0);
+    for y in 0..h {
+        let lo = y.saturating_sub(r);
+        let hi = (y + r).min(h - 1);
+        let out = &mut dst[y * w..(y + 1) * w];
+        for yi in lo..=hi {
+            let kv = k[yi + r - y];
+            for (o, v) in out.iter_mut().zip(&src[yi * w..(yi + 1) * w]) {
+                *o += v * kv;
+            }
+        }
+    }
+}
+
+/// Each cell's share inside the layer box, per column and row, and the range of cells that
+/// are wholly inside.
+struct Inside {
+    x: Vec<f32>,
+    y: Vec<f32>,
+    x_lo: usize,
+    x_hi: usize,
+    y_lo: usize,
+    y_hi: usize,
+}
+
+impl Inside {
+    fn new(g: &Grid, b: Bounds) -> Inside {
+        let x = cover(g.x0, g.s, g.gw, b.x0, b.x1);
+        let y = cover(g.y0, g.s, g.gh, b.y0, b.y1);
+        let range = |v: &[f32]| {
+            let lo = v.iter().position(|&f| f >= 1.0).unwrap_or(0);
+            let hi = v.iter().rposition(|&f| f >= 1.0).map_or(0, |i| i + 1);
+            (lo, hi)
+        };
+        let (x_lo, x_hi) = range(&x);
+        let (y_lo, y_hi) = range(&y);
+        Inside {
+            x,
+            y,
+            x_lo,
+            x_hi,
+            y_lo,
+            y_hi,
+        }
+    }
+}
+
+/// A Fast group layer (see the module docs). With `direct` set (no mask follows) and one flat
+/// colour, the layer is composited onto `tgt` with opacity `direct` and `None` is returned;
+/// otherwise the layer (the box `b`, premultiplied sRGB) is returned for the mask and composite.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn group_layer(
+    opts: &GroupOpts,
+    children: &[Op],
+    b: Bounds,
+    direct: Option<f32>,
+    tgt: &mut Target,
+    user: ts::Transform,
+    ctx: &Ctx,
+    pool: &mut Pool,
+) -> Result<Option<ts::Pixmap>, Error> {
+    let s = step(opts.blur);
+    let g = Grid::covering(b, s, ctx.anchor);
+    let flat = if opts.color_matrix.is_none() {
+        flat_color(children)
+    } else {
+        None
+    };
+    let linear = opts.color_space == ColorSpace::Linear;
+    let mut full = None;
+    let mut planes = grid_planes(
+        children,
+        &g,
+        b,
+        user,
+        ctx,
+        pool,
+        flat.is_some(),
+        flat.is_none() && linear,
+        SUPERSAMPLE,
+        &mut full,
+    )?;
+    if let Some(f) = full {
+        pool.give(f.take());
+    }
+    if let (None, Some(m)) = (flat, opts.color_matrix.as_ref()) {
+        color_matrix(&mut planes, m);
+    }
+    let mut tmp = Vec::new();
+    let inside = Inside::new(&g, b);
+    for p in planes.iter_mut() {
+        grid_blur(p, &g, opts.blur, &inside, &mut tmp);
+        extend_edges(p, &g, &inside);
+    }
+    if let (Some(c), Some(opacity)) = (flat, direct) {
+        let layers = [Layer {
+            grid: g,
+            color: Some(c),
+            planes,
+        }];
+        merge_onto(tgt, &layers, b, false, opacity);
+        return Ok(None);
+    }
+    let mut pm = pool.pixmap(b.width(), b.height())?;
+    {
+        let layers = [Layer {
+            grid: g,
+            color: flat,
+            planes,
+        }];
+        let mut lt = Target {
+            pm: pm.as_mut(),
+            ox: b.x0 as i32,
+            oy: b.y0 as i32,
+        };
+        // Into a transparent layer, so the merge's source-over is a plain write; flat layers keep
+        // their colour through the colour space round trip, so only general ones convert.
+        merge_onto(&mut lt, &layers, b, linear && flat.is_none(), 1.0);
+    }
+    Ok(Some(pm))
+}
+
+/// The colour matrix on premultiplied `[r, g, b, a]` planes, on unpremultiplied values (also
+/// where alpha is 0, as resvg does).
+fn color_matrix(planes: &mut [Vec<f32>], m: &crate::cmd::ColorMatrix) {
+    let [r, g, b, a] = planes else {
+        return;
+    };
+    for i in 0..a.len() {
+        let al = a[i];
+        let c = if al > 0.0 {
+            [r[i] / al, g[i] / al, b[i] / al].map(|v| v.min(1.0))
+        } else {
+            [0.0; 3]
+        };
+        let row = |k: usize| {
+            (c[0] * m[k] + c[1] * m[k + 1] + c[2] * m[k + 2] + al * m[k + 3] + m[k + 4])
+                .clamp(0.0, 1.0)
+        };
+        let out_a = row(15);
+        r[i] = row(0) * out_a;
+        g[i] = row(5) * out_a;
+        b[i] = row(10) * out_a;
+        a[i] = out_a;
+    }
+}
+
+/// One blurred layer on its grid: alpha only with a flat colour, else premultiplied RGBA planes.
+struct Layer {
+    grid: Grid,
+    color: Option<[f32; 3]>,
+    planes: Vec<Vec<f32>>,
+}
+
+/// Upsample `layers` (Catmull-Rom), merge them source-over in order, convert to sRGB when `linear`,
+/// and composite the result with `opacity` onto `tgt` over the device box `b`.
+fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opacity: f32) {
+    let (tw, th) = (i64::from(tgt.pm.width()), i64::from(tgt.pm.height()));
+    let (ox, oy) = (i64::from(tgt.ox), i64::from(tgt.oy));
+    let x_lo = b.x0.max(ox);
+    let x_hi = b.x1.min(ox + tw);
+    let y_lo = b.y0.max(oy);
+    let y_hi = b.y1.min(oy + th);
+    if x_lo >= x_hi || y_lo >= y_hi {
+        return;
+    }
+    let nx = (x_hi - x_lo) as usize;
+    let tx: Vec<Vec<Tap>> = layers
+        .iter()
+        .map(|l| taps(l.grid.x0, l.grid.s, l.grid.gw, x_lo, x_hi))
+        .collect();
+    let ty: Vec<Vec<Tap>> = layers
+        .iter()
+        .map(|l| taps(l.grid.y0, l.grid.s, l.grid.gh, y_lo, y_hi))
+        .collect();
+    // Per layer and plane, the current output row interpolated from the grid rows.
+    let mut rows: Vec<Vec<Vec<f32>>> = layers
+        .iter()
+        .map(|l| vec![vec![0f32; l.grid.gw]; l.planes.len()])
+        .collect();
+    // Per layer: the pixel span this row touches, and each plane upsampled over the row.
+    let mut span = vec![(0usize, 0usize); layers.len()];
+    let mut up: Vec<Vec<Vec<f32>>> = layers
+        .iter()
+        .map(|l| vec![vec![0f32; nx]; l.planes.len()])
+        .collect();
+    let colors: Vec<[f32; 3]> = layers.iter().map(|l| l.color.unwrap_or([0.0; 3])).collect();
+    let mut acc: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0f32; nx]);
+    let stride = tw as usize * 4;
+    let data = tgt.pm.data_mut();
+    for (yy, y) in (y_lo..y_hi).enumerate() {
+        let (mut x_min, mut x_max) = (nx, 0);
+        for (li, l) in layers.iter().enumerate() {
+            let t = ty[li][yy];
+            let gw = l.grid.gw;
+            for (row, p) in rows[li].iter_mut().zip(&l.planes) {
+                let r = t.i.map(|j| &p[j as usize * gw..][..gw]);
+                for (x, o) in row.iter_mut().enumerate() {
+                    *o = r[0][x] * t.w[0] + r[1][x] * t.w[1] + r[2][x] * t.w[2] + r[3][x] * t.w[3];
+                }
+            }
+            // The alpha plane is the last one; only pixels whose taps reach a cell with alpha
+            // are computed.
+            let alpha = &rows[li][rows[li].len() - 1];
+            span[li] = match (
+                alpha.iter().position(|&v| v > 0.0),
+                alpha.iter().rposition(|&v| v > 0.0),
+            ) {
+                (Some(c0), Some(c1)) => {
+                    let taps = &tx[li];
+                    let s0 = taps.partition_point(|t| (t.i[3] as usize) < c0);
+                    let s1 = taps.partition_point(|t| (t.i[0] as usize) <= c1);
+                    (s0, s1.max(s0))
+                }
+                _ => (0, 0),
+            };
+            let (s0, s1) = span[li];
+            if s0 < s1 {
+                x_min = x_min.min(s0);
+                x_max = x_max.max(s1);
+                for (u, r) in up[li].iter_mut().zip(&rows[li]) {
+                    for (o, t) in u[s0..s1].iter_mut().zip(&tx[li][s0..s1]) {
+                        *o = t.apply(r);
+                    }
+                }
+            }
+        }
+        if x_min >= x_max {
+            continue;
+        }
+        // Merge source-over, layer by layer over the row (premultiplied).
+        for a in acc.iter_mut() {
+            a[x_min..x_max].fill(0.0);
+        }
+        for (li, l) in layers.iter().enumerate() {
+            let (s0, s1) = span[li];
+            if s0 >= s1 {
+                continue;
+            }
+            let u = &up[li];
+            let ua = &u[u.len() - 1][s0..s1];
+            let [ar, ag, ab, aa] = &mut acc;
+            let (ar, ag, ab, aa) = (
+                &mut ar[s0..s1],
+                &mut ag[s0..s1],
+                &mut ab[s0..s1],
+                &mut aa[s0..s1],
+            );
+            if l.color.is_some() {
+                let k = colors[li];
+                for i in 0..ua.len() {
+                    let a = ua[i].clamp(0.0, 1.0);
+                    let ia = 1.0 - a;
+                    ar[i] = k[0] * a + ar[i] * ia;
+                    ag[i] = k[1] * a + ag[i] * ia;
+                    ab[i] = k[2] * a + ab[i] * ia;
+                    aa[i] = a + aa[i] * ia;
+                }
+            } else {
+                let (ur, ug, ub) = (&u[0][s0..s1], &u[1][s0..s1], &u[2][s0..s1]);
+                for i in 0..ua.len() {
+                    let a = ua[i].clamp(0.0, 1.0);
+                    let ia = 1.0 - a;
+                    ar[i] = ur[i].clamp(0.0, a) + ar[i] * ia;
+                    ag[i] = ug[i].clamp(0.0, a) + ag[i] * ia;
+                    ab[i] = ub[i].clamp(0.0, a) + ab[i] * ia;
+                    aa[i] = a + aa[i] * ia;
+                }
+            }
+        }
+        let line_start = (y - oy) as usize * stride + (x_lo - ox) as usize * 4;
+        let line = &mut data[line_start..line_start + nx * 4];
+        for (x, px) in line.as_chunks_mut::<4>().0[x_min..x_max]
+            .iter_mut()
+            .enumerate()
+            .map(|(i, p)| (i + x_min, p))
+        {
+            let acc = [acc[0][x], acc[1][x], acc[2][x], acc[3][x]];
+            let mut a = acc[3];
+            if a <= 0.0 {
+                continue;
+            }
+            let mut c = [acc[0].min(a), acc[1].min(a), acc[2].min(a)];
+            if linear {
+                // resvg's 8-bit conversion of the premultiplied result (demultiply, table,
+                // multiply), whose steps show in dark colours.
+                let a8 = (a * 255.0 + 0.5).floor();
+                if a8 == 0.0 {
+                    continue;
+                }
+                let t = &layer::tables().to_srgb;
+                let af = a8 / 255.0;
+                c = c.map(|v| {
+                    let d = ((v * 255.0 + 0.5).floor() / af + 0.5).min(255.0) as usize;
+                    (f32::from(t[d]) * af + 0.5).floor() / 255.0
+                });
+                a = af;
+            }
+            let a = a * opacity;
+            let ia = 1.0 - a;
+            for k in 0..3 {
+                px[k] = (c[k] * opacity * 255.0 + f32::from(px[k]) * ia + 0.5) as u8;
+            }
+            px[3] = (a * 255.0 + f32::from(px[3]) * ia + 0.5) as u8;
+        }
+    }
+}
+
+/// `v` (0..1) truncated to 8 bits, as resvg stores it.
+fn trunc8(v: f32) -> f32 {
+    (v.clamp(0.0, 1.0) * 255.0).floor() / 255.0
+}
+
+/// The turbulence of `src` at every cell of `g` where `alpha` shows, normalised to 0..1 per
+/// channel (resvg's 8-bit values / 255). resvg samples a pixel at its top-left corner, so a cell
+/// is sampled half a pixel up and left of its centre.
+fn noise_grid(
+    src: &NoiseSource,
+    g: &Grid,
+    alpha: &[f32],
+    b: Bounds,
+    user: ts::Transform,
+) -> Vec<[f32; 4]> {
+    let (sx, sy) = user.get_scale();
+    let (sx, sy) = (f64::from(sx), f64::from(sy));
+    let sf = g.s as f64;
+    let dev_x: Vec<f64> = (0..g.gw)
+        .map(|i| g.x0 + (i as f64 + 0.5) * sf - 0.5)
+        .collect();
+    let dev_y: Vec<f64> = (0..g.gh)
+        .map(|j| g.y0 + (j as f64 + 0.5) * sf - 0.5)
+        .collect();
+    let xs: Vec<f64> = dev_x
+        .iter()
+        .map(|&d| (d - f64::from(user.tx)) / sx)
+        .collect();
+    let ys: Vec<f64> = dev_y
+        .iter()
+        .map(|&d| (d - f64::from(user.ty)) / sy)
+        .collect();
+    let fractal = src.kind == NoiseKind::FractalNoise;
+    let value = |v: f32| {
+        let n = if fractal {
+            (v * 255.0 + 255.0) / 2.0
+        } else {
+            v * 255.0
+        };
+        (n.clamp(0.0, 255.0) + 0.5).floor() / 255.0
+    };
+    let mut out = vec![[0f32; 4]; g.len()];
+    if src.stitch {
+        // resvg's stitch wrap depends on the pixel's place in the region: evaluate per cell.
+        let t = ExactTurbulence::new(src.seed);
+        let p = ExactParams::new(
+            (
+                f64::from(src.base_frequency[0]),
+                f64::from(src.base_frequency[1]),
+            ),
+            src.octaves,
+            fractal,
+            src.stitch,
+            f64::from(b.width()),
+            f64::from(b.height()),
+        );
+        for (j, &y) in ys.iter().enumerate() {
+            for (i, &x) in xs.iter().enumerate() {
+                let k = j * g.gw + i;
+                if alpha[k] <= 0.0 {
+                    continue;
+                }
+                let s = t.sums(x, y, dev_x[i] - b.x0 as f64, dev_y[j] - b.y0 as f64, &p);
+                out[k] = s.map(|v| value(v as f32));
+            }
+        }
+        return out;
+    }
+    let t = Turbulence::new(src.seed);
+    let (fx, fy) = (
+        f64::from(src.base_frequency[0]),
+        f64::from(src.base_frequency[1]),
+    );
+    let xa = t.axis(&xs, fx, src.octaves, true);
+    let ya = t.axis(&ys, fy, src.octaves, false);
+    for j in 0..g.gh {
+        for i in 0..g.gw {
+            let k = j * g.gw + i;
+            if alpha[k] <= 0.0 {
+                continue;
+            }
+            let s = if fractal {
+                t.sum_at::<true>(&xa, &ya, i, j)
+            } else {
+                t.sum_at::<false>(&xa, &ya, i, j)
+            };
+            out[k] = s.map(value);
+        }
+    }
+    out
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// The cells of `fine` (on grid `gf`) averaged into grid `g`, whose step is a multiple of
+/// `gf`'s and whose cell edges are `gf`'s (both anchored at the same point). Fine cells outside
+/// `gf` count as empty.
+fn nest(fine: &[f32], gf: &Grid, g: &Grid) -> Vec<f32> {
+    let r = g.s / gf.s;
+    let off = |a: f64, b: f64| ((a - b) / gf.s as f64).round() as i64;
+    let (ox, oy) = (off(g.x0, gf.x0), off(g.y0, gf.y0));
+    let mut out = vec![0f32; g.len()];
+    let norm = 1.0 / (r * r) as f32;
+    for fj in 0..gf.gh {
+        let j = fj as i64 - oy;
+        if j < 0 || j as usize >= g.gh * r {
+            continue;
+        }
+        let row = &fine[fj * gf.gw..(fj + 1) * gf.gw];
+        let orow = &mut out[(j as usize / r) * g.gw..][..g.gw];
+        for (fi, &v) in row.iter().enumerate() {
+            let i = fi as i64 - ox;
+            if v != 0.0 && i >= 0 && (i as usize) < g.gw * r {
+                orow[i as usize / r] += v * norm;
+            }
+        }
+    }
+    out
+}
+
+/// Fast noise layers (see the module docs). `b` is the op's layer box.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn noise_layers(
+    opts: &NoiseLayersOpts,
+    shape: &[Op],
+    b: Bounds,
+    opacity: f32,
+    tgt: &mut Target,
+    user: ts::Transform,
+    ctx: &Ctx,
+    pool: &mut Pool,
+) -> Result<(), Error> {
+    let steps: Vec<usize> = opts
+        .layers
+        .iter()
+        .map(|l| {
+            if l.blur >= blur::MIN_SIGMA {
+                step(l.blur)
+            } else {
+                1
+            }
+        })
+        .collect();
+    // One grid, with the shape's alpha on it, per distinct step.
+    let mut grids: Vec<(usize, Grid, Vec<f32>)> = Vec::new();
+    let mut full = None;
+    // Layers blurred by less than 2 (resvg's recursive blur, whose response a grid blur does not
+    // copy) or not at all are drawn as Exact draws them.
+    let exact_idx: Vec<usize> = (0..steps.len()).filter(|&i| steps[i] == 1).collect();
+    let mut exact: Vec<(usize, Grid, Vec<Vec<f32>>)> = Vec::new();
+    if !exact_idx.is_empty() {
+        let g1 = Grid::covering(b, 1, ctx.anchor);
+        let (dx, dy) = (
+            (b.x0 as f64 - g1.x0).round() as usize,
+            (b.y0 as f64 - g1.y0).round() as usize,
+        );
+        let (bw, bh) = (b.width() as usize, b.height() as usize);
+        crate::effects::exact_layers(opts, &exact_idx, shape, b, user, ctx, pool, |i, lay| {
+            let mut planes = vec![vec![0f32; g1.len()]; 4];
+            let data = lay.data();
+            for y in 0..bh.min(g1.gh.saturating_sub(dy)) {
+                let row = &data[y * bw * 4..(y + 1) * bw * 4];
+                let base = (y + dy) * g1.gw + dx;
+                for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                    if px[3] == 0 || x + dx >= g1.gw {
+                        continue;
+                    }
+                    for (p, &c) in planes.iter_mut().zip(px) {
+                        p[base + x] = f32::from(c) / 255.0;
+                    }
+                }
+            }
+            exact.push((i, g1, planes));
+        })?;
+    }
+    let mut distinct: Vec<usize> = steps.iter().copied().filter(|&s| s > 1).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    // Several grids: the shape is drawn once, on the grid whose step is their common divisor
+    // (one pixel per cell: the shapes are soft, and edges placed to a quarter of a cell are
+    // close enough before the blur), and summed into the coarser ones, whose cells nest in it.
+    let shared = if distinct.len() > 1 {
+        let f = distinct.iter().fold(0, |a, &b| gcd(a, b));
+        let gf = Grid::covering(b, f, ctx.anchor);
+        let mut p = grid_planes(shape, &gf, b, user, ctx, pool, true, false, 1, &mut full)?;
+        Some((gf, p.pop().unwrap_or_default()))
+    } else {
+        None
+    };
+    for &s in &distinct {
+        let g = Grid::covering(b, s, ctx.anchor);
+        let a = match &shared {
+            Some((gf, fine)) => nest(fine, gf, &g),
+            None => {
+                let mut planes = grid_planes(
+                    shape,
+                    &g,
+                    b,
+                    user,
+                    ctx,
+                    pool,
+                    true,
+                    false,
+                    SUPERSAMPLE,
+                    &mut full,
+                )?;
+                planes.pop().unwrap_or_default()
+            }
+        };
+        grids.push((s, g, a));
+    }
+    if let Some(f) = full {
+        pool.give(f.take());
+    }
+    // Turbulence per (source, step), computed once.
+    // Keyed by (source, step).
+    type Noise = ((u32, usize), Vec<[f32; 4]>);
+    let mut noise: Vec<Noise> = Vec::new();
+    let mut layers = Vec::with_capacity(opts.layers.len());
+    let mut tmp = Vec::new();
+    for (li, (l, &s)) in opts.layers.iter().zip(&steps).enumerate() {
+        if let Some(pos) = exact.iter().position(|e| e.0 == li) {
+            let (_, g, planes) = exact.swap_remove(pos);
+            layers.push(Layer {
+                grid: g,
+                color: None,
+                planes,
+            });
+            continue;
+        }
+        let Some((_, g, alpha)) = grids.iter().find(|g| g.0 == s) else {
+            continue;
+        };
+        let key = (l.source, s);
+        let ni = match noise.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                let src = &opts.sources[l.source as usize];
+                noise.push((key, noise_grid(src, g, alpha, b, user)));
+                noise.len() - 1
+            }
+        };
+        let n = &noise[ni].1;
+        let m = &l.matrix;
+        let k1 = l.opacity;
+        // resvg's colour matrix output (truncated to 8 bits) for one cell.
+        let row = |v: &[f32; 4], k: usize| {
+            trunc8(v[0] * m[k] + v[1] * m[k + 1] + v[2] * m[k + 2] + v[3] * m[k + 3] + m[k + 4])
+        };
+        let flat = (0..3).all(|r| m[r * 5..r * 5 + 4].iter().all(|&v| v == 0.0));
+        let mut planes = if flat {
+            let mut a = vec![0f32; g.len()];
+            for ((o, v), &sa) in a.iter_mut().zip(n).zip(alpha) {
+                if sa > 0.0 {
+                    *o = trunc8(k1 * row(v, 15) * sa);
+                }
+            }
+            vec![a]
+        } else {
+            let mut p = vec![vec![0f32; g.len()]; 4];
+            for (i, (v, &sa)) in n.iter().zip(alpha).enumerate() {
+                if sa <= 0.0 {
+                    continue;
+                }
+                let ca = row(v, 15);
+                let a = trunc8(k1 * ca * sa);
+                for (c, k) in [0, 5, 10].into_iter().enumerate() {
+                    p[c][i] = trunc8(k1 * row(v, k) * ca * sa).min(a);
+                }
+                p[3][i] = a;
+            }
+            p
+        };
+        let color = flat.then(|| [m[4], m[9], m[14]].map(trunc8));
+        if l.blur >= blur::MIN_SIGMA {
+            let inside = Inside::new(g, b);
+            for p in planes.iter_mut() {
+                grid_blur(p, g, l.blur, &inside, &mut tmp);
+                extend_edges(p, g, &inside);
+            }
+        }
+        layers.push(Layer {
+            grid: *g,
+            color,
+            planes,
+        });
+    }
+    merge_onto(
+        tgt,
+        &layers,
+        b,
+        opts.color_space == ColorSpace::Linear,
+        opacity,
+    );
+    Ok(())
+}
