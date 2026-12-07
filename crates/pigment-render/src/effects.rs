@@ -65,19 +65,21 @@ pub(crate) fn noise_layers(
     else {
         return Ok(());
     };
-    // Exact holds the shape, its colour space copy, one turbulence image per source, the layer
-    // being built, the merge and the blur's scratch.
-    let px = (b.width() as usize).saturating_mul(b.height() as usize);
-    let planes = 4 + opts.sources.len();
     let max_blur = opts.layers.iter().map(|l| l.blur).fold(0.0f32, f32::max);
-    let need = px
-        .saturating_mul(4 * planes)
-        .saturating_add(layer::blur_scratch_bytes(
-            b.width() as usize,
-            b.height() as usize,
-            max_blur,
-        ));
-    let b = if ctx.quality == Quality::Exact && !pool.fits(need) {
+    let need = |b: Bounds| {
+        let (w, h) = (b.width() as usize, b.height() as usize);
+        match ctx.quality {
+            // The shape, its colour space copy, one turbulence image per source, the layer being
+            // built, the merge and the blur's scratch.
+            Quality::Exact => w
+                .saturating_mul(h)
+                .saturating_mul(4 * (4 + opts.sources.len()))
+                .saturating_add(layer::blur_scratch_bytes(w, h, max_blur)),
+            Quality::Fast => fast::noise_layers_bytes(opts, w, h),
+        }
+    };
+    // Too big for the budget: cut to the canvas plus the blur's reach, as groups are.
+    let b = if !pool.fits(need(b)) {
         let reach = i64::from(layer::effect_margin(&crate::cmd::GroupOpts {
             blur: max_blur,
             ..Default::default()

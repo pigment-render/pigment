@@ -177,32 +177,33 @@ fn rounded_rect(pb: &mut ts::PathBuilder, x: f32, y: f32, w: f32, h: f32, rx: f3
 }
 
 /// SVG's small clockwise arc from the last point to `(x, y)`, as the cubics usvg makes of it
-/// (kurbo, in f64). Small curves far from the origin cover pixels differently when the control
-/// points are rounded differently, so this copies usvg rather than using a handle constant.
+/// (`crate::arc`, in f64). Small curves far from the origin cover pixels differently when the
+/// control points are rounded differently, so this copies usvg rather than using a handle constant.
 fn arc_to(pb: &mut ts::PathBuilder, rx: f32, ry: f32, x: f32, y: f32) {
     let Some(from) = pb.last_point() else {
         return;
     };
-    let arc = kurbo::SvgArc {
-        from: kurbo::Point::new(f64::from(from.x), f64::from(from.y)),
-        to: kurbo::Point::new(f64::from(x), f64::from(y)),
-        radii: kurbo::Vec2::new(f64::from(rx), f64::from(ry)),
-        x_rotation: 0.0,
-        large_arc: false,
-        sweep: true,
-    };
-    match kurbo::Arc::from_svg_arc(&arc) {
-        Some(arc) => arc.to_cubic_beziers(0.1, |p1, p2, p| {
+    let curved = crate::arc::to_cubics(
+        (f64::from(from.x), f64::from(from.y)),
+        (f64::from(x), f64::from(y)),
+        (f64::from(rx), f64::from(ry)),
+        0.0,
+        false,
+        true,
+        0.1,
+        |p1, p2, p| {
             pb.cubic_to(
-                p1.x as f32,
-                p1.y as f32,
-                p2.x as f32,
-                p2.y as f32,
-                p.x as f32,
-                p.y as f32,
+                p1.0 as f32,
+                p1.1 as f32,
+                p2.0 as f32,
+                p2.1 as f32,
+                p.0 as f32,
+                p.1 as f32,
             );
-        }),
-        None => pb.line_to(x, y),
+        },
+    );
+    if !curved {
+        pb.line_to(x, y);
     }
 }
 

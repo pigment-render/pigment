@@ -2,7 +2,7 @@
 //! encoded as PNG (both modes). Prints the median of 9 runs after 2 warmups, the time each part
 //! of the scene adds, and how close Fast is to Exact.
 //!
-//! `cargo run --release --bin nebula-bench`
+//! `cargo run --release --bin nebula-bench` (exits with status 1 when the gate fails)
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -130,9 +130,14 @@ fn main() {
         w2 * 100.0,
         w4 * 100.0
     );
+    let mut pass = true;
     for (name, enc) in [("Small", fast_small), ("Speed", fast_speed)] {
         let total = fast + enc;
         let verdict = if total <= GATE_MS { "PASS" } else { "FAIL" };
+        pass &= total <= GATE_MS;
         println!("gate: Fast draw + encode {name} = {total:.1} ms (<= {GATE_MS} ms): {verdict}");
+    }
+    if !pass {
+        std::process::exit(1);
     }
 }

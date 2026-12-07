@@ -164,7 +164,6 @@ name = "pigment-render"
 version = "0.1.0"
 dependencies = [
  "fdeflate",
- "kurbo",
  "png",
  "resvg",
  "tiny-skia",

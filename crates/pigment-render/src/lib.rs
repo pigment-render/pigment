@@ -4,6 +4,7 @@
 
 #![deny(unsafe_code)]
 
+mod arc;
 pub mod blur;
 pub mod builder;
 pub mod cmd;

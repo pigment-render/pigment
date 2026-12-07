@@ -273,7 +273,7 @@ fn group(
         None => return Ok(()),
     };
     let (w, h) = (b.width(), b.height());
-    let mut pm = if ctx.quality == Quality::Fast && fast::coarse(opts) {
+    let mut pm = if ctx.quality == Quality::Fast && fast::coarse(opts, children) {
         // Children and effects on the coarse grid; `None` when it already composited the layer.
         let direct = mask.is_none().then_some(opacity);
         match fast::group_layer(opts, children, b, direct, tgt, inner, ctx, pool)? {

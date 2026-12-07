@@ -75,7 +75,9 @@ impl Case {
         resvg_render(&doc, w, h)
     }
 
-    /// Render in `q`, compare with resvg over the whole canvas, print and assert the bar.
+    /// Render in `q`, compare with resvg over the whole canvas and over the drawn region (where
+    /// the reference differs from the plain background), print and assert the bar on both.
+    /// Returns the whole-canvas numbers.
     fn check(&self, q: Quality) -> Fidelity {
         let got = self.render(q);
         let want = self.reference();
@@ -85,11 +87,47 @@ impl Case {
             "{}: reference is empty",
             self.name
         );
-        let f = fidelity(&got.rgba, &want, self.w, all);
-        println!("fidelity {} {q:?}: {f}", self.name);
+        let (f, drawn) = self.compare(&got.rgba, &want);
         assert_bar(&format!("{} {q:?}", self.name), &f);
+        if let Some(d) = drawn {
+            assert_bar(&format!("{} {q:?} drawn region", self.name), &d);
+        }
         f
     }
+
+    /// Fidelity over the whole canvas and over the drawn region (when there is one), printed.
+    fn compare(&self, got: &[u8], want: &[u8]) -> (Fidelity, Option<Fidelity>) {
+        let f = fidelity(got, want, self.w, Region::all(self.w, self.h));
+        println!("fidelity {}: {f}", self.name);
+        let d = drawn_region(want, self.w).map(|r| fidelity(got, want, self.w, r));
+        if let Some(d) = &d {
+            println!("fidelity {} (drawn region): {d}", self.name);
+        }
+        (f, d)
+    }
+}
+
+/// The bounding box of the pixels of `rgba` (`width` wide) that differ from the background
+/// colour, or `None` when every pixel is background.
+fn drawn_region(rgba: &[u8], width: u32) -> Option<Region> {
+    let bg = [(BG >> 16) as u8, (BG >> 8) as u8, BG as u8, 255];
+    let w = width as usize;
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    for (i, p) in rgba.as_chunks::<4>().0.iter().enumerate() {
+        if *p != bg {
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+        }
+    }
+    (x0 < x1).then(|| Region {
+        x: x0 as u32,
+        y: y0 as u32,
+        w: (x1 - x0) as u32,
+        h: (y1 - y0) as u32,
+    })
 }
 
 const BG: u32 = 0x101828;
@@ -625,49 +663,20 @@ fn grain_tile_linear_stitched() {
     assert!(f.max_err <= 1, "Exact copies resvg's grain tile: {f}");
 }
 
-/// Cases where Fast is below the bar (see `fast_known_gaps`): sharp edged content blurred in
-/// linearRGB, where resvg's 8-bit passes leave steps in near-black channels that a coarse grid
-/// cannot copy, and content cut by the layer box edge inside a grid cell.
-const FAST_KNOWN_GAPS: [&str; 4] = [
-    "blur_box_std_8",
-    "blur_at_region_edge",
-    "region_origin_off_grid",
-    "color_matrix_linear",
-];
-
-/// Fast over every case, `known` or the others.
-fn fast_cases_below_bar(known: bool) -> Vec<String> {
+#[test]
+fn fast_meets_bar_for_each() {
     let mut failed = Vec::new();
     for case in all_cases() {
-        if FAST_KNOWN_GAPS.contains(&case.name) != known {
-            continue;
-        }
         let got = case.render(Quality::Fast);
         let want = case.reference();
-        let f = fidelity(&got.rgba, &want, case.w, Region::all(case.w, case.h));
-        println!("fidelity {} Fast: {f}", case.name);
+        let (f, drawn) = case.compare(&got.rgba, &want);
         if !common::meets_bar(&f) {
             failed.push(format!("{}: {f}", case.name));
         }
+        if let Some(d) = drawn.filter(|d| !common::meets_bar(d)) {
+            failed.push(format!("{} (drawn region): {d}", case.name));
+        }
     }
-    failed
-}
-
-#[test]
-fn fast_meets_bar_for_each() {
-    let failed = fast_cases_below_bar(false);
-    assert!(
-        failed.is_empty(),
-        "below the bar in Fast:\n{}",
-        failed.join("\n")
-    );
-}
-
-/// The open Fast gaps, held to the same bar (run with `--ignored`).
-#[test]
-#[ignore = "known Fast fidelity gaps, see FAST_KNOWN_GAPS"]
-fn fast_known_gaps() {
-    let failed = fast_cases_below_bar(true);
     assert!(
         failed.is_empty(),
         "below the bar in Fast:\n{}",
@@ -776,8 +785,21 @@ fn odd_sizes_1x1_and_1179x2556() {
                 grain_svg(w, h, 0.2)
             ),
         };
+        // The grain covers the canvas, so the drawn region is all of it: the gas, a small part,
+        // is measured on its own too.
+        let gas_box = Region {
+            x: 0,
+            y: 0,
+            w: w.min(220),
+            h: h.min(150),
+        };
+        let want = case.reference();
         for q in [Quality::Exact, Quality::Fast] {
             case.check(q);
+            let got = case.render(q);
+            let f = fidelity(&got.rgba, &want, w, gas_box);
+            println!("fidelity {} {q:?} (gas region): {f}", case.name);
+            assert_bar(&format!("{} {q:?} gas region", case.name), &f);
         }
     }
 }
@@ -794,4 +816,34 @@ fn nebula_scene_matches_resvg() {
         println!("fidelity nebula 480x270 {q:?}: {f}");
         assert_bar(&format!("nebula {q:?}"), &f);
     }
+}
+
+/// A noise layers op whose region is far larger than the memory budget allows (it is cut to the
+/// canvas limit, 25 canvases): Exact falls back to the canvas box, and Fast must render too, the
+/// same picture within the bar.
+#[test]
+fn huge_region_noise_layers_render_in_fast_as_in_exact() {
+    let (w, h) = (4000u32, 2700u32);
+    let mut opts = gas_opts(ColorSpace::Srgb);
+    opts.region = region(-1.0e6, -1.0e6, 2.0e6, 2.0e6);
+    let mut b = SceneBuilder::new(w, h);
+    background(&mut b, w as f32, h as f32);
+    b.noise_layers(opts, |b| {
+        for (cx, cy, rx, ry, deg) in BLOBS {
+            blob(b, cx + 1900.0, cy + 1300.0, rx, ry, deg);
+        }
+    });
+    let cmds = b.finish();
+    let exact = render(&cmds, Quality::Exact, &[]).expect("Exact falls back to the canvas box");
+    let fast = render(&cmds, Quality::Fast, &[]).expect("Fast renders wherever Exact does");
+    let area = Region {
+        x: 1880,
+        y: 1280,
+        w: 200,
+        h: 140,
+    };
+    assert!(drew_in(&exact.rgba, w, area), "the gas shows");
+    let f = fidelity(&fast.rgba, &exact.rgba, w, area);
+    println!("fidelity huge region Fast vs Exact: {f}");
+    assert_bar("huge region Fast vs Exact", &f);
 }
