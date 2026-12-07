@@ -78,14 +78,18 @@ fn main() {
 
     let encode = |img: &Image, mode| {
         median_ms(|| {
-            black_box(encode_png(&img.rgba, img.width, img.height, false, mode));
+            black_box(encode_png(&img.rgba, img.width, img.height, false, mode).unwrap());
         })
     };
     let fast_small = encode(&fast_img, EncodeMode::Small);
     let fast_speed = encode(&fast_img, EncodeMode::Speed);
     let exact_small = encode(&exact_img, EncodeMode::Small);
     let exact_speed = encode(&exact_img, EncodeMode::Speed);
-    let size = |img: &Image, mode| encode_png(&img.rgba, img.width, img.height, false, mode).len();
+    let size = |img: &Image, mode| {
+        encode_png(&img.rgba, img.width, img.height, false, mode)
+            .unwrap()
+            .len()
+    };
 
     println!(
         "Fast : draw {fast:7.1}  encode Small {fast_small:6.1} ({} KB)  Speed {fast_speed:6.1} ({} KB)",

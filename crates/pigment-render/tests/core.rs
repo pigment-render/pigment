@@ -205,11 +205,11 @@ fn png_roundtrip_both_modes() {
         .collect();
 
     for mode in [EncodeMode::Small, EncodeMode::Speed] {
-        let (ct, dw, dh, data) = decode(&encode_png(&rgba, w, h, true, mode));
+        let (ct, dw, dh, data) = decode(&encode_png(&rgba, w, h, true, mode).unwrap());
         assert_eq!((ct, dw, dh), (png::ColorType::Rgba, w, h), "{mode:?}");
         assert_eq!(data, straight, "{mode:?} rgba");
 
-        let (ct, dw, dh, data) = decode(&encode_png(&rgba, w, h, false, mode));
+        let (ct, dw, dh, data) = decode(&encode_png(&rgba, w, h, false, mode).unwrap());
         assert_eq!((ct, dw, dh), (png::ColorType::Rgb, w, h), "{mode:?}");
         assert_eq!(data, rgb, "{mode:?} rgb");
     }

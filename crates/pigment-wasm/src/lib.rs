@@ -2,7 +2,7 @@
 //!
 //! Externals cross the boundary in a flat form (no js-sys): one `Uint8Array` of every slot's
 //! premultiplied RGBA bytes back to back, and one `Uint32Array` of `[x, y, w, h]` per slot. The
-//! JS wrapper `packages/render/wasm/externals.mjs` turns `{ rgba, x, y, w, h }[]` into that form.
+//! JS wrapper `packages/render/wasm/api.mjs` turns `{ rgba, x, y, w, h }[]` into that form.
 //! Slot `n` is entry `n`. Errors throw a JS `Error` carrying the Rust error text.
 
 use pigment_render::encode::{EncodeMode, encode_png};
@@ -32,6 +32,9 @@ fn parse_externals<'a>(rgba: &'a [u8], meta: &[u32]) -> Result<Vec<External<'a>>
             bounds: (m[0], m[1], m[2], m[3]),
         });
         at = end;
+    }
+    if at != rgba.len() {
+        return Err(JsError::new("external pixels have trailing bytes"));
     }
     Ok(out)
 }
@@ -75,7 +78,8 @@ pub fn render_png_flat(
 ) -> Result<Vec<u8>, JsError> {
     let mode = mode(encode)?;
     let img = draw(cmds, exact, ext_rgba, ext_meta)?;
-    Ok(encode_png(&img.rgba, img.width, img.height, alpha, mode))
+    encode_png(&img.rgba, img.width, img.height, alpha, mode)
+        .map_err(|e| JsError::new(&e.to_string()))
 }
 
 /// Encodes premultiplied RGBA8 pixels as PNG.
@@ -88,11 +92,5 @@ pub fn encode_png_js(
     encode: &str,
 ) -> Result<Vec<u8>, JsError> {
     let mode = mode(encode)?;
-    let want = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4));
-    if want != Some(rgba.len()) {
-        return Err(JsError::new("rgba buffer is not width * height * 4 bytes"));
-    }
-    Ok(encode_png(rgba, width, height, alpha, mode))
+    encode_png(rgba, width, height, alpha, mode).map_err(|e| JsError::new(&e.to_string()))
 }

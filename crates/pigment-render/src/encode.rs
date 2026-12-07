@@ -6,8 +6,33 @@
 //! `alpha == false` the alpha byte is dropped and the colour bytes are written as they are, which
 //! is only right for an opaque image: callers composite onto an opaque background first.
 
+use crate::cmd::MAX_SIZE;
 use png::{BitDepth, ColorType, Compression, Encoder};
 use tiny_skia::PremultipliedColorU8;
+
+/// Why a buffer could not be encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EncodeError {
+    /// Width or height is 0 or above the canvas limit.
+    Size,
+    /// The buffer is not `w * h * 4` bytes.
+    Length,
+    /// The PNG writer failed.
+    Png,
+}
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            EncodeError::Size => "image width and height must each be 1 to 8192",
+            EncodeError::Length => "rgba buffer is not width * height * 4 bytes",
+            EncodeError::Png => "png encoding failed",
+        })
+    }
+}
+
+impl std::error::Error for EncodeError {}
 
 /// PNG encoding speed/size trade-off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,11 +45,23 @@ pub enum EncodeMode {
 
 /// Encodes a `w` x `h` premultiplied RGBA8 buffer as PNG: RGBA when `alpha`, else RGB.
 ///
-/// # Panics
-/// If `rgba` is not exactly `w * h * 4` bytes.
-pub fn encode_png(rgba: &[u8], w: u32, h: u32, alpha: bool, mode: EncodeMode) -> Vec<u8> {
+/// # Errors
+/// If `w` or `h` is outside `1..=MAX_SIZE`, or `rgba` is not exactly `w * h * 4` bytes. No input
+/// makes this function panic.
+pub fn encode_png(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    alpha: bool,
+    mode: EncodeMode,
+) -> Result<Vec<u8>, EncodeError> {
+    if !(1..=MAX_SIZE).contains(&w) || !(1..=MAX_SIZE).contains(&h) {
+        return Err(EncodeError::Size);
+    }
     let px = w as usize * h as usize;
-    assert_eq!(rgba.len(), px * 4, "rgba buffer is not w * h * 4 bytes");
+    if rgba.len() != px * 4 {
+        return Err(EncodeError::Length);
+    }
     let channels = if alpha { 4 } else { 3 };
     let row_len = w as usize * channels;
 
@@ -44,9 +81,9 @@ pub fn encode_png(rgba: &[u8], w: u32, h: u32, alpha: bool, mode: EncodeMode) ->
             for p in rgba.as_chunks::<4>().0 {
                 push_pixel(&mut data, p, alpha);
             }
-            let mut wr = enc.write_header().expect("png header");
-            wr.write_image_data(&data).expect("png data");
-            wr.finish().expect("png end");
+            let mut wr = enc.write_header().map_err(|_| EncodeError::Png)?;
+            wr.write_image_data(&data).map_err(|_| EncodeError::Png)?;
+            wr.finish().map_err(|_| EncodeError::Png)?;
         }
         EncodeMode::Speed => {
             // Scanlines with filter type 0 (None), straight into fdeflate's fast compressor and
@@ -61,12 +98,13 @@ pub fn encode_png(rgba: &[u8], w: u32, h: u32, alpha: bool, mode: EncodeMode) ->
                 }
             }
             let idat = fdeflate::compress_to_vec(&raw);
-            let mut wr = enc.write_header().expect("png header");
-            wr.write_chunk(png::chunk::IDAT, &idat).expect("png data");
-            wr.finish().expect("png end");
+            let mut wr = enc.write_header().map_err(|_| EncodeError::Png)?;
+            wr.write_chunk(png::chunk::IDAT, &idat)
+                .map_err(|_| EncodeError::Png)?;
+            wr.finish().map_err(|_| EncodeError::Png)?;
         }
     }
-    out
+    Ok(out)
 }
 
 #[inline(always)]
