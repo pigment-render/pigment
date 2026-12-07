@@ -35,12 +35,16 @@ pub enum Stage {
     Composite,
     /// The grain tile and its fill.
     Grain,
-    /// PNG encoding.
+    /// PNG encoding: row packing, headers, the output buffer.
     Encode,
+    /// PNG encoding: the zlib stream's Adler-32 ("speed").
+    Adler,
+    /// PNG encoding: the IDAT chunk's CRC-32 ("speed").
+    Crc,
 }
 
 /// Number of stages.
-pub const COUNT: usize = 12;
+pub const COUNT: usize = 14;
 
 /// Each stage's label, indexed by `Stage as usize`.
 pub const NAMES: [&str; COUNT] = [
@@ -56,6 +60,8 @@ pub const NAMES: [&str; COUNT] = [
     "composite",
     "grain",
     "encode",
+    "adler32",
+    "crc32",
 ];
 
 /// Paths whose device box is under this many pixels count as `Stars`.
@@ -253,6 +259,7 @@ mod tests {
     fn names_match_stages() {
         assert_eq!(NAMES[Stage::Encode as usize], "encode");
         assert_eq!(NAMES[Stage::Other as usize], "other");
-        assert_eq!(NAMES.len(), Stage::Encode as usize + 1);
+        assert_eq!(NAMES[Stage::Crc as usize], "crc32");
+        assert_eq!(NAMES.len(), Stage::Crc as usize + 1);
     }
 }
