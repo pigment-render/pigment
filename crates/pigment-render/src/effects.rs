@@ -66,9 +66,14 @@ pub(crate) fn noise_layers(
         return Ok(());
     };
     let max_blur = opts.layers.iter().map(|l| l.blur).fold(0.0f32, f32::max);
+    // Fast runs as Exact on a box too narrow for its grids (see `fast::too_narrow`).
+    let quality = match ctx.quality {
+        Quality::Fast if fast::too_narrow(opts, b) => Quality::Exact,
+        q => q,
+    };
     let need = |b: Bounds| {
         let (w, h) = (b.width() as usize, b.height() as usize);
-        match ctx.quality {
+        match quality {
             // The shape, its colour space copy, one turbulence image per source, the layer being
             // built, the merge and the blur's scratch.
             Quality::Exact => w
@@ -96,7 +101,7 @@ pub(crate) fn noise_layers(
         // resvg: a degenerate scale gives a transparent turbulence image, so nothing shows.
         return Ok(());
     }
-    match ctx.quality {
+    match quality {
         Quality::Exact => exact_noise_layers(opts, shape, b, opacity, tgt, user, ctx, pool),
         Quality::Fast => fast::noise_layers(opts, shape, b, opacity, tgt, user, ctx, pool),
     }
