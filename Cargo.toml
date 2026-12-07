@@ -1,0 +1,14 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+# Native builds keep the default `panic = "unwind"`.
+[profile.release]
+
+# Size and speed profile for the WebAssembly build (used from Task 7).
+[profile.wasm-release]
+inherits = "release"
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = 3

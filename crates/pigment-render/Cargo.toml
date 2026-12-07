@@ -1,0 +1,14 @@
+[package]
+name = "pigment-render"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pigment's drawing engine: renders a Canvas command buffer to pixels."
+
+[dependencies]
+fdeflate = "0.3"
+png = "0.18"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+
+[dev-dependencies]
+resvg = { version = "0.50", default-features = false }

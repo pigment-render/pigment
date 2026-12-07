@@ -1,0 +1,168 @@
+//! Gaussian blur the way resvg approximates it. Single channel, f32, so one call per alpha mask
+//! instead of four channels of RGBA.
+//!
+//! - sigma >= 2: five box passes per axis, sizes from resvg's `create_box_gauss`, transparent (zero)
+//!   outside the buffer ([`box_radii`]).
+//! - 0.05 <= sigma < 2: a cascade of first-order recursive (IIR) filters ([`iir`]), the method
+//!   resvg uses for small deviations.
+//! - sigma < 0.05: no blur (resvg ignores such tiny deviations).
+//!
+//! [`gaussian`] is the single entry point and picks the method.
+
+const STEPS: usize = 5;
+
+/// Box radii for a sigma, identical to resvg's `create_box_gauss`.
+pub fn box_radii(sigma: f32) -> [usize; STEPS] {
+    if sigma <= 0.0 {
+        return [0; STEPS];
+    }
+    let n = STEPS as f32;
+    let w_ideal = (12.0 * sigma * sigma / n).sqrt() + 1.0;
+    let mut wl = w_ideal.floor() as i32;
+    if wl % 2 == 0 {
+        wl -= 1;
+    }
+    let wu = wl + 2;
+    let wlf = wl as f32;
+    let m_ideal =
+        (12.0 * sigma * sigma - n * wlf * wlf - 4.0 * n * wlf - 3.0 * n) / (-4.0 * wlf - 4.0);
+    let m = m_ideal.round() as usize;
+    let mut out = [0; STEPS];
+    for (i, o) in out.iter_mut().enumerate() {
+        let size = if i < m { wl } else { wu };
+        *o = ((size - 1) / 2) as usize;
+    }
+    out
+}
+
+fn horz(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+    let inv = 1.0 / (2 * r + 1) as f32;
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let out = &mut dst[y * w..(y + 1) * w];
+        let mut acc = 0f32;
+        for &v in row.iter().take(r.min(w)) {
+            acc += v;
+        }
+        for x in 0..w {
+            if x + r < w {
+                acc += row[x + r];
+            }
+            out[x] = acc * inv;
+            if x >= r {
+                acc -= row[x - r];
+            }
+        }
+    }
+}
+
+fn vert(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, acc: &mut [f32]) {
+    let inv = 1.0 / (2 * r + 1) as f32;
+    acc.fill(0.0);
+    for y in 0..r.min(h) {
+        for (a, v) in acc.iter_mut().zip(&src[y * w..(y + 1) * w]) {
+            *a += v;
+        }
+    }
+    for y in 0..h {
+        if y + r < h {
+            let add = &src[(y + r) * w..(y + r + 1) * w];
+            for (a, v) in acc.iter_mut().zip(add) {
+                *a += v;
+            }
+        }
+        for (o, a) in dst[y * w..(y + 1) * w].iter_mut().zip(acc.iter()) {
+            *o = a * inv;
+        }
+        if y >= r {
+            let sub = &src[(y - r) * w..(y - r + 1) * w];
+            for (a, v) in acc.iter_mut().zip(sub) {
+                *a -= v;
+            }
+        }
+    }
+}
+
+/// Sigma at and above which the box approximation is used; below it, [`iir`]. Same as resvg.
+pub const BOX_THRESHOLD: f32 = 2.0;
+
+/// Sigmas below this are treated as no blur, as resvg does.
+pub const MIN_SIGMA: f32 = 0.05;
+
+/// Blurs `buf` (w x h) in place with the given sigma (in buffer pixels), choosing the box
+/// approximation or the IIR cascade the way resvg does. `tmp` is scratch for the box passes.
+pub fn gaussian(buf: &mut [f32], w: usize, h: usize, sigma: f32, tmp: &mut Vec<f32>) {
+    if sigma >= BOX_THRESHOLD {
+        box_blur(buf, w, h, sigma, tmp);
+    } else if sigma >= MIN_SIGMA {
+        iir(buf, w, h, sigma);
+    }
+}
+
+/// The box approximation alone (five passes per axis), whatever the sigma.
+pub fn box_blur(buf: &mut [f32], w: usize, h: usize, sigma: f32, tmp: &mut Vec<f32>) {
+    let radii = box_radii(sigma);
+    tmp.resize(w * h, 0.0);
+    let mut acc = vec![0f32; w];
+    for &r in &radii {
+        if r == 0 {
+            continue;
+        }
+        vert(buf, tmp, w, h, r, &mut acc);
+        horz(tmp, buf, w, h, r);
+    }
+}
+
+/// Number of causal/anti-causal filter pairs per axis in [`iir`].
+const IIR_STEPS: i32 = 4;
+
+/// Recursive Gaussian approximation: per axis, `IIR_STEPS` passes of a first-order filter run
+/// forwards then backwards (Alvarez and Mazorra's discretisation of the heat equation, the scheme
+/// resvg uses for small deviations), then one gain correction. The recursion starts from zero at
+/// each edge, with no boundary extension, which is what resvg does, so results agree with it.
+/// Blurs `buf` (w x h) in place; a sigma <= 0 leaves it unchanged.
+pub fn iir(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
+    if sigma <= 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let buf = &mut buf[..w * h];
+    // One heat-equation time step per pass: lambda = t / steps with t = sigma^2 / 2, and nu the
+    // pole of the first-order filter that solves that implicit step.
+    let sigma = sigma as f64;
+    let lambda = sigma * sigma / (2.0 * IIR_STEPS as f64);
+    let nu = (1.0 + 2.0 * lambda - (1.0 + 4.0 * lambda).sqrt()) / (2.0 * lambda);
+    let gain = (nu / lambda).powi(IIR_STEPS);
+    let (nu, gain) = (nu as f32, gain as f32);
+
+    for row in buf.chunks_exact_mut(w) {
+        for _ in 0..IIR_STEPS {
+            for x in 1..w {
+                row[x] += nu * row[x - 1];
+            }
+            for x in (1..w).rev() {
+                row[x - 1] += nu * row[x];
+            }
+        }
+    }
+    // Columns are independent, so run each pass across whole rows at a time.
+    for _ in 0..IIR_STEPS {
+        for y in 1..h {
+            let (done, rest) = buf.split_at_mut(y * w);
+            let prev = &done[(y - 1) * w..];
+            for (c, p) in rest[..w].iter_mut().zip(prev) {
+                *c += nu * p;
+            }
+        }
+        for y in (1..h).rev() {
+            let (head, tail) = buf.split_at_mut(y * w);
+            let above = &mut head[(y - 1) * w..];
+            for (a, c) in above.iter_mut().zip(&tail[..w]) {
+                *a += nu * c;
+            }
+        }
+    }
+    let gain = gain * gain;
+    for v in buf.iter_mut() {
+        *v *= gain;
+    }
+}

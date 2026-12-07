@@ -1,0 +1,403 @@
+//! SVG feTurbulence (the spec's reference algorithm, as resvg implements it), evaluated for all four
+//! colour channels at once. The four channels share the lattice lookups and differ only in their
+//! gradient tables, so one call does the work of four with `[f32; 4]` lanes the compiler vectorises.
+
+const RAND_M: i32 = 2147483647;
+const RAND_A: i32 = 16807;
+const RAND_Q: i32 = 127773;
+const RAND_R: i32 = 2836;
+const B_SIZE: usize = 0x100;
+const B_LEN: usize = B_SIZE + B_SIZE + 2;
+const BM: i32 = 0xff;
+const PERLIN_N: f64 = 4096.0;
+
+fn random(seed: i32) -> i32 {
+    let mut r = RAND_A * (seed % RAND_Q) - RAND_R * (seed / RAND_Q);
+    if r <= 0 {
+        r += RAND_M;
+    }
+    r
+}
+
+#[derive(Clone, Copy)]
+pub struct Stitch {
+    pub width: i32,
+    pub height: i32,
+    pub wrap_x: i32,
+    pub wrap_y: i32,
+}
+
+pub struct Axis {
+    lo: Vec<u16>,
+    hi: Vec<u16>,
+    r: Vec<f32>,
+    s: Vec<f32>,
+}
+
+pub struct Turbulence {
+    sel: [u16; B_LEN],
+    gx: [[f32; 4]; B_LEN],
+    gy: [[f32; 4]; B_LEN],
+}
+
+/// The permutation table and the four channels' f64 gradient tables, as the spec builds them.
+type Lattice = ([u16; B_LEN], Vec<[[f64; 2]; B_LEN]>);
+
+// Indexed loops kept to mirror the spec's reference code.
+#[allow(clippy::needless_range_loop)]
+fn lattice(seed: i32) -> Lattice {
+    let mut seed = seed;
+    if seed <= 0 {
+        seed = -seed % (RAND_M - 1) + 1;
+    }
+    if seed > RAND_M - 1 {
+        seed = RAND_M - 1;
+    }
+    let mut sel = [0u16; B_LEN];
+    let mut g = vec![[[0f64; 2]; B_LEN]; 4];
+    for k in 0..4 {
+        for i in 0..B_SIZE {
+            sel[i] = i as u16;
+            for j in 0..2 {
+                seed = random(seed);
+                g[k][i][j] = ((seed % (2 * B_SIZE as i32)) - B_SIZE as i32) as f64 / B_SIZE as f64;
+            }
+            let s = (g[k][i][0] * g[k][i][0] + g[k][i][1] * g[k][i][1]).sqrt();
+            g[k][i][0] /= s;
+            g[k][i][1] /= s;
+        }
+    }
+    for i in (1..B_SIZE).rev() {
+        let k = sel[i];
+        seed = random(seed);
+        let j = (seed % B_SIZE as i32) as usize;
+        sel[i] = sel[j];
+        sel[j] = k;
+    }
+    for i in 0..B_SIZE + 2 {
+        sel[B_SIZE + i] = sel[i];
+        for gk in g.iter_mut() {
+            gk[B_SIZE + i] = gk[i];
+        }
+    }
+    (sel, g)
+}
+
+impl Turbulence {
+    pub fn new(seed: i32) -> Self {
+        let (sel, g) = lattice(seed);
+        let mut gx = [[0f32; 4]; B_LEN];
+        let mut gy = [[0f32; 4]; B_LEN];
+        for i in 0..B_LEN {
+            for k in 0..4 {
+                gx[i][k] = g[k][i][0] as f32;
+                gy[i][k] = g[k][i][1] as f32;
+            }
+        }
+        Turbulence { sel, gx, gy }
+    }
+
+    #[inline(always)]
+    fn noise4(&self, x: f64, y: f64, stitch: &Option<Stitch>) -> [f32; 4] {
+        let t = x + PERLIN_N;
+        let mut bx0 = t as i32;
+        let mut bx1 = bx0 + 1;
+        let rx0 = (t - bx0 as f64) as f32;
+        let rx1 = rx0 - 1.0;
+        let t = y + PERLIN_N;
+        let mut by0 = t as i32;
+        let mut by1 = by0 + 1;
+        let ry0 = (t - by0 as f64) as f32;
+        let ry1 = ry0 - 1.0;
+        if let Some(s) = stitch {
+            if bx0 >= s.wrap_x {
+                bx0 -= s.width;
+            }
+            if bx1 >= s.wrap_x {
+                bx1 -= s.width;
+            }
+            if by0 >= s.wrap_y {
+                by0 -= s.height;
+            }
+            if by1 >= s.wrap_y {
+                by1 -= s.height;
+            }
+        }
+        let (bx0, bx1, by0, by1) = (
+            (bx0 & BM) as usize,
+            (bx1 & BM) as usize,
+            (by0 & BM) as usize,
+            (by1 & BM) as usize,
+        );
+        // bx*, by* are masked to 0..=255 and `sel` holds values 0..=255, so every index below is
+        // at most 510 < B_LEN.
+        let sel = |k: usize| self.sel[k] as usize;
+        let i = sel(bx0);
+        let j = sel(bx1);
+        let (b00, b10, b01, b11) = (sel(i + by0), sel(j + by0), sel(i + by1), sel(j + by1));
+        let sx = rx0 * rx0 * (3.0 - 2.0 * rx0);
+        let sy = ry0 * ry0 * (3.0 - 2.0 * ry0);
+        let g = |b: usize| (&self.gx[b], &self.gy[b]);
+        let (gx00, gy00) = g(b00);
+        let (gx10, gy10) = g(b10);
+        let (gx01, gy01) = g(b01);
+        let (gx11, gy11) = g(b11);
+        let mut out = [0f32; 4];
+        for k in 0..4 {
+            let u = rx0 * gx00[k] + ry0 * gy00[k];
+            let v = rx1 * gx10[k] + ry0 * gy10[k];
+            let a = u + sx * (v - u);
+            let u = rx0 * gx01[k] + ry1 * gy01[k];
+            let v = rx1 * gx11[k] + ry1 * gy11[k];
+            let b = u + sx * (v - u);
+            out[k] = a + sy * (b - a);
+        }
+        out
+    }
+
+    /// Turbulence sum for all four channels at user-space point (x, y): `turb4` with f32 inputs,
+    /// widened to f64 for the lattice arithmetic.
+    #[inline]
+    pub fn sample(
+        &self,
+        x: f32,
+        y: f32,
+        freq: [f32; 2],
+        octaves: u32,
+        fractal: bool,
+        stitch: Option<Stitch>,
+    ) -> [f32; 4] {
+        self.turb4(
+            x as f64,
+            y as f64,
+            (freq[0] as f64, freq[1] as f64),
+            octaves,
+            fractal,
+            stitch,
+        )
+    }
+
+    /// Turbulence sum for all four channels at user-space point (x, y).
+    #[inline]
+    pub fn turb4(
+        &self,
+        x: f64,
+        y: f64,
+        freq: (f64, f64),
+        octaves: u32,
+        fractal: bool,
+        stitch: Option<Stitch>,
+    ) -> [f32; 4] {
+        let mut stitch = stitch;
+        let mut x = x * freq.0;
+        let mut y = y * freq.1;
+        let mut ratio = 1.0f32;
+        let mut sum = [0f32; 4];
+        for _ in 0..octaves {
+            let n = self.noise4(x, y, &stitch);
+            let inv = 1.0 / ratio;
+            for k in 0..4 {
+                sum[k] += if fractal { n[k] } else { n[k].abs() } * inv;
+            }
+            x *= 2.0;
+            y *= 2.0;
+            ratio *= 2.0;
+            if let Some(s) = stitch.as_mut() {
+                s.width *= 2;
+                s.wrap_x = 2 * s.wrap_x - PERLIN_N as i32;
+                s.height *= 2;
+                s.wrap_y = 2 * s.wrap_y - PERLIN_N as i32;
+            }
+        }
+        sum
+    }
+
+    /// The u8 RGBA that resvg's feTurbulence writes for one pixel (before premultiplying).
+    #[inline]
+    pub fn pixel(
+        &self,
+        x: f64,
+        y: f64,
+        freq: (f64, f64),
+        octaves: u32,
+        fractal: bool,
+        stitch: Option<Stitch>,
+    ) -> [u8; 4] {
+        let s = self.turb4(x, y, freq, octaves, fractal, stitch);
+        let mut out = [0u8; 4];
+        for k in 0..4 {
+            let n = if fractal {
+                (s[k] * 255.0 + 255.0) / 2.0
+            } else {
+                s[k] * 255.0
+            };
+            out[k] = (n.clamp(0.0, 255.0) + 0.5) as u8;
+        }
+        out
+    }
+
+    /// Precomputes, for one axis and every octave, the lattice cell and fade weights of each sample
+    /// coordinate. On a grid, x terms repeat down every column and y terms along every row, so the
+    /// per-sample work drops to the lattice hashes and the gradient dot products.
+    /// For x the stored cell is already `sel[bx]`; for y it is the raw `by`.
+    pub fn axis(&self, coords: &[f64], freq: f64, octaves: u32, is_x: bool) -> Vec<Axis> {
+        (0..octaves)
+            .map(|o| {
+                let f = freq * (1u64 << o) as f64;
+                let mut a = Axis {
+                    lo: Vec::with_capacity(coords.len()),
+                    hi: Vec::with_capacity(coords.len()),
+                    r: Vec::with_capacity(coords.len()),
+                    s: Vec::with_capacity(coords.len()),
+                };
+                for &c in coords {
+                    let t = c * f + PERLIN_N;
+                    let b0 = t as i32;
+                    let r = (t - b0 as f64) as f32;
+                    let (b0, b1) = ((b0 & BM) as usize, ((b0 + 1) & BM) as usize);
+                    if is_x {
+                        a.lo.push(self.sel[b0]);
+                        a.hi.push(self.sel[b1]);
+                    } else {
+                        a.lo.push(b0 as u16);
+                        a.hi.push(b1 as u16);
+                    }
+                    a.r.push(r);
+                    a.s.push(r * r * (3.0 - 2.0 * r));
+                }
+                a
+            })
+            .collect()
+    }
+
+    /// Turbulence sum for all four channels at grid sample (xi, yj), from `axis` tables.
+    #[inline(always)]
+    pub fn sum_at<const FRACTAL: bool>(
+        &self,
+        xa: &[Axis],
+        ya: &[Axis],
+        xi: usize,
+        yj: usize,
+    ) -> [f32; 4] {
+        use crate::simd::F4;
+        let mut sum = F4::splat(0.0);
+        let mut inv = 1.0f32;
+        for (xo, yo) in xa.iter().zip(ya) {
+            // Tables are built for these xi/yj; lattice indices are < 511 < B_LEN.
+            let i = xo.lo[xi] as usize;
+            let j = xo.hi[xi] as usize;
+            let by0 = yo.lo[yj] as usize;
+            let by1 = yo.hi[yj] as usize;
+            let rx0 = xo.r[xi];
+            let ry0 = yo.r[yj];
+            let sx = F4::splat(xo.s[xi]);
+            let sy = F4::splat(yo.s[yj]);
+            let (vrx0, vrx1, vry0, vry1) = (
+                F4::splat(rx0),
+                F4::splat(rx0 - 1.0),
+                F4::splat(ry0),
+                F4::splat(ry0 - 1.0),
+            );
+            let sel = |k: usize| self.sel[k] as usize;
+            let (b00, b10, b01, b11) = (sel(i + by0), sel(j + by0), sel(i + by1), sel(j + by1));
+            let gx = |b: usize| F4::load(&self.gx[b]);
+            let gy = |b: usize| F4::load(&self.gy[b]);
+            let u = vrx0.mul(gx(b00)).add(vry0.mul(gy(b00)));
+            let v = vrx1.mul(gx(b10)).add(vry0.mul(gy(b10)));
+            let a = u.add(sx.mul(v.sub(u)));
+            let u = vrx0.mul(gx(b01)).add(vry1.mul(gy(b01)));
+            let v = vrx1.mul(gx(b11)).add(vry1.mul(gy(b11)));
+            let b = u.add(sx.mul(v.sub(u)));
+            let n = a.add(sy.mul(b.sub(a)));
+            let n = if FRACTAL { n } else { n.abs() };
+            sum = sum.add(n.mul(F4::splat(inv)));
+            inv *= 0.5;
+        }
+        sum.to_array()
+    }
+
+    /// Stitch setup and adjusted base frequency for a stitched tile, exactly as resvg does it.
+    pub fn stitch_for(tile_w: f64, tile_h: f64, freq: (f64, f64)) -> ((f64, f64), Stitch) {
+        let adj = |f: f64, size: f64| {
+            if f == 0.0 {
+                return f;
+            }
+            let lo = (size * f).floor() / size;
+            let hi = (size * f).ceil() / size;
+            if f / lo < hi / f { lo } else { hi }
+        };
+        let fx = adj(freq.0, tile_w);
+        let fy = adj(freq.1, tile_h);
+        let width = (tile_w * fx + 0.5) as i32;
+        let height = (tile_h * fy + 0.5) as i32;
+        // The tile starts at (0, 0) here.
+        let wrap_x = (PERLIN_N + width as f64) as i32;
+        let wrap_y = (PERLIN_N + height as f64) as i32;
+        (
+            (fx, fy),
+            Stitch {
+                width,
+                height,
+                wrap_x,
+                wrap_y,
+            },
+        )
+    }
+}
+
+/// Straight f64 port of resvg's per-channel turbulence (no stitching). The reference the
+/// four-lane f32 kernel is tested against; not meant for rendering.
+#[doc(hidden)]
+pub struct ReferenceTurbulence {
+    sel: [u16; B_LEN],
+    g: Vec<[[f64; 2]; B_LEN]>,
+}
+
+impl ReferenceTurbulence {
+    pub fn new(seed: i32) -> Self {
+        let (sel, g) = lattice(seed);
+        ReferenceTurbulence { sel, g }
+    }
+
+    /// Turbulence sum for one channel at user-space point (x, y), all in f64.
+    pub fn sample(&self, ch: usize, x: f64, y: f64, freq: f64, octaves: u32, fractal: bool) -> f64 {
+        let noise2 = |x: f64, y: f64| -> f64 {
+            let t = x + PERLIN_N;
+            let bx0 = (t as i32 & BM) as usize;
+            let bx1 = ((t as i32 + 1) & BM) as usize;
+            let rx0 = t - t as i64 as f64;
+            let rx1 = rx0 - 1.0;
+            let t = y + PERLIN_N;
+            let by0 = (t as i32 & BM) as usize;
+            let by1 = ((t as i32 + 1) & BM) as usize;
+            let ry0 = t - t as i64 as f64;
+            let ry1 = ry0 - 1.0;
+            let i = self.sel[bx0] as usize;
+            let j = self.sel[bx1] as usize;
+            let g = &self.g[ch];
+            let sc = |t: f64| t * t * (3.0 - 2.0 * t);
+            let lerp = |t: f64, a: f64, b: f64| a + t * (b - a);
+            let (sx, sy) = (sc(rx0), sc(ry0));
+            let q = g[self.sel[i + by0] as usize];
+            let u = rx0 * q[0] + ry0 * q[1];
+            let q = g[self.sel[j + by0] as usize];
+            let v = rx1 * q[0] + ry0 * q[1];
+            let a = lerp(sx, u, v);
+            let q = g[self.sel[i + by1] as usize];
+            let u = rx0 * q[0] + ry1 * q[1];
+            let q = g[self.sel[j + by1] as usize];
+            let v = rx1 * q[0] + ry1 * q[1];
+            let b = lerp(sx, u, v);
+            lerp(sy, a, b)
+        };
+        let (mut x, mut y, mut ratio, mut sum) = (x * freq, y * freq, 1.0, 0.0);
+        for _ in 0..octaves {
+            let n = noise2(x, y);
+            sum += if fractal { n } else { n.abs() } / ratio;
+            x *= 2.0;
+            y *= 2.0;
+            ratio *= 2.0;
+        }
+        sum
+    }
+}
