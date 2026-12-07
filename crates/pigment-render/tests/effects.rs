@@ -542,20 +542,13 @@ fn case_noise_gas(space: ColorSpace) -> Case {
     }
 }
 
-/// nebula's "drift" gas on a phone canvas (Seedwall oled-quote, seed 1, 1179x2556): the
-/// filter region starts at x = 0, the canvas edge, and the blobs run past it, so the region cuts
-/// lit gas at the left edge. Fast was too bright in columns 0 to 3 there (max error 19).
-fn case_noise_cut_left() -> Case {
-    let (w, h) = (180, 420);
-    let mut opts = gas_opts(ColorSpace::Srgb);
-    opts.region = region(0.0, 0.0, 150.0, 380.0);
-    let blobs: Vec<(f32, f32, f32, f32, f32)> = BLOBS
-        .iter()
-        .enumerate()
-        .map(|(i, &(cx, cy, rx, ry, deg))| {
-            (cx - 70.0, cy + 45.0 * i as f32, rx * 1.4, ry * 1.4, deg)
-        })
-        .collect();
+/// A gas cut by its noise region: `opts.region` cuts the blobs (given as cx, cy, rx, ry, deg).
+fn case_noise_cut(
+    name: &'static str,
+    (w, h): (u32, u32),
+    opts: NoiseLayersOpts,
+    blobs: Vec<(f32, f32, f32, f32, f32)>,
+) -> Case {
     let mut svg = format!(
         "{}<defs>{}{BLOB_GRADIENT}</defs>",
         bg_svg(w, h),
@@ -569,7 +562,7 @@ fn case_noise_cut_left() -> Case {
     }
     svg.push_str("</g>");
     Case {
-        name: "noise_layers_cut_at_left_edge",
+        name,
         w,
         h,
         view: (0.0, 0.0),
@@ -583,6 +576,158 @@ fn case_noise_cut_left() -> Case {
         }),
         svg,
     }
+}
+
+/// The blobs of the cut cases: [`BLOBS`] strung down a tall canvas, grown, their centres
+/// around x = `x`.
+fn tall_blobs(x: f32) -> Vec<(f32, f32, f32, f32, f32)> {
+    BLOBS
+        .iter()
+        .enumerate()
+        .map(|(i, &(cx, cy, rx, ry, deg))| {
+            (cx - 70.0 + x, cy + 45.0 * i as f32, rx * 1.4, ry * 1.4, deg)
+        })
+        .collect()
+}
+
+/// nebula's "drift" gas on a phone canvas (Seedwall oled-quote, seed 1, 1179x2556): the
+/// filter region starts at x = 0, the canvas edge, and the blobs run past it, so the region cuts
+/// lit gas at the left edge. Fast was too bright in columns 0 to 3 there (max error 19).
+fn case_noise_cut_left() -> Case {
+    let mut opts = gas_opts(ColorSpace::Srgb);
+    opts.region = region(0.0, 0.0, 150.0, 380.0);
+    case_noise_cut(
+        "noise_layers_cut_at_left_edge",
+        (180, 420),
+        opts,
+        tall_blobs(0.0),
+    )
+}
+
+/// The left cut mirrored: the region ends at x = 150 and the blobs run past it.
+fn case_noise_cut_right() -> Case {
+    let mut opts = gas_opts(ColorSpace::Srgb);
+    opts.region = region(0.0, 0.0, 150.0, 380.0);
+    let blobs = tall_blobs(0.0)
+        .into_iter()
+        .map(|(cx, cy, rx, ry, deg)| (150.0 - cx, cy, rx, ry, -deg))
+        .collect();
+    case_noise_cut("noise_layers_cut_at_right_edge", (180, 420), opts, blobs)
+}
+
+/// A corner cut: the region starts at (30, 24), inside the canvas, and blobs cross both its left
+/// and its top edge.
+fn case_noise_cut_corner() -> Case {
+    let mut opts = gas_opts(ColorSpace::Srgb);
+    opts.region = region(30.0, 24.0, 160.0, 130.0);
+    let blobs = BLOBS
+        .iter()
+        .map(|&(cx, cy, rx, ry, deg)| (cx + 6.0, cy - 30.0, rx, ry, deg))
+        .collect();
+    case_noise_cut("noise_layers_cut_at_corner", (220, 170), opts, blobs)
+}
+
+/// A region narrower than a grid cell on one axis (6 px wide, steps 5 and 7): no cell is mostly
+/// inside it, so the grid cannot be divided by its edge profile.
+fn case_noise_cut_narrow() -> Case {
+    let mut opts = gas_opts(ColorSpace::Srgb);
+    opts.region = region(60.0, 10.0, 6.0, 200.0);
+    let blobs = tall_blobs(60.0).into_iter().take(4).collect();
+    case_noise_cut("noise_layers_cut_narrow", (140, 240), opts, blobs)
+}
+
+/// The benchmark's noise texture (bench/scenes/noise.ts) at `w` x `h`: fractal and turbulence
+/// noise tinted into two layers over the whole canvas, the second blurred by 2. Frequencies scale
+/// with 1920 / w so every size shows the same look.
+fn case_noise_texture(w: u32, h: u32) -> Case {
+    let k = 1920.0 / w as f32;
+    let opts = NoiseLayersOpts {
+        sources: vec![
+            NoiseSource {
+                kind: NoiseKind::FractalNoise,
+                base_frequency: [0.006 * k, 0.006 * k],
+                octaves: 4,
+                seed: 11,
+                stitch: false,
+            },
+            NoiseSource {
+                kind: NoiseKind::Turbulence,
+                base_frequency: [0.012 * k, 0.004 * k],
+                octaves: 3,
+                seed: 29,
+                stitch: false,
+            },
+        ],
+        layers: vec![
+            NoiseLayer {
+                source: 0,
+                matrix: [
+                    0.0, 0.0, 0.0, 0.0, 0.35, 0.0, 0.0, 0.0, 0.0, 0.45, 0.0, 0.0, 0.0, 0.0, 0.95,
+                    1.6, 0.0, 0.0, 0.0, -0.55,
+                ],
+                opacity: 1.0,
+                blur: 0.0,
+            },
+            NoiseLayer {
+                source: 1,
+                matrix: [
+                    0.0, 0.0, 0.0, 0.0, 0.95, 0.0, 0.0, 0.0, 0.0, 0.4, 0.0, 0.0, 0.0, 0.0, 0.55,
+                    1.4, 0.0, 0.0, 0.0, -0.45,
+                ],
+                opacity: 0.8,
+                blur: 2.0,
+            },
+        ],
+        region: region(0.0, 0.0, w as f32, h as f32),
+        color_space: ColorSpace::Srgb,
+        opacity: 1.0,
+    };
+    let svg = format!(
+        r##"{}<defs>{}</defs><g filter="url(#gas)"><rect width="{w}" height="{h}" fill="#fff"/></g>"##,
+        bg_svg(w, h),
+        noise_filter_svg(&opts)
+    );
+    let name: &'static str = Box::leak(format!("noise_texture_{w}x{h}").into_boxed_str());
+    Case {
+        name,
+        w,
+        h,
+        view: (0.0, 0.0),
+        build: Box::new(move |b| {
+            background(b, w as f32, h as f32);
+            b.noise_layers(opts.clone(), |b| {
+                b.fill(
+                    rect(0.0, 0.0, w as f32, h as f32),
+                    solid(0xffffff, 1.0),
+                    plain(),
+                );
+            });
+        }),
+        svg,
+    }
+}
+
+/// The benchmark's noise texture at 4K, where Fast left a 23-level hole (resvg's premultiplied
+/// round trip of the turbulence makes a speck there) and 1080p happened to pass.
+#[test]
+fn noise_texture_4k_matches_resvg() {
+    let case = case_noise_texture(3840, 2160);
+    case.check(Quality::Fast);
+    case.check(Quality::Exact);
+}
+
+#[test]
+fn noise_texture_1080p_matches_resvg() {
+    let case = case_noise_texture(1920, 1080);
+    case.check(Quality::Fast);
+}
+
+/// A region narrower than a grid cell: Fast must not apply the edge falloff twice.
+#[test]
+fn noise_layers_narrow_region_match_resvg() {
+    let case = case_noise_cut_narrow();
+    case.check(Quality::Exact);
+    case.check(Quality::Fast);
 }
 
 fn grain_opts(alpha: f32) -> GrainOpts {
@@ -645,6 +790,8 @@ fn all_cases() -> Vec<Case> {
         case_noise_gas(ColorSpace::Srgb),
         case_noise_gas(ColorSpace::Linear),
         case_noise_cut_left(),
+        case_noise_cut_right(),
+        case_noise_cut_corner(),
         case_grain(),
     ]
 }

@@ -29,7 +29,10 @@
 //!   Layers whose step is 1 (blur under 2, resvg's recursive blur, or none) are made as Exact
 //!   makes them (`effects::exact_layers`). A layer whose blur reaches content the noise box cuts
 //!   is divided by the box's blurred profile on the grid and multiplied back by it per pixel
-//!   (`normalise_edges`), so resvg's falloff at the cut lands on the right pixels.
+//!   (`normalise_edges`), so resvg's falloff at the cut lands on the right pixels. Where the
+//!   noise's alpha is low, resvg's premultiplied 8-bit round trip makes pixel-wide specks: those
+//!   cells take 2 x 2 samples with the round trip (`noise_grid`). A noise box under 4 cells
+//!   across runs as Exact (`too_narrow`).
 
 use tiny_skia as ts;
 
@@ -320,18 +323,13 @@ fn grid_planes(
     Ok(planes)
 }
 
-/// The grid blur copies resvg's: five box passes per axis, with everything outside the layer
-/// box cleared after each pass (resvg pads each pass with transparent pixels). A box `w` pixels
-/// wide becomes, on the grid, a box with fractional end taps of the same variance in cells
-/// (`(w^2 - 1) / 12 / s^2`). Cells partly outside the box are scaled by their share inside it
-/// after each pass (`inside`). When nothing is near enough to the box edge to be cut, the five
-/// passes are folded into one kernel per axis.
 /// Whether the blur of `buf` (on `g`) by `sigma` reaches the layer box's edges: then resvg's
 /// zero padding there shapes the result.
 fn touches(buf: &[f32], g: &Grid, sigma: f32, inside: &Inside) -> bool {
     reaches_edge(buf, g, &pass_kernels(sigma, g.s), inside)
 }
 
+/// [`touches`] with the blur's pass kernels already made.
 fn reaches_edge(buf: &[f32], g: &Grid, kernels: &[Vec<f32>], inside: &Inside) -> bool {
     let w = g.gw;
     let reach: usize = kernels.iter().map(|k| k.len() / 2).sum::<usize>() + 1;
@@ -354,7 +352,7 @@ fn normalise_edges(
     sigma: f32,
     inside: &Inside,
     b: Bounds,
-) -> Edge {
+) -> Option<Edge> {
     let kernels = pass_kernels(sigma, g.s);
     let profile = |share: &[f32]| {
         let n = share.len();
@@ -370,17 +368,33 @@ fn normalise_edges(
     };
     let qx = profile(&inside.x);
     let qy = profile(&inside.y);
+    // With no cell on an axis where the profile is large enough to divide by, `extend_edges_by`
+    // leaves the planes as they are (falloff included), and multiplying by the profile again
+    // would apply the falloff twice (a region narrower than a cell): keep the grid's own falloff.
+    let valid = |q: &[f32]| q.iter().any(|&v| v >= MIN_SHARE);
+    if !valid(&qx) || !valid(&qy) {
+        for p in planes.iter_mut() {
+            extend_edges(p, g, inside);
+        }
+        return None;
+    }
     for p in planes.iter_mut() {
         extend_edges_by(p, g, &qx, &qy);
     }
-    Edge {
+    Some(Edge {
         x0: b.x0,
         y0: b.y0,
         x: blur::box_profile(b.width() as usize, sigma),
         y: blur::box_profile(b.height() as usize, sigma),
-    }
+    })
 }
 
+/// The grid blur copies resvg's: five box passes per axis, with everything outside the layer
+/// box cleared after each pass (resvg pads each pass with transparent pixels). A box `w` pixels
+/// wide becomes, on the grid, a box with fractional end taps of the same variance in cells
+/// (`(w^2 - 1) / 12 / s^2`). Cells partly outside the box are scaled by their share inside it
+/// after each pass (`inside`). When nothing is near enough to the box edge to be cut, the five
+/// passes are folded into one kernel per axis.
 fn grid_blur(buf: &mut [f32], g: &Grid, sigma: f32, inside: &Inside, tmp: &mut Vec<f32>) {
     let kernels = pass_kernels(sigma, g.s);
     if kernels.is_empty() {
@@ -743,6 +757,18 @@ fn cut_strips(alpha: &[f32], g: &Grid, b: Bounds, sigma: f32) -> Vec<(Bounds, Bo
     out
 }
 
+/// Noise samples per axis per cell, at most (and at most the step). The colour matrix clips
+/// (a gain and a negative offset make a threshold) and resvg's 8-bit round trip makes specks
+/// a pixel wide (see [`noise_grid`]), so a cell's value is the mean of the matrix applied to
+/// several samples rather than the matrix of one sample at the cell centre, which turned a
+/// one-pixel speck into a whole cell (or missed it).
+const NOISE_SAMPLES: usize = 2;
+
+/// The premultiplied round trip moves a colour by up to 128 / alpha (8-bit) levels, times the
+/// matrix's gain on colour channels. A cell takes [`NOISE_SAMPLES`] per axis where that can
+/// exceed this many levels.
+const SPECK_LEVELS: f32 = 32.0;
+
 /// From this sigma on the grid alone meets the bar at a cut edge (the step is capped at 16, so
 /// cells shrink against the falloff), and strips would cost a lot (they are about 6 sigma
 /// wide): a hard edge cut by a region measured 92.6 to 96.4% within 2 for sigma 16 to 28,
@@ -1008,85 +1034,183 @@ fn trunc8(v: f32) -> f32 {
 fn noise_grid(
     src: &NoiseSource,
     g: &Grid,
+    q: usize,
+    gain: f32,
     alpha: &[f32],
     b: Bounds,
     user: ts::Transform,
-) -> Result<Vec<[f32; 4]>, Error> {
+) -> Result<NoiseCells, Error> {
     let (sx, sy) = user.get_scale();
     let (sx, sy) = (f64::from(sx), f64::from(sy));
     let sf = g.s as f64;
-    let dev_x: Vec<f64> = (0..g.gw)
-        .map(|i| g.x0 + (i as f64 + 0.5) * sf - 0.5)
-        .collect();
-    let dev_y: Vec<f64> = (0..g.gh)
-        .map(|j| g.y0 + (j as f64 + 0.5) * sf - 0.5)
-        .collect();
-    let xs: Vec<f64> = dev_x
-        .iter()
-        .map(|&d| (d - f64::from(user.tx)) / sx)
-        .collect();
-    let ys: Vec<f64> = dev_y
-        .iter()
-        .map(|&d| (d - f64::from(user.ty)) / sy)
-        .collect();
+    // Device positions of `n` cells' samples, `q` per cell spread evenly over it (the cell
+    // centre when q = 1, the pixel centres when q = s), and the same in user space.
+    let devs = |o: f64, n: usize, q: usize| -> Vec<f64> {
+        (0..n * q)
+            .map(|k| o + ((k / q) as f64 + ((k % q) as f64 + 0.5) / q as f64) * sf - 0.5)
+            .collect()
+    };
+    let user_of = |d: &[f64], t: f32, sc: f64| -> Vec<f64> {
+        d.iter().map(|&d| (d - f64::from(t)) / sc).collect()
+    };
+    let (cx, cy) = (devs(g.x0, g.gw, 1), devs(g.y0, g.gh, 1));
+    let (qx, qy) = (devs(g.x0, g.gw, q), devs(g.y0, g.gh, q));
+    let (ucx, ucy) = (user_of(&cx, user.tx, sx), user_of(&cy, user.ty, sy));
+    let (uqx, uqy) = (user_of(&qx, user.tx, sx), user_of(&qy, user.ty, sy));
     let fractal = src.kind == NoiseKind::FractalNoise;
+    // 8-bit levels (whole numbers held in f32), as resvg stores the turbulence.
     let value = |v: f32| {
         let n = if fractal {
             (v * 255.0 + 255.0) / 2.0
         } else {
             v * 255.0
         };
-        (n.clamp(0.0, 255.0) + 0.5).floor() / 255.0
+        (n.clamp(0.0, 255.0) + 0.5).floor()
     };
-    let mut out = zeros::<[f32; 4]>(g.len())?;
-    if src.stitch {
-        // resvg's stitch wrap depends on the pixel's place in the region: evaluate per cell.
-        let t = ExactTurbulence::new(src.seed);
-        let p = ExactParams::new(
-            (
-                f64::from(src.base_frequency[0]),
-                f64::from(src.base_frequency[1]),
-            ),
-            src.octaves,
-            fractal,
-            src.stitch,
-            f64::from(b.width()),
-            f64::from(b.height()),
-        );
-        for (j, &y) in ys.iter().enumerate() {
-            for (i, &x) in xs.iter().enumerate() {
-                let k = j * g.gw + i;
-                if alpha[k] <= 0.0 {
-                    continue;
-                }
-                let s = t.sums(x, y, dev_x[i] - b.x0 as f64, dev_y[j] - b.y0 as f64, &p);
-                out[k] = s.map(|v| value(v as f32));
+    // resvg's turbulence image is premultiplied 8-bit, and the colour matrix demultiplies it
+    // again: where the noise's alpha is small that round trip moves the colour a long way (at
+    // alpha 2/255 a colour can only come back as 0, 128 or 255), and the matrix, often a
+    // threshold, turns that into specks a pixel wide. Skipping it left a 23-level hole in the
+    // benchmark's noise texture at 4K. `round_trip` applies it: the same f32 steps as
+    // `layer::multiply` and `layer::demultiply` (truncating casts), on levels. Cells where it
+    // can move a colour by more than SPECK_LEVELS through the matrices are sampled at `q` x `q`
+    // points with it; elsewhere the centre sample goes without (it moves less, and the moves
+    // average out over a cell).
+    let round_trip = |l: [f32; 4]| {
+        let a = l[3] / 255.0;
+        let rt = |c: f32| {
+            let m = (c * a + 0.5).trunc();
+            if a > 0.0 {
+                (m / a + 0.5).trunc().min(255.0)
+            } else {
+                0.0
             }
-        }
-        return Ok(out);
-    }
+        };
+        [rt(l[0]), rt(l[1]), rt(l[2]), l[3]]
+    };
+    let unit = |l: [f32; 4]| l.map(|c| c / 255.0);
     let t = Turbulence::new(src.seed);
+    let te = ExactTurbulence::new(src.seed);
     let (fx, fy) = (
         f64::from(src.base_frequency[0]),
         f64::from(src.base_frequency[1]),
     );
-    let xa = t.axis(&xs, fx, src.octaves, true);
-    let ya = t.axis(&ys, fy, src.octaves, false);
-    for j in 0..g.gh {
-        for i in 0..g.gw {
-            let k = j * g.gw + i;
-            if alpha[k] <= 0.0 {
-                continue;
+    let pe = ExactParams::new(
+        (fx, fy),
+        src.octaves,
+        fractal,
+        src.stitch,
+        f64::from(b.width()),
+        f64::from(b.height()),
+    );
+    let tables = |xs: &[f64], ys: &[f64]| {
+        if src.stitch {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                t.axis(xs, fx, src.octaves, true),
+                t.axis(ys, fy, src.octaves, false),
+            )
+        }
+    };
+    let (cxa, cya) = tables(&ucx, &ucy);
+    // Sample i, j of the positions (dx, dy) / (ux, uy) / tables (xa, ya).
+    let sample = |xa: &[crate::turb::Axis],
+                  ya: &[crate::turb::Axis],
+                  pos: (&[f64], &[f64], &[f64], &[f64]),
+                  i: usize,
+                  j: usize| {
+        let (dx, dy, ux, uy) = pos;
+        if src.stitch {
+            // resvg's stitch wrap depends on the pixel's place in the region.
+            let s = te.sums(ux[i], uy[j], dx[i] - b.x0 as f64, dy[j] - b.y0 as f64, &pe);
+            s.map(|v| value(v as f32))
+        } else if fractal {
+            t.sum_at::<true>(xa, ya, i, j).map(value)
+        } else {
+            t.sum_at::<false>(xa, ya, i, j).map(value)
+        }
+    };
+    let qq = q * q;
+    let mut centre = zeros::<[f32; 4]>(g.len())?;
+    // One sample at the cell centre; where the noise's alpha is low enough for the round trip,
+    // through the matrices' gain, to move a colour by more than SPECK_LEVELS, `q` x `q` samples
+    // as well (the matrix is applied to each and averaged).
+    let a_min = gain * 128.0 / SPECK_LEVELS;
+    let mut fine_cells = Vec::new();
+    macro_rules! centre_pass {
+        ($sample:expr) => {
+            for j in 0..g.gh {
+                for i in 0..g.gw {
+                    let k = j * g.gw + i;
+                    if alpha[k] <= 0.0 {
+                        continue;
+                    }
+                    let l = $sample(i, j).map(value);
+                    centre[k] = unit(l);
+                    if q > 1 && l[3] < a_min {
+                        fine_cells.push(k);
+                    }
+                }
             }
-            let s = if fractal {
-                t.sum_at::<true>(&xa, &ya, i, j)
-            } else {
-                t.sum_at::<false>(&xa, &ya, i, j)
-            };
-            out[k] = s.map(value);
+        };
+    }
+    if src.stitch {
+        centre_pass!(|i: usize, j: usize| {
+            te.sums(
+                ucx[i],
+                ucy[j],
+                cx[i] - b.x0 as f64,
+                cy[j] - b.y0 as f64,
+                &pe,
+            )
+            .map(|v| v as f32)
+        });
+    } else if fractal {
+        centre_pass!(|i, j| t.sum_at::<true>(&cxa, &cya, i, j));
+    } else {
+        centre_pass!(|i, j| t.sum_at::<false>(&cxa, &cya, i, j));
+    }
+    let mut fine = Vec::new();
+    if !fine_cells.is_empty() {
+        fine.try_reserve_exact(fine_cells.len() * qq)
+            .map_err(|_| Error::Size)?;
+        let (qxa, qya) = tables(&uqx, &uqy);
+        for &k in &fine_cells {
+            let (i, j) = (k % g.gw, k / g.gw);
+            for c in 0..q {
+                for a in 0..q {
+                    let l = sample(&qxa, &qya, (&qx, &qy, &uqx, &uqy), i * q + a, j * q + c);
+                    fine.push(unit(round_trip(l)));
+                }
+            }
         }
     }
-    Ok(out)
+    Ok(NoiseCells {
+        centre,
+        qq,
+        cells: fine_cells,
+        fine,
+    })
+}
+
+/// A noise grid: one sample per cell, and for some cells `qq` samples (see [`noise_grid`]).
+struct NoiseCells {
+    centre: Vec<[f32; 4]>,
+    qq: usize,
+    /// The cells sampled `qq` times, and their samples (`qq` per cell, in the same order).
+    cells: Vec<usize>,
+    fine: Vec<[f32; 4]>,
+}
+
+impl NoiseCells {
+    /// The cells sampled `qq` times, with their samples.
+    fn fine_cells(&self) -> impl Iterator<Item = (usize, &[[f32; 4]])> {
+        self.cells
+            .iter()
+            .copied()
+            .zip(self.fine.chunks_exact(self.qq.max(1)))
+    }
 }
 
 fn gcd(a: usize, b: usize) -> usize {
@@ -1141,9 +1265,11 @@ pub(crate) fn noise_layers_bytes(opts: &NoiseLayersOpts, w: usize, h: usize) -> 
     distinct.sort_unstable();
     distinct.dedup();
     for &s in &distinct {
-        // Alpha (4 B), turbulence per source (16 B), and up to 4 f32 planes per layer.
+        // Alpha (4 B), turbulence per source (16 B, and up to NOISE_SAMPLES^2 more samples of
+        // 16 B plus a cell index in low-alpha cells), and up to 4 f32 planes per layer.
         let layers = steps.iter().filter(|&&t| t == s).count();
-        let per_cell = 4 + 16 * opts.sources.len() + 16 * layers;
+        let q = NOISE_SAMPLES.min(s);
+        let per_cell = 4 + (16 + 16 * q * q + 8) * opts.sources.len() + 16 * layers;
         need = need.saturating_add(cells(s).saturating_mul(per_cell));
     }
     let step1 = steps.iter().filter(|&&s| s == 1).count();
@@ -1161,6 +1287,23 @@ pub(crate) fn noise_layers_bytes(opts: &NoiseLayersOpts, w: usize, h: usize) -> 
     }
     need
 }
+
+/// Whether the noise box `b` is too narrow for Fast's grids: under [`NARROW_CELLS`] cells of the
+/// coarsest step across. Then nearly every cell straddles an edge, and the grid can neither
+/// place resvg's falloff at the cut nor divide it out (a region 6 pixels wide with steps 5 and
+/// 7 read 14 levels off). Such a box is small, so Exact costs little there.
+pub(crate) fn too_narrow(opts: &NoiseLayersOpts, b: Bounds) -> bool {
+    let s = opts
+        .layers
+        .iter()
+        .map(|l| layer_step(l.blur))
+        .max()
+        .unwrap_or(1);
+    s > 1 && (b.width().min(b.height()) as usize) < NARROW_CELLS * s
+}
+
+/// See [`too_narrow`].
+const NARROW_CELLS: usize = 4;
 
 /// The grid step of a noise layer blurred by `blur` (1 when it is not blurred).
 fn layer_step(blur: f32) -> usize {
@@ -1270,7 +1413,7 @@ pub(crate) fn noise_layers(
     }
     // Turbulence per (source, step), computed once.
     // Keyed by (source, step).
-    type Noise = ((u32, usize), Vec<[f32; 4]>);
+    type Noise = ((u32, usize), NoiseCells);
     let mut noise: Vec<Noise> = Vec::new();
     let mut layers = Vec::with_capacity(opts.layers.len());
     let mut tmp = Vec::new();
@@ -1293,7 +1436,17 @@ pub(crate) fn noise_layers(
             Some(i) => i,
             None => {
                 let src = &opts.sources[l.source as usize];
-                noise.push((key, noise_grid(src, g, alpha, b, user)?));
+                // The largest gain any layer on this source puts on a colour channel.
+                let gain = opts
+                    .layers
+                    .iter()
+                    .filter(|o| o.source == l.source)
+                    .flat_map(|o| (0..4).flat_map(move |r| o.matrix[r * 5..r * 5 + 3].iter()))
+                    .fold(0.0f32, |a, v| a.max(v.abs()));
+                noise.push((
+                    key,
+                    noise_grid(src, g, NOISE_SAMPLES.min(s), gain, alpha, b, user)?,
+                ));
                 noise.len() - 1
             }
         };
@@ -1307,10 +1460,14 @@ pub(crate) fn noise_layers(
         let flat = (0..3).all(|r| m[r * 5..r * 5 + 4].iter().all(|&v| v == 0.0));
         let mut planes = if flat {
             let mut a = zeros::<f32>(g.len())?;
-            for ((o, v), &sa) in a.iter_mut().zip(n).zip(alpha) {
+            for ((o, v), &sa) in a.iter_mut().zip(&n.centre).zip(alpha) {
                 if sa > 0.0 {
                     *o = trunc8(k1 * row(v, 15) * sa);
                 }
+            }
+            for (k, vs) in n.fine_cells() {
+                let sum: f32 = vs.iter().map(|v| trunc8(k1 * row(v, 15) * alpha[k])).sum();
+                a[k] = sum / vs.len() as f32;
             }
             vec![a]
         } else {
@@ -1318,7 +1475,7 @@ pub(crate) fn noise_layers(
             for _ in 0..4 {
                 p.push(zeros::<f32>(g.len())?);
             }
-            for (i, (v, &sa)) in n.iter().zip(alpha).enumerate() {
+            for (i, (v, &sa)) in n.centre.iter().zip(alpha).enumerate() {
                 if sa <= 0.0 {
                     continue;
                 }
@@ -1328,6 +1485,25 @@ pub(crate) fn noise_layers(
                     p[c][i] = trunc8(k1 * row(v, k) * ca * sa).min(a);
                 }
                 p[3][i] = a;
+            }
+            // Cells sampled several times: the mean of the samples' results.
+            let mut cell = |i: usize, vs: &[[f32; 4]], sa: f32| {
+                let mut sum = [0f32; 4];
+                for v in vs {
+                    let ca = row(v, 15);
+                    let a = trunc8(k1 * ca * sa);
+                    for (c, k) in [0, 5, 10].into_iter().enumerate() {
+                        sum[c] += trunc8(k1 * row(v, k) * ca * sa).min(a);
+                    }
+                    sum[3] += a;
+                }
+                let inv = 1.0 / vs.len() as f32;
+                for (pc, v) in p.iter_mut().zip(sum) {
+                    pc[i] = v * inv;
+                }
+            };
+            for (i, vs) in n.fine_cells() {
+                cell(i, vs, alpha[i]);
             }
             p
         };
@@ -1342,7 +1518,7 @@ pub(crate) fn noise_layers(
                 grid_blur(p, g, l.blur, &inside, &mut tmp);
             }
             if cut {
-                edge = Some(normalise_edges(&mut planes, g, l.blur, &inside, b));
+                edge = normalise_edges(&mut planes, g, l.blur, &inside, b);
             } else {
                 for p in planes.iter_mut() {
                     extend_edges(p, g, &inside);
@@ -1364,4 +1540,46 @@ pub(crate) fn noise_layers(
         opacity,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A box narrower than a cell on one axis: no cell's profile is large enough to divide by,
+    /// so there is no per-pixel profile (it would apply the falloff a second time), and the
+    /// planes get the grid's own edge handling.
+    #[test]
+    fn normalise_edges_skips_an_axis_with_no_valid_cell() {
+        let b = Bounds {
+            x0: 10,
+            y0: 0,
+            x1: 11,
+            y1: 60,
+        };
+        let g = Grid::covering(b, 7, (0.0, 0.0));
+        let inside = Inside::new(&g, b);
+        let plane: Vec<f32> = (0..g.len()).map(|k| (k % 5) as f32 * 0.1).collect();
+        let mut got = vec![plane.clone()];
+        let edge = normalise_edges(&mut got, &g, 9.0, &inside, b);
+        assert!(edge.is_none(), "no per-pixel profile on a sub-cell box");
+        let mut want = plane;
+        extend_edges(&mut want, &g, &inside);
+        assert_eq!(got[0], want);
+    }
+
+    /// A wide box keeps the per-pixel profile.
+    #[test]
+    fn normalise_edges_keeps_the_profile_on_a_wide_box() {
+        let b = Bounds {
+            x0: 0,
+            y0: 0,
+            x1: 80,
+            y1: 60,
+        };
+        let g = Grid::covering(b, 7, (0.0, 0.0));
+        let inside = Inside::new(&g, b);
+        let mut planes = vec![vec![0.5f32; g.len()]];
+        assert!(normalise_edges(&mut planes, &g, 9.0, &inside, b).is_some());
+    }
 }
