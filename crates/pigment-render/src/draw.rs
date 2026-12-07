@@ -12,6 +12,7 @@ use crate::cmd::{
     Color, DrawOpts, FillRule, LineCap, LineJoin, Matrix, Paint, Segment, Shape, Spread, Stop,
     StrokeStyle,
 };
+use crate::profile::{self, Stage};
 
 /// SVG's default `stroke-miterlimit`.
 const MITER_LIMIT: f32 = 4.0;
@@ -38,6 +39,7 @@ pub(crate) fn fill(
     let Some(paint) = ts_paint(paint, opts.opacity) else {
         return;
     };
+    let _p = profile::span_top(|| path_stage(&path, ts));
     canvas.fill_path(&path, &paint, fill_rule(shape), ts, None);
 }
 
@@ -62,7 +64,21 @@ pub(crate) fn stroke(
     let Some(paint) = ts_paint(paint, opts.opacity) else {
         return;
     };
+    let _p = profile::span_top(|| path_stage(&path, ts));
     canvas.stroke_path(&path, &paint, &stroke, ts, None);
+}
+
+/// The profile stage of a top-level path: `Stars` when its device box is small.
+fn path_stage(path: &ts::Path, ts: ts::Transform) -> Stage {
+    let area = path
+        .bounds()
+        .transform(ts)
+        .map_or(0.0, |r| r.width() * r.height());
+    if area < profile::SMALL_PATH_PX {
+        Stage::Stars
+    } else {
+        Stage::Fill
+    }
 }
 
 /// A device-space box holding every pixel a fill (`stroke` `None`) or stroke of `shape` can touch,

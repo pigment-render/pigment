@@ -5,8 +5,11 @@ edition = "2024"
 license = "MIT"
 description = "Pigment's drawing engine: renders a Canvas command buffer to pixels."
 
+[features]
+# Per-stage wall time (Task 11): `profile::take()`. Zero cost when off.
+profile = []
+
 [dependencies]
-fdeflate = "0.3"
 png = "0.18"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 

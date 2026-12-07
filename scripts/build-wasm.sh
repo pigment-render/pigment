@@ -1,9 +1,21 @@
 #!/bin/sh
 # Builds pigment-wasm (SIMD on) for browsers and Node into packages/render/wasm/{web,node}/.
 # The outputs are generated and gitignored. Needs wasm-bindgen-cli 0.2.130 (matches Cargo.lock).
+# `--profile` instead builds the Node build with the `profile` feature (per-stage times, for
+# bench/perf.mjs) into packages/render/wasm/profile/, in its own target folder.
 set -e
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/.."
+if [ "$1" = "--profile" ]; then
+  RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_DIR=target/profile cargo build -p pigment-wasm \
+    --features profile --profile wasm-release --target wasm32-unknown-unknown
+  OUT=packages/render/wasm/profile
+  rm -rf "$OUT"
+  wasm-bindgen --target nodejs --out-dir "$OUT" target/profile/wasm32-unknown-unknown/wasm-release/pigment_wasm.wasm
+  echo '{ "type": "commonjs" }' > "$OUT/package.json"
+  ls -l "$OUT/pigment_wasm_bg.wasm"
+  exit 0
+fi
 RUSTFLAGS="-C target-feature=+simd128" cargo build -p pigment-wasm --profile wasm-release --target wasm32-unknown-unknown
 IN=target/wasm32-unknown-unknown/wasm-release/pigment_wasm.wasm
 OUT=packages/render/wasm

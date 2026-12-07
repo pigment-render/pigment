@@ -9,6 +9,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { register } from "tsx/esm/api";
 import { problems, meetsBar } from "./check.mjs";
+import { fidelity, time as timeRuns } from "./measure.mjs";
 
 const args = new Set(process.argv.slice(2));
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
@@ -30,30 +31,7 @@ function validate() {
 if (args.has("--validate")) process.exit(validate() ? 0 : 1);
 
 // ---------- helpers ----------
-const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
-function time(fn, dispose = () => {}) {
-  let last;
-  for (let i = 0; i < WARMUPS; i++) { dispose(last); last = fn(); }
-  const t = [];
-  for (let i = 0; i < RUNS; i++) { dispose(last); const s = performance.now(); last = fn(); t.push(performance.now() - s); }
-  return { ms: median(t), last };
-}
-
-/** The stage 1 fidelity bar, as in packages/render/test/helpers.ts: per channel, over the whole image. */
-function fidelity(got, want, width) {
-  if (got.length !== want.length) throw new Error(`sizes differ: ${got.length} vs ${want.length}`);
-  let sq = 0, n2 = 0, n4 = 0, maxErr = 0;
-  const pixels = got.length / 4;
-  for (let i = 0; i < got.length; i += 4) {
-    let worst = 0;
-    for (let c = 0; c < 4; c++) { const d = Math.abs(got[i + c] - want[i + c]); sq += d * d; if (d > worst) worst = d; }
-    if (worst <= 2) n2++;
-    if (worst <= 4) n4++;
-    if (worst > maxErr) maxErr = worst;
-  }
-  const mse = sq / (pixels * 4);
-  return { psnr: mse === 0 ? 1000 : 10 * Math.log10((255 * 255) / mse), within2: n2 / pixels, within4: n4 / pixels, maxErr, pixels };
-}
+const time = (fn, dispose) => timeRuns(fn, { warmups: WARMUPS, runs: RUNS }, dispose);
 
 const sh = (cmd, a) => { try { return execFileSync(cmd, a, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return "unknown"; } };
 const rustPath = `/opt/homebrew/opt/rustup/bin:${process.env.HOME}/.cargo/bin:${process.env.PATH}`;
@@ -92,14 +70,14 @@ for (const scene of nativeOnly ? [] : scenes) {
     const svgOf = () => { const c = new SvgCanvas(size.w, size.h); scene.draw(c); return c.toSvg(); };
     const ref = time(() => { const img = new ResvgNative(svgOf(), { font: { loadSystemFonts: false } }).render(); return img; });
     const refPixels = new Uint8Array(ref.last.pixels);
-    const full = fidelity(refPixels, refPixels, size.w);
+    const full = fidelity(refPixels, refPixels);
     const enc = time(() => ref.last.asPng());
     add({ ...base, engine: "resvg-js", label: "resvg-js (native)", drawMs: ref.ms, encodes: [{ name: "default", ms: enc.ms, bytes: enc.last.length }], fidelity: full, fidelityNote: "the reference" });
 
     // Free the wasm objects after each run so memory does not grow across runs.
     const wasm = time(() => { const r = new ResvgWasm(svgOf(), { font: { loadSystemFonts: false } }); const img = r.render(); r.free(); return img; }, (img) => img?.free());
     const wenc = time(() => wasm.last.asPng());
-    const wfid = fidelity(new Uint8Array(wasm.last.pixels), refPixels, size.w);
+    const wfid = fidelity(new Uint8Array(wasm.last.pixels), refPixels);
     wasm.last.free();
     add({ ...base, engine: "resvg-wasm", label: "resvg-wasm", drawMs: wasm.ms, encodes: [{ name: "default", ms: wenc.ms, bytes: wenc.last.length }], fidelity: wfid });
 
@@ -115,7 +93,7 @@ for (const scene of nativeOnly ? [] : scenes) {
         const e = time(() => api.encodePng(draw.last, size.w, size.h, false, mode));
         return { name: mode, ms: e.ms, bytes: e.last.length };
       });
-      add({ ...base, engine: exact ? "pigment-wasm-exact" : "pigment-wasm-fast", label: exact ? "Pigment WASM Exact" : "Pigment WASM Fast", drawMs: draw.ms, encodes, fidelity: fidelity(draw.last, refPixels, size.w) });
+      add({ ...base, engine: exact ? "pigment-wasm-exact" : "pigment-wasm-fast", label: exact ? "Pigment WASM Exact" : "Pigment WASM Fast", drawMs: draw.ms, encodes, fidelity: fidelity(draw.last, refPixels) });
     }
   }
 }

@@ -94,3 +94,29 @@ pub fn encode_png_js(
     let mode = mode(encode)?;
     encode_png(rgba, width, height, alpha, mode).map_err(|e| JsError::new(&e.to_string()))
 }
+
+#[cfg(feature = "profile")]
+mod profile {
+    use pigment_render::profile;
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = performance, js_name = now)]
+        fn performance_now() -> f64;
+    }
+
+    /// Milliseconds per stage since the last call (in `profileStages()` order), then zeroed.
+    /// The first call also starts the clock.
+    #[wasm_bindgen(js_name = profileTake)]
+    pub fn profile_take() -> Vec<f64> {
+        profile::set_clock(performance_now);
+        profile::take().to_vec()
+    }
+
+    /// The stage names, comma separated.
+    #[wasm_bindgen(js_name = profileStages)]
+    pub fn profile_stages() -> String {
+        profile::NAMES.join(",")
+    }
+}
