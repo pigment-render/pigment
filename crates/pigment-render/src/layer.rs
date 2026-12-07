@@ -255,6 +255,7 @@ pub(crate) fn blur_rgba(
     sigma: f32,
     pool: &mut Pool,
 ) -> Result<(), Error> {
+    let _p = crate::profile::span(crate::profile::Stage::Blur);
     let n = w * h;
     let need = blur_scratch_bytes(w, h, sigma);
     if pool.live.saturating_add(need) > MAX_LIVE_BYTES {

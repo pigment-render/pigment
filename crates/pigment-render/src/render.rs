@@ -45,6 +45,7 @@ use tiny_skia as ts;
 
 use crate::cmd::{DecodeError, GroupOpts, Op, Region, decode};
 use crate::layer::{self, Pool};
+use crate::profile::{self, Stage};
 use crate::{draw, effects, fast};
 
 /// How hard to work. `Exact` is the reference; `Fast` may compute blurred content on a coarser
@@ -116,6 +117,8 @@ impl From<DecodeError> for Error {
 
 /// Decode `cmds` and draw it. `externals[n]` supplies slot `n`.
 pub fn render(cmds: &[u8], quality: Quality, externals: &[External]) -> Result<Image, Error> {
+    let _p = profile::span(Stage::Other);
+    let decode_span = profile::span(Stage::Decode);
     let scene = decode(cmds)?;
     let ctx = Ctx {
         quality,
@@ -125,7 +128,10 @@ pub fn render(cmds: &[u8], quality: Quality, externals: &[External]) -> Result<I
         anchor: (-scene.view_x, -scene.view_y),
     };
     check(&scene.ops, &ctx)?;
+    drop(decode_span);
+    let setup_span = profile::span(Stage::Setup);
     let mut pixmap = ts::Pixmap::new(scene.width, scene.height).ok_or(Error::Size)?;
+    drop(setup_span);
     let mut pool = Pool::default();
     let mut target = Target {
         pm: pixmap.as_mut(),
@@ -453,6 +459,7 @@ fn content_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Option<ts::Rect
 /// Draw `layer` (placed at `b`) onto `tgt` with `opacity`, the way resvg composites a group layer:
 /// a pattern of the layer filling its box.
 pub(crate) fn composite(tgt: &mut Target, layer: &ts::Pixmap, b: Bounds, opacity: f32) {
+    let _p = profile::span(Stage::Composite);
     let (dx, dy) = (
         (b.x0 - i64::from(tgt.ox)) as f32,
         (b.y0 - i64::from(tgt.oy)) as f32,

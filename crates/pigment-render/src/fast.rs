@@ -40,6 +40,7 @@ use crate::blur;
 use crate::cmd::{ColorSpace, GroupOpts, NoiseKind, NoiseLayersOpts, NoiseSource, Op, Paint};
 use crate::draw;
 use crate::layer::{self, Pool};
+use crate::profile::{self, Stage};
 use crate::render::{Bounds, Ctx, Error, Target, draw_ops};
 use crate::turb::{ExactParams, ExactTurbulence, Turbulence};
 
@@ -353,6 +354,7 @@ fn normalise_edges(
     inside: &Inside,
     b: Bounds,
 ) -> Option<Edge> {
+    let _p = profile::span(Stage::Blur);
     let kernels = pass_kernels(sigma, g.s);
     let profile = |share: &[f32]| {
         let n = share.len();
@@ -396,6 +398,7 @@ fn normalise_edges(
 /// after each pass (`inside`). When nothing is near enough to the box edge to be cut, the five
 /// passes are folded into one kernel per axis.
 fn grid_blur(buf: &mut [f32], g: &Grid, sigma: f32, inside: &Inside, tmp: &mut Vec<f32>) {
+    let _p = profile::span(Stage::Blur);
     let kernels = pass_kernels(sigma, g.s);
     if kernels.is_empty() {
         return;
@@ -434,6 +437,7 @@ fn grid_blur(buf: &mut [f32], g: &Grid, sigma: f32, inside: &Inside, tmp: &mut V
 /// only steer the interpolation; without this it would lean towards the zeros past the edge and
 /// darken the last pixels inside.
 fn extend_edges(buf: &mut [f32], g: &Grid, inside: &Inside) {
+    let _p = profile::span(Stage::Blur);
     extend_edges_by(buf, g, &inside.x, &inside.y);
 }
 
@@ -634,6 +638,7 @@ pub(crate) fn group_layer(
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<Option<ts::Pixmap>, Error> {
+    let _p = profile::span(Stage::Group);
     let s = step(opts.blur);
     let g = Grid::covering(b, s, ctx.anchor);
     let flat = if opts.color_matrix.is_none() {
@@ -863,6 +868,7 @@ struct Edge {
 /// Upsample `layers` (Catmull-Rom), merge them source-over in order, convert to sRGB when `linear`,
 /// and composite the result with `opacity` onto `tgt` over the device box `b`.
 fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opacity: f32) {
+    let _p = profile::span(Stage::Composite);
     let (tw, th) = (i64::from(tgt.pm.width()), i64::from(tgt.pm.height()));
     let (ox, oy) = (i64::from(tgt.ox), i64::from(tgt.oy));
     let x_lo = b.x0.max(ox);
@@ -1378,6 +1384,7 @@ pub(crate) fn noise_layers(
     // Several grids: the shape is drawn once, on the grid whose step is their common divisor
     // (one pixel per cell: the shapes are soft, and edges placed to a quarter of a cell are
     // close enough before the blur), and summed into the coarser ones, whose cells nest in it.
+    let mask_span = profile::span(Stage::Mask);
     let shared = if distinct.len() > 1 {
         let f = distinct.iter().fold(0, |a, &b| gcd(a, b));
         let gf = Grid::covering(b, f, ctx.anchor);
@@ -1408,6 +1415,7 @@ pub(crate) fn noise_layers(
         };
         grids.push((s, g, a));
     }
+    drop(mask_span);
     if let Some(f) = full {
         pool.give(f.take());
     }

@@ -55,6 +55,7 @@ pub fn encode_png(
     alpha: bool,
     mode: EncodeMode,
 ) -> Result<Vec<u8>, EncodeError> {
+    let _p = crate::profile::span(crate::profile::Stage::Encode);
     if !(1..=MAX_SIZE).contains(&w) || !(1..=MAX_SIZE).contains(&h) {
         return Err(EncodeError::Size);
     }

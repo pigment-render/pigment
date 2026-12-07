@@ -4,4 +4,5 @@ pkg/
 bench/out/
 packages/render/wasm/web/
 packages/render/wasm/node/
+packages/render/wasm/profile/
 packages/render/dist/

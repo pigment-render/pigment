@@ -42,6 +42,7 @@ use crate::cmd::{ColorSpace, GrainOpts, NoiseKind, NoiseLayersOpts, Op};
 use crate::draw;
 use crate::fast;
 use crate::layer::{self, Pool};
+use crate::profile::{self, Stage};
 use crate::render::{
     Bounds, Ctx, Error, Quality, Target, composite, draw_ops, fallback_box, layer_limit,
     region_bounds,
@@ -57,6 +58,7 @@ pub(crate) fn noise_layers(
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<(), Error> {
+    let _p = profile::span(Stage::Noise);
     let opacity = draw::unit(opts.opacity);
     if opacity == 0.0 || opts.layers.is_empty() || shape.is_empty() {
         return Ok(());
@@ -279,6 +281,7 @@ pub(crate) fn grain(
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<(), Error> {
+    let _p = profile::span(Stage::Grain);
     let opacity = draw::unit(opts.opacity);
     let positive = |v: f32| v > 0.0;
     if opacity == 0.0 || !positive(opts.tile_w) || !positive(opts.tile_h) {

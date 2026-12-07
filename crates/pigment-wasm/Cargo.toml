@@ -8,6 +8,10 @@ description = "WebAssembly binding for Pigment's drawing engine."
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Exports profileTake/profileStages for bench/perf.mjs (scripts/build-wasm.sh --profile).
+profile = ["pigment-render/profile"]
+
 [dependencies]
 pigment-render = { path = "../pigment-render" }
 wasm-bindgen = "=0.2.130"
