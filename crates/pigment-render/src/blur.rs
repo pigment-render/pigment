@@ -160,7 +160,8 @@ pub fn box_blur_8bit(
 /// (every blur of the nebula): each pass a column convolution (rows `y - 1..=y + 1`, zeros past
 /// the plane, times the row's share `wy[y]`), then a row convolution of that (zeros past the row,
 /// the columns of `wx` times their share). Every value is the same sum, in the same order, as
-/// that pass by pass over whole planes, so the result is the same bit for bit.
+/// that pass by pass over whole planes (the reference), except as below for the scaled
+/// binomial; a cell left out (outside every row's span) is zero either way.
 ///
 /// All the passes run a row at a time, each pass a row behind the one before, so the rows in
 /// flight stay in cache; each pass keeps its last three rows in `ring` and the last pass writes
@@ -171,8 +172,14 @@ pub fn box_blur_8bit(
 /// step 2 grid: the nebula's filaments), each convolution sums `(a + 2 b) + c` and leaves its
 /// `/ 4` out; the last pass scales its rows back by `4^-2n` at once. Scaling by a power of two
 /// commutes with rounding as long as no value is subnormal (nor overflows), so the bits are the
-/// same as the one-pass-at-a-time sums; [`scale_limits`] and [`Bits`] check that up front, and otherwise every
-/// pass uses the plain sums `0 + k0 a + k1 b + k2 c` (the reference arithmetic itself).
+/// same as the one-pass-at-a-time sums; [`scale_limits`] and [`Bits`] check that up front, and
+/// otherwise every pass uses the plain sums `0 + k0 a + k1 b + k2 c` (the reference arithmetic
+/// itself). Negative zero is the one difference from the reference, as in round 9 (2c18e3b): on
+/// the scaled path a neighbourhood of `-0` sums to `-0`, where the reference's leading `0 +`
+/// gives `+0`; and on either path an input cell of `-0` that no span reaches is left as it is.
+/// Otherwise the declined path, like [`rows`] and [`cols`], follows the reference, which differs
+/// from 2c18e3b only in the sign of zero and in values at subnormal scale; neither can reach an
+/// 8-bit output.
 pub(crate) fn rows3(
     buf: &mut [f32],
     w: usize,
@@ -203,7 +210,11 @@ pub(crate) fn rows3(
         .collect();
     let unit = limits.is_some_and(|l| bits.within(l));
     // `4^-2n`: two of the binomial's quarters per pass.
-    let post = f32::from_bits((127 - 4 * n as u32) << 23);
+    let post = if unit {
+        f32::from_bits((127 - 4 * n as u32) << 23)
+    } else {
+        1.0
+    };
     let kernels: Vec<[f32; 3]> = kernels
         .iter()
         .map(|k| if unit { UNIT } else { [k[0], k[1], k[2]] })
@@ -294,14 +305,20 @@ pub(crate) fn rows3(
 /// leave the binomial's quarters out and scale back at the end with the same bits as summing
 /// `0 + a / 4 + b / 2 + c / 4` pass by pass; `None` when the weights alone rule it out. That
 /// holds when no product or sum of the plain arithmetic is subnormal and no scaled value
-/// overflows, which follows from: every input value is zero or in `[t, 2^100]` (no negative values, so sums never cancel, and
-/// nothing infinite or NaN), every weight in `wy` and `wx` is zero or in `[wmin, 1]`, and
-/// `t (wmin^2 / 16)^n >= 2^-126`: each pass multiplies a value by at least a quarter and a weight
-/// on each axis, and a sum of non-negative terms is at least each of them; the scaled values
-/// grow by at most 16 per pass. Zero weights give zero both ways. On the nebula (1080p, 4K,
+/// overflows, which follows from: at most 6 passes (`n <= 6`), every input value is zero or in
+/// `[t, 2^100]` (no negative values, so sums never cancel, and nothing infinite or NaN), every
+/// weight in `wy` and `wx` is zero or in `[wmin, 1]`, and `t (wmin^2 / 16)^n >= 2^-125`: each
+/// pass multiplies a value by at least a quarter and a weight on each axis, and a sum of
+/// non-negative terms is at least each of them; the factor 2 over the least normal value covers
+/// the roundings along the way (at most `4 n` of them, each losing under 2^-24 of the value).
+/// The scaled values grow by at most 16 per pass, so stay under `2^100 16^6 = 2^124`; the final
+/// `4^-2n` also needs `n <= 31`. Zero weights give zero both ways. On the nebula (1080p, 4K,
 /// phone and thumbnail sizes) every binomial plane passes with room to spare: edge shares at
-/// least a half give `t = 2^-96`, and the smallest non-zero input is about `1 / 1020`.
+/// least a half give `t = 2^-95`, and the smallest non-zero input is about `1 / 1020`.
 fn scale_limits(n: usize, wy: &[f32], wx: &[(usize, f32)]) -> Option<(u32, u32)> {
+    if n > 6 {
+        return None;
+    }
     let weights = wy.iter().chain(wx.iter().map(|(_, f)| f));
     let mut wmin = 1f64;
     for &f in weights {
@@ -313,7 +330,7 @@ fn scale_limits(n: usize, wy: &[f32], wx: &[(usize, f32)]) -> Option<(u32, u32)>
         }
     }
     // Powers of two from their bits (no `powi`: see docs/rustc-wasm-crash.md).
-    let mut t = f64::from_bits((1023 - 126) << 52);
+    let mut t = f64::from_bits((1023 - 125) << 52);
     for _ in 0..n {
         t /= wmin * wmin / 16.0;
     }
@@ -790,7 +807,37 @@ mod tests {
         b[(h - 1) * w] = 0.25;
         out.push(b);
         out.push((0..w * h).map(|_| rng.next() as f32).collect());
+        // Last: values on the left, a block of negative zeros on the right and a last row of
+        // them (see [`same_or_neg_zero`]).
+        let mut d = vec![0f32; w * h];
+        for (i, v) in d.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            if x < w / 3 {
+                *v = rng.next() as f32;
+            } else if x >= w / 2 && (h / 3..=2 * h / 3).contains(&y) || y + 1 == h {
+                *v = -0.0;
+            }
+        }
+        out.push(d);
         out
+    }
+
+    /// `got` is `want` bit for bit, except that where `want` is `+0`, `got` may be `-0` (on the
+    /// scaled binomial path a neighbourhood of `-0` stays `-0`, and an input `-0` no span reaches
+    /// is left as it is, as in round 9; the reference's `0 +` makes them `+0`). Returns how many
+    /// such cells there were.
+    fn same_or_neg_zero(got: &[f32], want: &[f32], what: &str) -> usize {
+        let mut n = 0;
+        for (i, (g, v)) in got.iter().zip(want).enumerate() {
+            if g.to_bits() != v.to_bits() {
+                assert!(
+                    v.to_bits() == 0 && g.to_bits() == 1 << 31,
+                    "{what}: cell {i} {g} {v}"
+                );
+                n += 1;
+            }
+        }
+        n
     }
 
     fn bits(v: &[f32]) -> Vec<u32> {
@@ -812,7 +859,7 @@ mod tests {
             let t: f32 = k.iter().sum();
             k.iter().map(|v| v / t).collect()
         };
-        let mut cases = 0;
+        let (mut cases, mut neg_zeros) = (0, 0);
         for (w, h) in [
             (1, 1),
             (1, 9),
@@ -831,8 +878,10 @@ mod tests {
             ] {
                 for weighted in [false, true] {
                     let edge = |n: usize, i: usize| {
-                        if weighted && (i == 0 || i + 1 == n) {
+                        if weighted && i == 0 {
                             0.375
+                        } else if weighted && i + 1 == n {
+                            0.625
                         } else {
                             1.0
                         }
@@ -845,12 +894,16 @@ mod tests {
                         .enumerate()
                         .filter(|&(_, f)| f != 1.0)
                         .collect();
-                    for plane in planes(w, h, &mut rng) {
+                    for (i, plane) in planes(w, h, &mut rng).into_iter().enumerate() {
                         let mut want = plane.clone();
                         reference(&mut want, w, h, &ks, &wy, &wxf);
                         let mut got = plane.clone();
                         rows3(&mut got, w, h, &ks, &wy, &wx, &mut Vec::new());
-                        assert_eq!(bits(&got), bits(&want), "rows3 {w}x{h} {ks:?} {weighted}");
+                        if i < 3 {
+                            assert_eq!(bits(&got), bits(&want), "rows3 {w}x{h} {ks:?} {weighted}");
+                        } else {
+                            neg_zeros += same_or_neg_zero(&got, &want, "rows3 with -0");
+                        }
                         let mut got = plane.clone();
                         let mut t = vec![0f32; w * h];
                         for k in &ks {
@@ -877,7 +930,9 @@ mod tests {
                 assert_eq!(bits(&got), bits(&want), "long {w}x{h}");
             }
         }
-        assert_eq!(cases, 8 * 4 * 2 * 3);
+        assert_eq!(cases, 8 * 4 * 2 * 4);
+        // The negative zeros did come through as such.
+        assert!(neg_zeros > 0);
     }
 
     /// Inputs that could take the plain sums near or below the smallest normal value (tiny and
@@ -891,6 +946,9 @@ mod tests {
         let ones = |n: usize| vec![1f32; n];
         let plain: Vec<f32> = (0..w * h).map(|_| rng.next() as f32).collect();
         assert!(scale_safe(&plain, 5, &ones(h), &[]));
+        // Past six passes the scaled values could overflow: declined, whatever the values.
+        assert!(scale_limits(6, &ones(h), &[]).is_some());
+        assert!(scale_limits(7, &ones(h), &[]).is_none());
         // One odd value anywhere (in the groups of four or the last few) is enough to decline.
         for odd in [f32::NAN, f32::INFINITY, -1.0, 1e-40, 1e-35, 3e38] {
             for at in [0, 5, w * h - 1] {
@@ -903,7 +961,7 @@ mod tests {
         p[7] = -0.0;
         p[w * h - 2] = 0.0;
         assert!(scale_safe(&p, 5, &ones(h), &[]));
-        let tiny: Vec<f32> = plain.iter().map(|v| v * 1e-30).collect();
+        let tiny: Vec<f32> = (0..w * h).map(|i| (1 + i % 9) as f32 * 1e-33).collect();
         let sub: Vec<f32> = (0..w * h)
             .map(|i| f32::from_bits(1 + i as u32 % 50))
             .collect();
