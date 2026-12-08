@@ -309,8 +309,9 @@ pub(crate) struct Target<'p> {
     /// canvas proper. `pm` is then scratch for the 8-bit writers (tiny-skia fills, layer
     /// composites), flushed onto the cells before any float write and at the end (see `flush`).
     /// Only layers merged straight onto the cells stay unrounded; what goes through the scratch
-    /// is 8-bit, as on today's canvas.
-    pub(crate) float: Option<&'p mut [[f32; 4]]>,
+    /// is 8-bit, as on today's canvas. Empty until the first flush: cells nothing has written
+    /// are transparent, and the first flush makes them from `pm` without zeroing them first.
+    pub(crate) float: Option<&'p mut Vec<[f32; 4]>>,
 }
 
 impl Target<'_> {
@@ -328,6 +329,17 @@ impl Target<'_> {
         let Some(f) = self.float.as_deref_mut() else {
             return;
         };
+        let data = self.pm.data_mut();
+        if f.is_empty() {
+            // Onto transparent cells: `d` is 0, so each cell is its pixel's levels over 255
+            // (`p + div255(0)`), and 0 where the pixel has no alpha.
+            f.extend(data.as_chunks::<4>().0.iter().map(|p| match p[3] {
+                0 => [0.0; 4],
+                _ => p.map(|c| LEVELS[usize::from(c)]),
+            }));
+            data.fill(0);
+            return;
+        }
         // tiny-skia's lowp source-over, which resvg's canvas uses: `s + div255(d * (255 - sa))`,
         // `div255(v) = (v + 255) >> 8`. `d` is the cell rounded to 8 bits (merged layers under
         // this op lose their extra precision here). Four channels at once in f32, where every
@@ -339,7 +351,6 @@ impl Target<'_> {
         // The alpha bytes of four RGBA pixels read little-endian.
         const ALPHAS: u128 = 0xff00_0000_ff00_0000_ff00_0000_ff00_0000;
         let (k255, inv256, zero) = (F4::splat(255.0), F4::splat(1.0 / 256.0), F4::splat(0.0));
-        let data = self.pm.data_mut();
         for (os, ps) in f.chunks_mut(4).zip(data.chunks_mut(16)) {
             if let Ok(four) = <[u8; 16]>::try_from(&*ps)
                 && u128::from_le_bytes(four) & ALPHAS == 0
@@ -914,6 +925,45 @@ mod tests {
         assert!(t.pm.data_mut().iter().all(|&b| b == 0));
         for (k, (g, w)) in got.iter().zip(&want).enumerate() {
             assert_eq!(g.map(f32::to_bits), w.map(f32::to_bits), "cell {k}");
+        }
+    }
+
+    /// Cells nothing has written yet (an empty `Vec`): the flush fills them with what it gives
+    /// on cells holding 0, bit for bit, over every 8-bit alpha and colour level, and clears the
+    /// scratch. Holds with no 8-bit content too (transparent cells).
+    #[test]
+    fn flush_onto_fresh_cells_matches_zeroed_cells() {
+        let mut scratch = Vec::new();
+        for a in 0..=255u8 {
+            for c in [0u8, 1, 37, 128, 254, 255] {
+                let c = c.min(a);
+                scratch.extend_from_slice(&[c, c / 2, a - c / 3, a]);
+            }
+        }
+        // A run of empty pixels (skipped four at a time) and an odd tail.
+        scratch.extend_from_slice(&[0; 4 * 9]);
+        scratch.extend_from_slice(&[9, 9, 9, 9]);
+        let n = scratch.len() / 4;
+        for pm in [scratch.clone(), vec![0; scratch.len()]] {
+            let run = |cells: Vec<[f32; 4]>| {
+                let (mut cells, mut pm) = (cells, pm.clone());
+                let mut t = Target {
+                    pm: ts::PixmapMut::from_bytes(&mut pm, n as u32, 1).unwrap(),
+                    ox: 0,
+                    oy: 0,
+                    scale: 2,
+                    float: Some(&mut cells),
+                };
+                t.flush();
+                assert!(t.pm.data_mut().iter().all(|&b| b == 0));
+                cells
+            };
+            let want = run(vec![[0.0; 4]; n]);
+            let got = run(Vec::new());
+            assert_eq!(got.len(), n);
+            for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.map(f32::to_bits), w.map(f32::to_bits), "cell {k}");
+            }
         }
     }
 }

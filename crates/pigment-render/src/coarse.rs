@@ -327,7 +327,8 @@ fn prefix(
     pool: &mut Pool,
 ) -> Result<Option<Vec<[f32; 4]>>, Error> {
     let mut scratch = pool.pixmap(cells.gw as u32, cells.gh as u32)?;
-    let mut float = vec![[0f32; 4]; cells.gw * cells.gh];
+    // Filled by the first flush (see `Target::float`).
+    let mut float = Vec::new();
     {
         let mut t = Target {
             pm: scratch.as_mut(),
