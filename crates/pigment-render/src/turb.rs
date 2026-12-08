@@ -4,19 +4,23 @@
 
 const RAND_M: i32 = 2147483647;
 const RAND_A: i32 = 16807;
-const RAND_Q: i32 = 127773;
-const RAND_R: i32 = 2836;
 const B_SIZE: usize = 0x100;
 const B_LEN: usize = B_SIZE + B_SIZE + 2;
 const BM: i32 = 0xff;
 const PERLIN_N: f64 = 4096.0;
 
+/// The spec's generator step, `RAND_A seed mod RAND_M`, for `seed` in `1..RAND_M` (the only seeds
+/// `lattice` makes). The spec computes it with Schrage's method (`seed % 127773` and
+/// `seed / 127773`); since `RAND_M` is `2^31 - 1`, folding the 46-bit product's high bits onto its
+/// low 31 gives the same value without a division (the test below checks every seed).
 fn random(seed: i32) -> i32 {
-    let mut r = RAND_A * (seed % RAND_Q) - RAND_R * (seed / RAND_Q);
-    if r <= 0 {
-        r += RAND_M;
-    }
-    r
+    let x = RAND_A as u64 * seed as u64;
+    let r = (x & RAND_M as u64) + (x >> 31);
+    (if r >= RAND_M as u64 {
+        r - RAND_M as u64
+    } else {
+        r
+    }) as i32
 }
 
 #[derive(Clone, Copy)]
@@ -896,5 +900,39 @@ impl ExactTurbulence {
             *o = lerp(sy, a, b);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RAND_M, random};
+
+    /// The spec's `random`, as resvg writes it (Schrage's method).
+    fn schrage(seed: i32) -> i32 {
+        let mut r = 16807 * (seed % 127773) - 2836 * (seed / 127773);
+        if r <= 0 {
+            r += RAND_M;
+        }
+        r
+    }
+
+    /// `random` is the spec's step for seeds spread over `1..RAND_M`, both ends included.
+    #[test]
+    fn random_is_the_spec_step() {
+        let seeds = (1..RAND_M)
+            .step_by(9_973)
+            .chain((1..=1000).flat_map(|k| [k, RAND_M - k]));
+        for seed in seeds {
+            assert_eq!(random(seed), schrage(seed), "seed {seed}");
+        }
+    }
+
+    /// The same for every seed (a few seconds in release: `cargo test --release -- --ignored`).
+    #[test]
+    #[ignore]
+    fn random_is_the_spec_step_for_every_seed() {
+        for seed in 1..RAND_M {
+            assert_eq!(random(seed), schrage(seed), "seed {seed}");
+        }
     }
 }
