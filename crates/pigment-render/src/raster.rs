@@ -411,7 +411,12 @@ pub(crate) fn covers(rect: ts::Rect, ts: ts::Transform, w: u32, h: u32) -> bool 
 /// lane per channel, in f32 on whole numbers. The same values as [`Radial::color`] and
 /// [`blend`]: `v as u16` of the positive `v` is its floor, and every product and sum of the
 /// integer steps (`(x + 255) >> 8` with `x` at most 255 * 255 + 255) is exact in f32.
-pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Radial) {
+///
+/// `under`: every pixel of `pm` holds this colour (premultiplied), as after an opaque solid fill
+/// that covers it. Each pixel is then written without being read: the same bytes as filling
+/// `pm` with `under` first. In the four-pixel path the source-over term `div255(d (255 - a))`
+/// of the constant `d` comes from a table by `a`, made with the same steps.
+pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Radial, under: Option<[u8; 4]>) {
     let w = pm.width() as usize;
     let m = &g.ts;
     let (zero, one) = (F4::splat(0.0), F4::splat(1.0));
@@ -421,6 +426,14 @@ pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Radial) {
     let (fa, ba) = (F4::splat(g.f[0][3]), F4::splat(g.b[0][3]));
     // `round_f32_to_u16`, as whole numbers in f32.
     let level = |v: F4| v.max(zero).min(one).mul(k255).add(half).floor();
+    // `div255(d (255 - a))` of `under` for every whole `a`, as the loop computes it per pixel.
+    let over_under: Option<[[f32; 4]; 256]> = under.filter(|_| g.len == 1).map(|u| {
+        let d = F4::from_u8(&u);
+        std::array::from_fn(|a| {
+            let d = d.mul(F4::splat(255.0 - a as f32));
+            d.add(k255).mul(inv256).floor().to_array()
+        })
+    });
     for (y, row) in pm.data_mut().chunks_exact_mut(w * 4).enumerate() {
         let fy = y as f32 + 0.5;
         let (row_x, row_y) = (F4::splat(fy * m.kx + m.tx), F4::splat(fy * m.sy + m.ty));
@@ -451,6 +464,10 @@ pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Radial) {
                             .floor();
                     }
                     // `source_over_rgba`: `c + div255(d (255 - a))`.
+                    if let Some(t) = &over_under {
+                        // `a` is a whole number in 0..=255.
+                        return c.add(F4::load(&t[a as usize & 255]));
+                    }
                     let d = F4::from_u8(&px[j]).mul(F4::splat(255.0 - a));
                     c.add(d.add(k255).mul(inv256).floor())
                 });
@@ -459,12 +476,18 @@ pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Radial) {
         } else {
             for (i, q) in quads.iter_mut().enumerate() {
                 for (j, p) in q.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    if let Some(u) = under {
+                        *p = u;
+                    }
                     blend(p, g.color((i * 4 + j) as f32 + 0.5, fy), false, 255);
                 }
             }
         }
         let done = quads.len() * 4;
         for (j, p) in rest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if let Some(u) = under {
+                *p = u;
+            }
             blend(p, g.color((done + j) as f32 + 0.5, fy), false, 255);
         }
     }
@@ -2001,11 +2024,30 @@ mod tests {
                 None,
             );
             let mut got = bg.clone();
-            fill_cover(&mut got.as_mut(), &g);
+            fill_cover(&mut got.as_mut(), &g, None);
             assert!(
                 got.data() == want.data(),
                 "case {i}: {w}x{h} {ts:?} {rect:?}"
             );
+            // Over an opaque colour that fills the pixmap: drawn without reading it, the same
+            // bytes as filling it first (the sky over the nebula's background).
+            let u =
+                ts::Color::from_rgba(rng.next() as f32, rng.next() as f32, rng.next() as f32, 1.0)
+                    .unwrap();
+            let mut want = bg.clone();
+            want.fill(u);
+            want.fill_path(
+                &ts::PathBuilder::from_rect(rect),
+                &paint,
+                ts::FillRule::Winding,
+                ts,
+                None,
+            );
+            let mut got = bg.clone();
+            let u = u.premultiply().to_color_u8();
+            let u = [u.red(), u.green(), u.blue(), u.alpha()];
+            fill_cover(&mut got.as_mut(), &g, Some(u));
+            assert!(got.data() == want.data(), "case {i} over {u:?}");
             checked += 1;
         }
         assert!(checked > 300, "{checked}");

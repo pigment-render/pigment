@@ -68,7 +68,7 @@ pub(crate) fn fill(
     {
         // A radial gradient over the whole canvas (the nebula's sky): tiny-skia's bytes, the
         // colour straight per pixel (`crate::raster::fill_cover`).
-        raster::fill_cover(canvas, &g);
+        raster::fill_cover(canvas, &g, None);
         return;
     }
     let Some(path) = path(shape) else {
@@ -79,6 +79,57 @@ pub(crate) fn fill(
     };
     profile::retag(&p, || path_stage(&path, ts));
     canvas.fill_path(&path, &paint, fill_rule(shape), ts, None);
+}
+
+/// Fill `under`, then `over`, in one pass when that gives the same bytes, and say whether it
+/// did (else nothing is drawn): `under` an opaque solid square-cornered rect and `over` a
+/// radial rect that [`fill`] draws with `crate::raster::fill_cover`, both covering the canvas
+/// (a background and the sky over it). Under such a fill every pixel holds its colour (tiny-skia
+/// covers each pixel fully and writes the opaque colour), so `over` is drawn onto that colour
+/// without reading the canvas.
+pub(crate) fn fill_pair(
+    canvas: &mut ts::PixmapMut,
+    under: (&Shape, &Paint, &DrawOpts),
+    over: (&Shape, &Paint, &DrawOpts),
+    base: ts::Transform,
+) -> bool {
+    let _p = profile::span_top(|| Stage::Fill);
+    let (w, h) = (canvas.width(), canvas.height());
+    // The transform of a square-cornered rect that covers the canvas.
+    let covering = |shape: &Shape, opts: &DrawOpts| {
+        let &Shape::Rect {
+            x,
+            y,
+            w: rw,
+            h: rh,
+            rx,
+        } = shape
+        else {
+            return None;
+        };
+        let ts = full_transform(opts, base)?;
+        let rect = ts::Rect::from_xywh(x, y, rw, rh)?;
+        (rx.max(0.0) == 0.0 && raster::covers(rect, ts, w, h)).then_some(ts)
+    };
+    let Paint::Solid(c) = under.1 else {
+        return false;
+    };
+    let Some(u) = covering(under.0, under.2)
+        .and_then(|_| color(c, unit(under.2.opacity)))
+        .filter(|u| u.is_opaque())
+    else {
+        return false;
+    };
+    let Some(ts) = covering(over.0, over.2) else {
+        return false;
+    };
+    let Some(raster::Paint::Radial(g)) = raster_paint(over.1, over.2.opacity, ts) else {
+        return false;
+    };
+    // Opaque: premultiplying changes nothing.
+    let u = u.to_color_u8();
+    raster::fill_cover(canvas, &g, Some([u.red(), u.green(), u.blue(), u.alpha()]));
+    true
 }
 
 /// `paint` at `opacity` for `crate::raster`, when it is one it copies: a solid colour, or a
@@ -446,4 +497,134 @@ fn spread_mode(s: Spread) -> ts::SpreadMode {
 /// Clamp to 0..1. Decoded numbers are finite, so no NaN reaches here.
 pub(crate) fn unit(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::Stop;
+    use crate::rng::Rng;
+
+    /// `fill_pair` draws the bytes of `fill(under)` then `fill(over)` whenever it draws, and
+    /// nothing when it declines: random backgrounds, covering and short rects, scale and
+    /// translate or rotated transforms, opaque and translucent solids, opacities, and radials
+    /// with 2 to 4 stops, opaque or not, with the focus on or off the centre.
+    #[test]
+    fn fill_pair_matches_two_fills() {
+        let mut rng = Rng::new(29.0);
+        let (mut paired, mut declined) = (0, 0);
+        for i in 0..600 {
+            let w = 1 + (rng.next() * 160.0) as u32;
+            let h = 1 + (rng.next() * 120.0) as u32;
+            let base = match i % 5 {
+                0 => ts::Transform::identity(),
+                1 => ts::Transform::from_scale(0.5, 0.5),
+                2 => ts::Transform::from_row(
+                    rng.range(0.25, 2.0) as f32,
+                    0.0,
+                    0.0,
+                    rng.range(0.25, 2.0) as f32,
+                    rng.range(-9.0, 9.0) as f32,
+                    rng.range(-9.0, 9.0) as f32,
+                ),
+                3 => ts::Transform::from_translate(-0.5, -1.5).post_scale(0.5, 0.5),
+                _ => ts::Transform::from_rotate(rng.range(0.0, 3.0) as f32),
+            };
+            // A rect over the canvas in user space, sometimes a little short of an edge.
+            let rect = |r: &mut Rng| {
+                let inv = base.invert().unwrap();
+                let mut p = [
+                    ts::Point::from_xy(0.0, 0.0),
+                    ts::Point::from_xy(w as f32, h as f32),
+                ];
+                inv.map_points(&mut p);
+                let grow = r.range(-0.6, 30.0) as f32;
+                let (x0, x1) = (p[0].x.min(p[1].x) - grow, p[0].x.max(p[1].x) + grow);
+                let (y0, y1) = (p[0].y.min(p[1].y) - grow, p[0].y.max(p[1].y) + grow);
+                let rx = if r.next() < 0.1 { 2.0 } else { 0.0 };
+                Shape::Rect {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                    rx,
+                }
+            };
+            let under_shape = rect(&mut rng);
+            let over_shape = rect(&mut rng);
+            let col = |r: &mut Rng, opaque: bool| {
+                let a = if opaque { 1.0 } else { r.next() as f32 };
+                [r.next() as f32, r.next() as f32, r.next() as f32, a]
+            };
+            let opaque = rng.next() < 0.8;
+            let under_paint = Paint::Solid(col(&mut rng, opaque));
+            let under_opts = DrawOpts {
+                opacity: if rng.next() < 0.85 { 1.0 } else { 0.7 },
+                transform: None,
+            };
+            let n = 2 + (rng.next() * 3.0) as usize;
+            let stops = (0..n)
+                .map(|k| {
+                    let opaque = rng.next() < 0.3;
+                    Stop {
+                        offset: if k + 1 == n { 1.0 } else { k as f32 / n as f32 },
+                        color: col(&mut rng, opaque),
+                    }
+                })
+                .collect();
+            let (cx, cy) = (rng.next() as f32, rng.next() as f32);
+            let off = rng.next() < 0.1;
+            let over_paint = Paint::Radial {
+                cx,
+                cy,
+                r: rng.range(0.2, 1.0) as f32,
+                fx: if off { cx + 0.1 } else { cx },
+                fy: cy,
+                spread: Spread::Pad,
+                transform: Some([w as f32, 0.0, 0.0, h as f32, 0.0, 0.0]),
+                stops,
+            };
+            let over_opts = DrawOpts {
+                opacity: if rng.next() < 0.85 { 1.0 } else { 0.6 },
+                transform: None,
+            };
+            let mut bg = ts::Pixmap::new(w, h).unwrap();
+            for p in bg.data_mut().as_chunks_mut::<4>().0 {
+                let a = (rng.next() * 256.0) as u8;
+                *p = [0, 1, 2, 3].map(|k| {
+                    if k == 3 {
+                        a
+                    } else {
+                        (rng.next() * (f64::from(a) + 1.0)) as u8
+                    }
+                });
+            }
+            let mut want = bg.clone();
+            fill(
+                &mut want.as_mut(),
+                &under_shape,
+                &under_paint,
+                &under_opts,
+                base,
+            );
+            fill(
+                &mut want.as_mut(),
+                &over_shape,
+                &over_paint,
+                &over_opts,
+                base,
+            );
+            let mut got = bg.clone();
+            let under = (&under_shape, &under_paint, &under_opts);
+            let over = (&over_shape, &over_paint, &over_opts);
+            if fill_pair(&mut got.as_mut(), under, over, base) {
+                assert!(got.data() == want.data(), "case {i}");
+                paired += 1;
+            } else {
+                assert!(got.data() == bg.data(), "case {i} drew while declining");
+                declined += 1;
+            }
+        }
+        assert!(paired > 150 && declined > 150, "{paired} {declined}");
+    }
 }
