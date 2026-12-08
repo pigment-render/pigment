@@ -143,75 +143,173 @@ fn stored_header(last: bool, len: usize) -> [u8; 5] {
 /// The "speed" PNG of a `w` x `h` premultiplied RGBA buffer (`w * h * 4` bytes, both sizes at
 /// least 1; not limited to `MAX_SIZE`): signature, IHDR, one IDAT of stored blocks, IEND.
 fn speed_png(rgba: &[u8], w: usize, h: usize, alpha: bool) -> Vec<u8> {
-    let ch = if alpha { 4 } else { 3 };
-    let row = 1 + w * ch;
-    let raw = row * h;
-    // Whole rows per block when a row fits in one; else rows run across 65535-byte blocks.
-    let per = STORED_MAX / row;
-    let block = if per > 0 { per * row } else { STORED_MAX };
-    let blocks = raw.div_ceil(block);
-    let zlen = 2 + raw + 5 * blocks + 4;
-    let mut out = vec![0u8; 8 + 25 + 12 + zlen + 12];
+    let mut png = SpeedPng::new(w, h, alpha);
+    for row in rgba.chunks_exact(w * 4) {
+        png.row(row);
+    }
+    png.finish()
+}
 
-    out[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = [0u8; 13];
-    ihdr[..4].copy_from_slice(&(w as u32).to_be_bytes());
-    ihdr[4..8].copy_from_slice(&(h as u32).to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = if alpha { 6 } else { 2 }; // RGBA or RGB; compression, filter, interlace 0
-    put_chunk(&mut out[8..33], b"IHDR", &ihdr);
+/// The "speed" PNG written row by row, in order (`crate::coarse` passes each final row as it is
+/// made): each row goes straight to its place in the stored block that holds it, and a block is
+/// summed (Adler-32) when its last row is in, while it is in cache. The layout is fixed by the
+/// size alone, so the output buffer is allocated once, whole.
+pub(crate) struct SpeedPng {
+    out: Vec<u8>,
+    w: usize,
+    h: usize,
+    alpha: bool,
+    /// Bytes per PNG row (filter byte included).
+    row: usize,
+    /// Whole rows per stored block (0: a row is longer than a block).
+    per: usize,
+    blocks: usize,
+    /// Start of the zlib stream, and its length.
+    z0: usize,
+    zlen: usize,
+    /// Where the next byte goes.
+    at: usize,
+    /// Rows written, and rows written in the current block and its first payload byte.
+    y: usize,
+    in_block: usize,
+    block_at: usize,
+    block: usize,
+    s1: u32,
+    s2: u32,
+    /// Rows longer than a stored block: kept as RGBA and written at the end.
+    long: Vec<u8>,
+}
 
-    let z0 = 33 + 8;
-    out[33..37].copy_from_slice(&(zlen as u32).to_be_bytes());
-    out[37..41].copy_from_slice(b"IDAT");
-    out[z0..z0 + 2].copy_from_slice(&[0x78, 0x01]);
-    let mut at = z0 + 2;
-    let (mut s1, mut s2) = (1u32, 0u32);
-    let src_row = w * 4;
-    if per > 0 {
-        // Each block's rows are written in place, then summed while they are in cache.
-        for (bi, rows) in rgba.chunks(src_row * per).enumerate() {
-            let len = rows.len() / src_row * row;
-            out[at..at + 5].copy_from_slice(&stored_header(bi + 1 == blocks, len));
-            let payload = &mut out[at + 5..at + 5 + len];
-            for (dst, src) in payload
-                .chunks_exact_mut(row)
-                .zip(rows.chunks_exact(src_row))
-            {
-                put_row(&mut dst[1..], src, alpha); // dst[0] = 0: filter type None
-            }
-            let _a = profile::span(Stage::Adler);
-            checksum::adler(&mut s1, &mut s2, payload);
-            at += 5 + len;
+impl SpeedPng {
+    pub(crate) fn new(w: usize, h: usize, alpha: bool) -> SpeedPng {
+        let _p = profile::span(Stage::Encode);
+        let ch = if alpha { 4 } else { 3 };
+        let row = 1 + w * ch;
+        let raw = row * h;
+        // Whole rows per block when a row fits in one; else rows run across 65535-byte blocks.
+        let per = STORED_MAX / row;
+        let block = if per > 0 { per * row } else { STORED_MAX };
+        let blocks = raw.div_ceil(block);
+        let zlen = 2 + raw + 5 * blocks + 4;
+        let mut out = vec![0u8; 8 + 25 + 12 + zlen + 12];
+
+        out[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = [0u8; 13];
+        ihdr[..4].copy_from_slice(&(w as u32).to_be_bytes());
+        ihdr[4..8].copy_from_slice(&(h as u32).to_be_bytes());
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = if alpha { 6 } else { 2 }; // RGBA or RGB; compression, filter, interlace 0
+        put_chunk(&mut out[8..33], b"IHDR", &ihdr);
+
+        let z0 = 33 + 8;
+        out[33..37].copy_from_slice(&(zlen as u32).to_be_bytes());
+        out[37..41].copy_from_slice(b"IDAT");
+        out[z0..z0 + 2].copy_from_slice(&[0x78, 0x01]);
+        SpeedPng {
+            out,
+            w,
+            h,
+            alpha,
+            row,
+            per,
+            blocks,
+            z0,
+            zlen,
+            at: z0 + 2,
+            y: 0,
+            in_block: 0,
+            block_at: 0,
+            block: 0,
+            s1: 1,
+            s2: 0,
+            long: Vec::new(),
         }
-    } else {
-        let mut line = vec![0u8; row];
+    }
+
+    /// Bytes per input row (premultiplied RGBA).
+    pub(crate) fn src_row(&self) -> usize {
+        self.w * 4
+    }
+
+    /// The next row, `w` premultiplied RGBA pixels.
+    pub(crate) fn row(&mut self, rgba: &[u8]) {
+        let _p = profile::span(Stage::Encode);
+        if self.y >= self.h {
+            return;
+        }
+        if self.per == 0 {
+            self.long.extend_from_slice(&rgba[..self.w * 4]);
+            self.y += 1;
+            return;
+        }
+        if self.in_block == 0 {
+            let rows = self.per.min(self.h - self.y);
+            let last = self.block + 1 == self.blocks;
+            let hdr = stored_header(last, rows * self.row);
+            self.out[self.at..self.at + 5].copy_from_slice(&hdr);
+            self.at += 5;
+            self.block_at = self.at;
+        }
+        let dst = &mut self.out[self.at..self.at + self.row];
+        dst[0] = 0; // filter type None
+        put_row(&mut dst[1..], &rgba[..self.w * 4], self.alpha);
+        self.at += self.row;
+        self.y += 1;
+        self.in_block += 1;
+        if self.in_block == self.per || self.y == self.h {
+            let _a = profile::span(Stage::Adler);
+            checksum::adler(
+                &mut self.s1,
+                &mut self.s2,
+                &self.out[self.block_at..self.at],
+            );
+            self.in_block = 0;
+            self.block += 1;
+        }
+    }
+
+    /// The PNG, once every row is in.
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        let _p = profile::span(Stage::Encode);
+        if self.per == 0 {
+            self.long_rows();
+        }
+        let (z0, zlen, at) = (self.z0, self.zlen, self.at);
+        let out = &mut self.out;
+        out[at..at + 4].copy_from_slice(&((self.s2 << 16) | self.s1).to_be_bytes());
+        let crc_span = profile::span(Stage::Crc);
+        let crc = crc32(crc32(0, b"IDAT"), &out[z0..z0 + zlen]);
+        drop(crc_span);
+        out[z0 + zlen..z0 + zlen + 4].copy_from_slice(&crc.to_be_bytes());
+        let end = out.len() - 12;
+        put_chunk(&mut out[end..], b"IEND", &[]);
+        self.out
+    }
+
+    /// Rows longer than a stored block run across 65535-byte blocks.
+    fn long_rows(&mut self) {
+        let raw = self.row * self.h;
+        let mut line = vec![0u8; self.row];
         let (mut written, mut left) = (0usize, 0usize);
-        for src in rgba.chunks_exact(src_row) {
-            put_row(&mut line[1..], src, alpha);
+        let (mut at, mut s1, mut s2) = (self.at, self.s1, self.s2);
+        for src in self.long.chunks_exact(self.w * 4) {
+            put_row(&mut line[1..], src, self.alpha);
             let mut rest = &line[..];
             while !rest.is_empty() {
                 if left == 0 {
                     left = (raw - written).min(STORED_MAX);
-                    out[at..at + 5].copy_from_slice(&stored_header(written + left == raw, left));
+                    let hdr = stored_header(written + left == raw, left);
+                    self.out[at..at + 5].copy_from_slice(&hdr);
                     at += 5;
                 }
                 let n = left.min(rest.len());
-                out[at..at + n].copy_from_slice(&rest[..n]);
+                self.out[at..at + n].copy_from_slice(&rest[..n]);
                 checksum::adler(&mut s1, &mut s2, &rest[..n]);
                 (at, left, written, rest) = (at + n, left - n, written + n, &rest[n..]);
             }
         }
+        (self.at, self.s1, self.s2) = (at, s1, s2);
     }
-    out[at..at + 4].copy_from_slice(&((s2 << 16) | s1).to_be_bytes());
-    let crc_span = profile::span(Stage::Crc);
-    let crc = crc32(crc32(0, b"IDAT"), &out[z0..z0 + zlen]);
-    drop(crc_span);
-    out[z0 + zlen..z0 + zlen + 4].copy_from_slice(&crc.to_be_bytes());
-
-    let end = out.len() - 12;
-    put_chunk(&mut out[end..], b"IEND", &[]);
-    out
 }
 
 /// Writes a whole chunk (length, type, data, CRC) into `dst`, which is exactly its size.
