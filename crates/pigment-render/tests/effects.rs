@@ -738,12 +738,18 @@ fn case_noise_coarse_mask() -> Case {
 }
 
 /// The direct blob mask on a grid coarser than the layers' meets the bar against resvg, in Fast
-/// and Turbo.
+/// and Turbo, and the case does take that path in both.
 #[test]
 fn noise_layers_coarse_mask_matches_resvg() {
     let case = case_noise_coarse_mask();
-    case.check(Quality::Fast);
-    case.check(Quality::Turbo);
+    for q in [Quality::Fast, Quality::Turbo] {
+        let before = pigment_render::coarse::coarse_masks();
+        case.check(q);
+        assert!(
+            pigment_render::coarse::coarse_masks() > before,
+            "{q:?}: the mask was not made on a coarser grid"
+        );
+    }
 }
 
 /// The benchmark's noise texture at 4K, where Fast left a 23-level hole (resvg's premultiplied

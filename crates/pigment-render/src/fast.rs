@@ -142,6 +142,103 @@ impl Tap {
     }
 }
 
+/// Taps that repeat with a period of `period` outputs (a layer whose step is a multiple of the
+/// target's): for each phase, the longest run of outputs `p + m period` whose taps are the same
+/// weights, bit for bit, on cells one further along per step of `m`. Over such a run four
+/// outputs read four consecutive cells per tap, so they are made with contiguous loads.
+struct Phases {
+    period: usize,
+    runs: Vec<Run>,
+}
+
+/// One phase's run (see [`Phases`]): outputs `p + m period` for `m` in `m0..m1`, whose tap `k`
+/// reads cell `i[k] + m - m0` with weight `w[k]`.
+struct Run {
+    p: usize,
+    m0: usize,
+    m1: usize,
+    i: [usize; 4],
+    w: [F4; 4],
+}
+
+impl Phases {
+    fn new(taps: &[Tap], period: usize) -> Phases {
+        let mut runs = Vec::with_capacity(period);
+        for p in 0..period.min(taps.len()) {
+            let n = (taps.len() - p).div_ceil(period);
+            let at = |m: usize| &taps[p + m * period];
+            let (mut best, mut start) = ((0, 0), 0);
+            for m in 1..=n {
+                let next = m < n && {
+                    let (a, b) = (at(m - 1), at(m));
+                    (0..4).all(|k| b.i[k] == a.i[k] + 1 && b.w[k].to_bits() == a.w[k].to_bits())
+                };
+                if !next {
+                    if m - start > best.1 - best.0 {
+                        best = (start, m);
+                    }
+                    start = m;
+                }
+            }
+            let t = at(best.0);
+            runs.push(Run {
+                p,
+                m0: best.0,
+                m1: best.1,
+                i: t.i.map(|v| v as usize),
+                w: t.w.map(F4::splat),
+            });
+        }
+        Phases { period, runs }
+    }
+
+    /// `out[x] = taps[x].apply(row)` for `x` in `s0..s1`, bit for bit: the runs four outputs at
+    /// a time, with the same products summed in the same order as [`Tap::apply`], the rest one
+    /// at a time.
+    fn apply(&self, taps: &[Tap], row: &[f32], out: &mut [f32], s0: usize, s1: usize) {
+        let pd = self.period;
+        // Outputs of each phase not in its run, below and above it.
+        for r in &self.runs {
+            // `m` with `p + m pd` in `s0..s1`.
+            let lo = s0.saturating_sub(r.p).div_ceil(pd);
+            let hi = s1.saturating_sub(r.p).div_ceil(pd);
+            let (a, b) = (lo.max(r.m0), hi.min(r.m1));
+            let one = |m: usize, out: &mut [f32]| {
+                let x = r.p + m * pd;
+                out[x] = taps[x].apply(row);
+            };
+            for m in lo..a.min(hi) {
+                one(m, out);
+            }
+            for m in b.max(lo)..hi {
+                one(m, out);
+            }
+            if a >= b {
+                continue;
+            }
+            let mut m = a;
+            while m + 4 <= b {
+                let d = m - r.m0;
+                let g = |k: usize| F4::load(row[r.i[k] + d..][..4].as_array().unwrap());
+                let v = g(0)
+                    .mul(r.w[0])
+                    .add(g(1).mul(r.w[1]))
+                    .add(g(2).mul(r.w[2]))
+                    .add(g(3).mul(r.w[3]))
+                    .to_array();
+                let x = r.p + m * pd;
+                for (l, v) in v.into_iter().enumerate() {
+                    out[x + l * pd] = v;
+                }
+                m += 4;
+            }
+            for m in m..b {
+                one(m, out);
+            }
+        }
+    }
+}
+
 /// Catmull-Rom taps at device positions `centres` over `n` cell centres (cell `i` centred at
 /// `origin + (i + 0.5) s`); cells past the ends repeat the end cell. A cubic, not bilinear: the
 /// grid is about one blur deviation per cell, where a straight line between cells is visibly
@@ -1215,6 +1312,16 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 .then_some(off)
         })
         .collect();
+    // Per layer whose step is a whole number of target pixels: its taps by phase.
+    let phases: Vec<Option<Phases>> = layers
+        .iter()
+        .zip(&tx)
+        .zip(&shift)
+        .map(|((l, t), sh)| {
+            let k = k as usize;
+            (sh.is_none() && l.grid.s % k == 0).then(|| Phases::new(t, l.grid.s / k))
+        })
+        .collect();
     // Per layer with an edge: its profile per target column and row (the mean over a cell's
     // pixels, the end values past the box).
     let profile = |p: &[f32], p0: i64, o: i64, lo: i64, hi: i64| -> Vec<f32> {
@@ -1258,23 +1365,37 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
     let data = tgt.pm.data_mut();
     for (yy, y) in (y_lo..y_hi).enumerate() {
         let (mut x_min, mut x_max) = (nx, 0);
+        // Along y: grid rows a target row's centre sits on are read in place; others are
+        // interpolated into `rows`.
         for (li, l) in layers.iter().enumerate() {
             let t = ty[li][yy];
+            if t.w == IDENTITY {
+                continue;
+            }
             let gw = l.grid.gw;
             for (row, p) in rows[li].iter_mut().zip(&l.planes) {
                 let r = t.i.map(|j| &p[j as usize * gw..][..gw]);
-                if t.w == IDENTITY {
-                    // A cell centre on the target's centre: the sum below is exactly this row.
-                    row.copy_from_slice(r[1]);
-                    continue;
-                }
                 for (x, o) in row.iter_mut().enumerate() {
                     *o = r[0][x] * t.w[0] + r[1][x] * t.w[1] + r[2][x] * t.w[2] + r[3][x] * t.w[3];
                 }
             }
+        }
+        for (li, l) in layers.iter().enumerate() {
+            let t = ty[li][yy];
+            let gw = l.grid.gw;
+            // A cell centre on the target's centre: the interpolated row is exactly this one.
+            let at = t.i[1] as usize * gw;
+            let row = |pi: usize| -> &[f32] {
+                if t.w == IDENTITY {
+                    &l.planes[pi][at..at + gw]
+                } else {
+                    &rows[li][pi]
+                }
+            };
             // The alpha plane is the last one; only pixels whose taps reach a cell with alpha
             // are computed.
-            let alpha = &rows[li][rows[li].len() - 1];
+            let last = l.planes.len() - 1;
+            let alpha = row(last);
             span[li] = match (
                 alpha.iter().position(|&v| v > 0.0),
                 alpha.iter().rposition(|&v| v > 0.0),
@@ -1288,26 +1409,38 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 _ => (0, 0),
             };
             let (s0, s1) = span[li];
-            if s0 < s1 {
-                x_min = x_min.min(s0);
-                x_max = x_max.max(s1);
-                for (u, r) in up[li].iter_mut().zip(&rows[li]) {
-                    if let Some(off) = shift[li] {
-                        // Identity taps on consecutive cells: a copy, exactly what `apply` gives.
-                        u[s0..s1].copy_from_slice(&r[s0 + off..s1 + off]);
-                        continue;
-                    }
-                    for (o, t) in u[s0..s1].iter_mut().zip(&tx[li][s0..s1]) {
-                        *o = t.apply(r);
-                    }
+            if s0 >= s1 {
+                continue;
+            }
+            x_min = x_min.min(s0);
+            x_max = x_max.max(s1);
+            // A flat layer's identity taps are read in place by the merge, and its edge profile
+            // is applied there.
+            let flat = l.color.is_some();
+            if flat && shift[li].is_some() {
+                continue;
+            }
+            for (pi, u) in up[li].iter_mut().enumerate() {
+                let r = row(pi);
+                if let Some(off) = shift[li] {
+                    // Identity taps on consecutive cells: a copy, exactly what `apply` gives.
+                    u[s0..s1].copy_from_slice(&r[s0 + off..s1 + off]);
+                    continue;
                 }
-                if let Some((ex, ey)) = &edges[li] {
-                    let fy = ey[yy];
-                    let ex = &ex[s0..s1];
-                    for u in up[li].iter_mut() {
-                        for (o, &fx) in u[s0..s1].iter_mut().zip(ex) {
-                            *o *= fx * fy;
-                        }
+                if let Some(ph) = &phases[li] {
+                    ph.apply(&tx[li], r, u, s0, s1);
+                    continue;
+                }
+                for (o, t) in u[s0..s1].iter_mut().zip(&tx[li][s0..s1]) {
+                    *o = t.apply(r);
+                }
+            }
+            if !flat && let Some((ex, ey)) = &edges[li] {
+                let fy = ey[yy];
+                let ex = &ex[s0..s1];
+                for u in up[li].iter_mut() {
+                    for (o, &fx) in u[s0..s1].iter_mut().zip(ex) {
+                        *o *= fx * fy;
                     }
                 }
             }
@@ -1323,7 +1456,26 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 continue;
             }
             let u = &up[li];
-            let ua = &u[u.len() - 1][s0..s1];
+            let ua = match shift[li] {
+                Some(off) if l.color.is_some() => {
+                    // The row along y, read in place when it is a grid row (as above).
+                    let t = ty[li][yy];
+                    let row: &[f32] = if t.w == IDENTITY {
+                        let gw = l.grid.gw;
+                        &l.planes[0][t.i[1] as usize * gw..][..gw]
+                    } else {
+                        &rows[li][0]
+                    };
+                    &row[off + s0..off + s1]
+                }
+                _ => &u[u.len() - 1][s0..s1],
+            };
+            // A flat layer's edge profile, `fx fy` per pixel (the planes' own edge multiply
+            // above, done here).
+            let edge = match (&edges[li], l.color) {
+                (Some((ex, ey)), Some(_)) => Some((&ex[s0..s1], ey[yy])),
+                _ => None,
+            };
             let acc = &mut acc[s0..s1];
             if let Some(loss) = l.loss {
                 // A flat noise layer: its colour less resvg's truncation (see `trunc_loss`),
@@ -1351,11 +1503,11 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                         .add(F4::load(o).mul(F4::splat(ia)))
                         .to_array();
                 };
-                match &edges[li] {
-                    Some((ex, ey)) => {
-                        let fy = ey[yy];
-                        for ((o, &ua), &fx) in acc.iter_mut().zip(ua).zip(&ex[s0..s1]) {
-                            merge(o, ua, loss.mul(F4::splat(fx * fy)));
+                match edge {
+                    Some((ex, fy)) => {
+                        for ((o, &ua), &fx) in acc.iter_mut().zip(ua).zip(ex) {
+                            let f = fx * fy;
+                            merge(o, ua * f, loss.mul(F4::splat(f)));
                         }
                     }
                     None => {
@@ -1368,13 +1520,25 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 // Four channels at once: the same products and sums as one at a time.
                 let c = colors[li];
                 let k = F4::load(&[c[0], c[1], c[2], 1.0]);
-                for (o, &ua) in acc.iter_mut().zip(ua) {
+                let merge = |o: &mut [f32; 4], ua: f32| {
                     let a = ua.clamp(0.0, 1.0);
                     let ia = 1.0 - a;
                     *o = k
                         .mul(F4::splat(a))
                         .add(F4::load(o).mul(F4::splat(ia)))
                         .to_array();
+                };
+                match edge {
+                    Some((ex, fy)) => {
+                        for ((o, &ua), &fx) in acc.iter_mut().zip(ua).zip(ex) {
+                            merge(o, ua * (fx * fy));
+                        }
+                    }
+                    None => {
+                        for (o, &ua) in acc.iter_mut().zip(ua) {
+                            merge(o, ua);
+                        }
+                    }
                 }
             } else {
                 let (ur, ug, ub) = (&u[0][s0..s1], &u[1][s0..s1], &u[2][s0..s1]);
@@ -1391,21 +1555,37 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
         if let Some(f) = float.as_deref_mut() {
             // The same source-over, unrounded.
             let start = y as usize * tw as usize + x_lo as usize;
-            let line = &mut f[start..start + nx];
-            for (x, px) in line[x_min..x_max]
-                .iter_mut()
-                .enumerate()
-                .map(|(i, p)| (i + x_min, p))
-            {
-                let Some((c, a)) = merged(acc[x], linear) else {
-                    continue;
-                };
-                let a = a * opacity;
-                let ia = 1.0 - a;
-                for k in 0..3 {
-                    px[k] = c[k] * opacity + px[k] * ia;
+            let line = &mut f[start + x_min..start + x_max];
+            let acc = &acc[x_min..x_max];
+            if linear {
+                for (px, &m) in line.iter_mut().zip(acc) {
+                    let Some((c, a)) = merged(m, true) else {
+                        continue;
+                    };
+                    let a = a * opacity;
+                    let ia = 1.0 - a;
+                    for k in 0..3 {
+                        px[k] = c[k] * opacity + px[k] * ia;
+                    }
+                    px[3] = a + px[3] * ia;
                 }
-                px[3] = a + px[3] * ia;
+                continue;
+            }
+            // Four channels at once, the same products and sums as `merged` and one channel at a
+            // time: the colour at most alpha (alpha's own lane is `min(a, a) = a`), then
+            // `c opacity + px (1 - a opacity)`.
+            let op = F4::splat(opacity);
+            for (px, m) in line.iter_mut().zip(acc) {
+                let a = m[3];
+                if a <= 0.0 {
+                    continue;
+                }
+                let ia = F4::splat(1.0 - a * opacity);
+                *px = F4::load(m)
+                    .min(F4::splat(a))
+                    .mul(op)
+                    .add(F4::load(px).mul(ia))
+                    .to_array();
             }
             continue;
         }
@@ -1824,6 +2004,13 @@ fn layer_step(blur: f32) -> usize {
     }
 }
 
+#[cfg(feature = "measure")]
+thread_local! {
+    /// Direct blob masks made on a grid coarser than the layers' shared one, on this thread
+    /// (the `measure` feature only; see `coarse::coarse_masks`).
+    pub(crate) static COARSE_MASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Fast noise layers (see the module docs). `b` is the op's layer box.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn noise_layers(
@@ -1906,6 +2093,8 @@ pub(crate) fn noise_layers(
                 if h == f {
                     blob_alpha(blobs, &gf, 1, Some(b))?
                 } else {
+                    #[cfg(feature = "measure")]
+                    COARSE_MASKS.set(COARSE_MASKS.get() + 1);
                     let gh = Grid::covering(b, h, ctx.anchor);
                     let coarse = blob_alpha(blobs, &gh, 1, None)?;
                     let mut fine = bilinear(&coarse, &gh, &gf)?;
@@ -2344,6 +2533,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The taps by phase give `Tap::apply`'s values bit for bit, for steps that are a whole
+    /// number of target pixels, fractional grid origins (whose taps are not exactly periodic),
+    /// grids shorter than four cells (clamped taps everywhere) and any span.
+    #[test]
+    fn phases_match_one_tap_at_a_time() {
+        let mut rng = crate::rng::Rng::new(5.0);
+        let mut vector = 0;
+        for case in 0..400 {
+            let k = [1usize, 2][case % 2];
+            let s = k * (1 + case / 2 % 8);
+            let n = [1usize, 2, 3, 5, 40, 173][case % 6];
+            let origin = -(s as f64) * 2.0 + [0.0, 0.5, 0.25, 1.0 / 3.0][case % 4] * k as f64;
+            let nx = (n * s / k + 8).max(1);
+            let centres = (0..nx).map(|i| (i * k) as f64 + 0.5 * k as f64);
+            let t = taps(origin, s, n, centres);
+            let row: Vec<f32> = (0..n).map(|_| rng.next() as f32 * 2.0 - 0.5).collect();
+            let ph = Phases::new(&t, s / k);
+            vector += ph.runs.iter().filter(|r| r.m1 - r.m0 >= 4).count();
+            let s0 = (rng.next() * nx as f64) as usize % nx;
+            let s1 = s0 + (rng.next() * (nx - s0 + 1) as f64) as usize % (nx - s0 + 1);
+            let mut got = vec![f32::NAN; nx];
+            ph.apply(&t, &row, &mut got, s0, s1);
+            for x in 0..nx {
+                if (s0..s1).contains(&x) {
+                    let want = t[x].apply(&row);
+                    assert_eq!(got[x].to_bits(), want.to_bits(), "case {case} x {x}");
+                } else {
+                    assert!(
+                        got[x].is_nan(),
+                        "case {case}: x {x} outside {s0}..{s1} written"
+                    );
+                }
+            }
+        }
+        assert!(vector > 100, "runs four or more long: {vector}");
     }
 
     /// Bilinear onto another grid keeps a constant and a linear ramp.

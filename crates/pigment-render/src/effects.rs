@@ -421,10 +421,22 @@ fn blit_tile(
 }
 
 /// `dst` (premultiplied RGBA) with the tile pixels `src` drawn over it source-over, as
-/// tiny-skia's high precision pipeline does: in f32, `d / 255 * (1 - sa) + s / 255`, back to
-/// 8 bits rounding to nearest even. Four pixels at a time in SIMD, the same arithmetic in the
-/// same order as one at a time (no fused multiply-add), so the bytes are the same.
+/// tiny-skia's high precision pipeline does (see [`blend_grain_f32`]). At opacity 1 (the usual
+/// case) in fixed point, which gives the same bytes for every input (research section 3.F,
+/// `fixed_point_grain_matches_f32_for_every_input`).
 fn blend_grain(dst: &mut [u8], src: &[u8], opacity: f32) {
+    if opacity == 1.0 {
+        crate::simd::fixed::over(dst, src);
+    } else {
+        blend_grain_f32(dst, src, opacity);
+    }
+}
+
+/// [`blend_grain`] as tiny-skia's high precision pipeline does it: in f32,
+/// `d / 255 * (1 - sa) + s / 255`, back to 8 bits rounding to nearest even. Four pixels at a
+/// time in SIMD, the same arithmetic in the same order as one at a time (no fused
+/// multiply-add), so the bytes are the same.
+fn blend_grain_f32(dst: &mut [u8], src: &[u8], opacity: f32) {
     const FACTOR: f32 = 1.0 / 255.0;
     let f = F4::splat(FACTOR);
     let k255 = F4::splat(255.0);
@@ -566,5 +578,55 @@ fn render_tile(opts: &GrainOpts, tile: &mut ts::Pixmap) {
     layer::color_matrix(data, &opts.matrix);
     if opts.color_space == ColorSpace::Linear {
         layer::convert(data, &layer::tables().to_srgb);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fixed-point grain blend at opacity 1 gives the f32 blend's bytes for every
+    /// destination byte, source byte and source alpha (all 2^24, each channel and the alpha
+    /// lane; colour above alpha too, which a premultiplied tile never holds).
+    #[test]
+    fn fixed_point_grain_matches_f32_for_every_input() {
+        let mut src = Vec::with_capacity(256 * 256 * 4);
+        for s in 0..=255u8 {
+            for d in 0..=255u8 {
+                // Pixel (s, d): colour s in red, 255 - s in green, d's own byte in blue.
+                src.extend_from_slice(&[s, 255 - s, d, 0]);
+            }
+        }
+        let dst: Vec<u8> = (0..256 * 256)
+            .flat_map(|i| {
+                let d = (i % 256) as u8;
+                [d, d, d, d]
+            })
+            .collect();
+        for sa in 0..=255u8 {
+            let mut src = src.clone();
+            for p in src.as_chunks_mut::<4>().0 {
+                p[3] = sa;
+            }
+            let (mut want, mut got) = (dst.clone(), dst.clone());
+            blend_grain_f32(&mut want, &src, 1.0);
+            crate::simd::fixed::over(&mut got, &src);
+            assert!(want == got, "alpha {sa}");
+            // The dispatch takes the fixed-point path at opacity 1 only.
+            let mut via = dst.clone();
+            blend_grain(&mut via, &src, 1.0);
+            assert!(via == want, "alpha {sa}");
+        }
+    }
+
+    /// Below opacity 1 the blend stays the f32 one.
+    #[test]
+    fn grain_below_opacity_one_is_the_f32_blend() {
+        let src: Vec<u8> = (0..4096u32).map(|i| (i * 37 % 251) as u8).collect();
+        let dst: Vec<u8> = (0..4096u32).map(|i| (i * 11 % 256) as u8).collect();
+        let (mut want, mut got) = (dst.clone(), dst);
+        blend_grain_f32(&mut want, &src, 0.5);
+        blend_grain(&mut got, &src, 0.5);
+        assert_eq!(want, got);
     }
 }
