@@ -2004,6 +2004,13 @@ fn layer_step(blur: f32) -> usize {
     }
 }
 
+#[cfg(feature = "measure")]
+thread_local! {
+    /// Direct blob masks made on a grid coarser than the layers' shared one, on this thread
+    /// (the `measure` feature only; see `coarse::coarse_masks`).
+    pub(crate) static COARSE_MASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Fast noise layers (see the module docs). `b` is the op's layer box.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn noise_layers(
@@ -2086,6 +2093,8 @@ pub(crate) fn noise_layers(
                 if h == f {
                     blob_alpha(blobs, &gf, 1, Some(b))?
                 } else {
+                    #[cfg(feature = "measure")]
+                    COARSE_MASKS.set(COARSE_MASKS.get() + 1);
                     let gh = Grid::covering(b, h, ctx.anchor);
                     let coarse = blob_alpha(blobs, &gh, 1, None)?;
                     let mut fine = bilinear(&coarse, &gh, &gf)?;

@@ -157,6 +157,14 @@ pub fn mode() -> Mode {
     MODE.get()
 }
 
+/// How many noise layers' blob masks this thread has evaluated on a grid coarser than the
+/// layers' shared one (`fast::mask_step` above their common step), so a test can check it
+/// reaches that path (the `measure` feature only).
+#[cfg(feature = "measure")]
+pub fn coarse_masks() -> usize {
+    crate::fast::COARSE_MASKS.get()
+}
+
 /// How the suffix (the ops after the prefix) is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Suffix {
