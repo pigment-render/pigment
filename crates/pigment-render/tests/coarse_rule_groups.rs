@@ -9,10 +9,12 @@
 //!
 //! Ruling R30: every case on the cells meets the bar wherever today's path does (no slack), with
 //! at most 3 levels more max error, and, where it reads under 50 dB, at most 1.5 dB less; every
-//! case off the cells comes out byte for byte as today.
+//! case off the cells comes out byte for byte as today. The sweep must put cases on the cells
+//! (it cannot pass vacuously). `turbo_sweep_report` (ignored, run by name) measures
+//! `Quality::Turbo` over the same cases: reported, not asserted.
 
 mod common;
-use common::{Region, fidelity, meets_bar, resvg_render};
+use common::{Region, TurboTally, fidelity, meets_bar, resvg_render};
 use pigment_render::builder::SceneBuilder;
 use pigment_render::cmd::*;
 use pigment_render::coarse::{self, Mode};
@@ -524,11 +526,12 @@ fn cases(sigma: f32, bg: bool) -> Vec<(String, Vec<Item>)> {
     out
 }
 
-#[test]
-fn coarse_groups_hold_the_bar() {
-    let all = Region::all(W, H);
-    let (mut n, mut adm, mut bad) = (0, 0, Vec::new());
-    for sigma in [10.0f32, 11.9, 12.0, 13.0, 16.0, 24.0, 40.0] {
+const SIGMAS: [f32; 7] = [10.0, 11.9, 12.0, 13.0, 16.0, 24.0, 40.0];
+
+/// Every case of the sweep: (sigma, id, command buffer, SVG).
+fn sweep() -> Vec<(f32, String, Vec<u8>, String)> {
+    let mut out = Vec::new();
+    for sigma in SIGMAS {
         for bg in [true, false] {
             for (name, items) in cases(sigma, bg) {
                 let mut s = Scene::new(bg);
@@ -539,39 +542,77 @@ fn coarse_groups_hold_the_bar() {
                     }
                 }
                 let (cmds, svg) = s.finish();
-                n += 1;
-                let id = format!("sigma {sigma} bg {bg} {name}");
-                let admitted = coarse::describe(&cmds)
-                    .unwrap()
-                    .is_some_and(|p| p.prefix == p.ops);
-                // Under the limit nothing goes to the cells (above it, Fast's own grid rule can still
-                // keep a group off them, e.g. non-flat content in linearRGB).
-                assert!(
-                    !admitted || sigma >= coarse::MIN_SIGMA,
-                    "{id}: on the cells"
-                );
-                let today = fast(&cmds, Mode::Off);
-                let got = fast(&cmds, Mode::Auto);
-                if !admitted {
-                    if got != today {
-                        bad.push(format!("{id}: off the cells but not today's bytes"));
-                    }
-                    continue;
-                }
-                adm += 1;
-                let want = resvg_render(&svg, W, H);
-                let (a, o) = (
-                    fidelity(&got, &want, W, all),
-                    fidelity(&today, &want, W, all),
-                );
-                let close =
-                    a.max_err <= o.max_err + 3 && (a.psnr >= 50.0 || a.psnr >= o.psnr - 1.5);
-                if (meets_bar(&o) && !meets_bar(&a)) || !close {
-                    bad.push(format!("{id}: cells {a} | today {o}"));
-                }
+                out.push((sigma, format!("sigma {sigma} bg {bg} {name}"), cmds, svg));
             }
         }
     }
+    out
+}
+
+#[test]
+fn coarse_groups_hold_the_bar() {
+    let all = Region::all(W, H);
+    let (mut n, mut adm, mut bad) = (0, 0, Vec::new());
+    for (sigma, id, cmds, svg) in sweep() {
+        n += 1;
+        let admitted = coarse::describe(&cmds)
+            .unwrap()
+            .is_some_and(|p| p.prefix == p.ops);
+        // Under the limit nothing goes to the cells (above it, Fast's own grid rule can still
+        // keep a group off them, e.g. non-flat content in linearRGB).
+        assert!(
+            !admitted || sigma >= coarse::MIN_SIGMA,
+            "{id}: on the cells"
+        );
+        let today = fast(&cmds, Mode::Off);
+        let got = fast(&cmds, Mode::Auto);
+        if !admitted {
+            if got != today {
+                bad.push(format!("{id}: off the cells but not today's bytes"));
+            }
+            continue;
+        }
+        adm += 1;
+        let want = resvg_render(&svg, W, H);
+        let (a, o) = (
+            fidelity(&got, &want, W, all),
+            fidelity(&today, &want, W, all),
+        );
+        let close = a.max_err <= o.max_err + 3 && (a.psnr >= 50.0 || a.psnr >= o.psnr - 1.5);
+        if (meets_bar(&o) && !meets_bar(&a)) || !close {
+            bad.push(format!("{id}: cells {a} | today {o}"));
+        }
+    }
     println!("{n} cases, {adm} on the cells");
+    // Not vacuous: the sweep really puts cases on the cells.
+    assert!(adm > 0, "the rule admits nothing");
     assert!(bad.is_empty(), "{} cases:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// Turbo over the sweep (Task 11 round 4): reported only (`--ignored --nocapture`). Turbo's
+/// group rule is Fast's, and these cases hold no top-level noise layers.
+#[test]
+#[ignore]
+fn turbo_sweep_report() {
+    let all = Region::all(W, H);
+    let mut t = TurboTally::new();
+    for (_, id, cmds, svg) in sweep() {
+        t.cases += 1;
+        let got = render(&cmds, Quality::Turbo, &[]).unwrap().rgba;
+        let admitted = coarse::describe_for(&cmds, Quality::Turbo)
+            .unwrap()
+            .is_some_and(|p| p.prefix == p.ops);
+        if !admitted {
+            t.not_fast += usize::from(got != fast(&cmds, Mode::Auto));
+            continue;
+        }
+        let want = resvg_render(&svg, W, H);
+        let today = fast(&cmds, Mode::Off);
+        t.admit(
+            &id,
+            &fidelity(&got, &want, W, all),
+            &fidelity(&today, &want, W, all),
+        );
+    }
+    t.print("coarse_rule_groups Turbo");
 }

@@ -16,10 +16,11 @@
 //! error at most 3 more and, where it reads under 50 dB, PSNR at most 1.5 dB less: ruling R30);
 //! every case it keeps off the cells comes out
 //! byte for byte as today. `coarse_rule_report` prints every case with every blur admitted
-//! (`coarse::Mode::Every`), which is what the limits were read from.
+//! (`coarse::Mode::Every`), which is what the limits were read from. `turbo_sweep_report`
+//! (ignored, run by name) measures `Quality::Turbo` over the same cases: reported, not asserted.
 
 mod common;
-use common::{Fidelity, Region, fidelity, meets_bar, resvg_render};
+use common::{Fidelity, Region, TurboTally, fidelity, meets_bar, resvg_render};
 use pigment_render::builder::SceneBuilder;
 use pigment_render::cmd::*;
 use pigment_render::coarse::{self, Mode};
@@ -489,4 +490,32 @@ fn coarse_rule_holds_the_bar() {
     println!("{admitted} of {} cases on the cells", cases.len());
     assert!(admitted > 0, "the rule admits nothing");
     assert!(bad.is_empty(), "{} cases:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// Turbo over the sweep (Task 11 round 4): how many cases it puts on the cells and how they read
+/// against resvg. Reported only (`--ignored --nocapture`); Turbo is not held to today's path.
+#[test]
+#[ignore]
+fn turbo_sweep_report() {
+    let all = Region::all(W, H);
+    let mut t = TurboTally::new();
+    for c in cases() {
+        t.cases += 1;
+        let id = format!("sigma {} {}", c.sigma, c.name);
+        let got = render(&c.cmds, Quality::Turbo, &[]).unwrap().rgba;
+        let admitted = coarse::describe_for(&c.cmds, Quality::Turbo)
+            .unwrap()
+            .is_some_and(|p| p.prefix == p.ops);
+        if !admitted {
+            t.not_fast += usize::from(got != fast(&c.cmds, Mode::Auto));
+            continue;
+        }
+        let today = fast(&c.cmds, Mode::Off);
+        t.admit(
+            &id,
+            &fidelity(&got, &c.want, W, all),
+            &fidelity(&today, &c.want, W, all),
+        );
+    }
+    t.print("coarse_rule Turbo");
 }
