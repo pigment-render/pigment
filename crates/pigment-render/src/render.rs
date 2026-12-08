@@ -284,12 +284,17 @@ pub(crate) struct Target<'p> {
     /// The coarse frame's float cells (premultiplied RGBA, 0..1, one per pixel of `pm`): the
     /// canvas proper. `pm` is then scratch for the 8-bit writers (tiny-skia fills, layer
     /// composites), flushed onto the cells before any float write and at the end (see `flush`).
+    /// Only layers merged straight onto the cells stay unrounded; what goes through the scratch
+    /// is 8-bit, as on today's canvas.
     pub(crate) float: Option<&'p mut [[f32; 4]]>,
 }
 
 impl Target<'_> {
     /// Composite what the 8-bit writers left in `pm` source-over onto the float cells, and clear
-    /// `pm`. Nothing to do without float cells.
+    /// `pm`. The cells under such a pixel are taken to 8 bits and composited with tiny-skia's
+    /// 8-bit arithmetic, as resvg composites the op onto its 8-bit canvas (exact float blending
+    /// read up to 3.8 dB below today's where a translucent cover sits between blurred groups).
+    /// Nothing to do without float cells.
     pub(crate) fn flush(&mut self) {
         let Some(f) = self.float.as_deref_mut() else {
             return;
@@ -298,10 +303,13 @@ impl Target<'_> {
             if p[3] == 0 {
                 continue;
             }
-            let s = p.map(|v| f32::from(v) / 255.0);
-            let ia = 1.0 - s[3];
+            // tiny-skia's 8-bit source-over (as resvg composites this op onto its 8-bit
+            // canvas): `s + div255(d * (255 - sa))`, `div255(v) = (v + 255) >> 8`.
+            let ia = 255 - u32::from(p[3]);
             for k in 0..4 {
-                o[k] = s[k] + o[k] * ia;
+                let d = (o[k] * 255.0).round_ties_even().clamp(0.0, 255.0) as u32;
+                let v = u32::from(p[k]) + ((d * ia + 255) >> 8);
+                o[k] = v.min(255) as f32 / 255.0;
             }
             *p = [0; 4];
         }

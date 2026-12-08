@@ -13,7 +13,8 @@
 //!
 //! `coarse_rule_holds_the_bar` holds the rule to: every case the rule sends to the cells meets the
 //! bar wherever today's full-resolution path does (no slack) and loses little against it (max
-//! error at most 3 more, PSNR at most 1.5 dB less); every case it keeps off the cells comes out
+//! error at most 3 more and, where it reads under 50 dB, PSNR at most 1.5 dB less: ruling R30);
+//! every case it keeps off the cells comes out
 //! byte for byte as today. `coarse_rule_report` prints every case with every blur admitted
 //! (`coarse::Mode::Every`), which is what the limits were read from.
 
@@ -479,7 +480,8 @@ fn coarse_rule_holds_the_bar() {
             fidelity(&today, &c.want, W, all),
         );
         // Where today's path meets the bar the cells meet it too, and they lose little anywhere.
-        let close = a.max_err <= o.max_err + 3 && a.psnr >= o.psnr - 1.5;
+        // Ruling R30: the dB clause only where the cells read under 50 dB.
+        let close = a.max_err <= o.max_err + 3 && (a.psnr >= 50.0 || a.psnr >= o.psnr - 1.5);
         if (meets_bar(&o) && !meets_bar(&a)) || !close {
             bad.push(format!("{id}: cells {a} | today {o}"));
         }

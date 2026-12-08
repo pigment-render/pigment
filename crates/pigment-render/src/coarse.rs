@@ -31,7 +31,12 @@
 //! every side: the final pass reads one cell past the canvas edge. The prefix draws into it as a
 //! [`Target`] with scale 2 and float cells (premultiplied RGBA, f32, one value per cell, at the
 //! cell's centre; its 8-bit pixmap is only scratch for tiny-skia's fills and layer composites,
-//! flushed onto the float cells in order):
+//! flushed onto the float cells in order with tiny-skia's own 8-bit source-over, as resvg
+//! composites those ops onto its 8-bit canvas). Rounding: a flat, unmasked blurred layer Fast
+//! merges straight onto the cells (`fast::merge_onto`) stays unrounded until the final pass;
+//! every other op (fills, and layers built in 8 bits and composited through the scratch: a
+//! non-flat group at opacity under 1, a masked group, nested and outer-opacity groups) rounds in
+//! the scratch and again at its flush, as today's path rounds it onto the canvas:
 //! tiny-skia fills under a halved transform, Fast's grid layers merged at cell centres
 //! (`fast::merge_onto`), group layers and masks on the same grid. A fill or layer that holds the
 //! whole canvas holds the margin cells too ([`grow_fill`], [`layer_box`]): a crop sees the scene
@@ -45,7 +50,7 @@
 //! Per output row ([`Upsampler`]): the cells sharpened by 0.115 per axis (`(1 + 2a) c - a (l +
 //! r)`, which undoes most of the softening of cell averaging plus bilinear), then bilinear with
 //! weights (3, 1) / 4 (the pixel centres sit a quarter of a cell from the nearest cell centre),
-//! rounded to 8 bits: the only rounding of the cells' values. Then, per band, the suffix ops drawn with today's code (each op wholly
+//! rounded to 8 bits. Then, per band, the suffix ops drawn with today's code (each op wholly
 //! inside the band's pixmap, so it rasterises as on the whole canvas), the grain blitted, and the
 //! rows handed to the sink: the PNG writer (`encode::SpeedPng`) or the output image.
 
