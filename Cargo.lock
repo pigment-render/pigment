@@ -179,6 +179,7 @@ dependencies = [
 name = "pigment-wasm"
 version = "0.1.0"
 dependencies = [
+ "log",
  "pigment-render",
  "wasm-bindgen",
 ]
