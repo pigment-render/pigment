@@ -1,6 +1,7 @@
 //! Fast with the coarse frame off, and Exact, give the same bytes as HEAD 6e8f9d6 (before the
 //! coarse frame): the hashes below were made by rendering `golden/cases.rs` with that commit.
-//! Covers opaque and transparent output, and a fractional view offset.
+//! Covers opaque and transparent output, and a fractional view offset. Fast as shipped (coarse
+//! frame on) and Exact are also pinned to HEAD 8a21b19, before Turbo.
 
 #[allow(dead_code)]
 mod cases {
@@ -54,4 +55,41 @@ fn golden_clear_case_is_not_opaque() {
         px.clone()
             .all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3])
     );
+}
+
+/// Fast as shipped (coarse frame on) and Exact, pinned to HEAD 8a21b19, the last commit before
+/// Turbo: adding Turbo must leave both byte for byte as they were.
+const HEAD_8A21B19: &[(&str, u64)] = &[
+    ("nebula 480x270 fast", 0x4b50bb838e35468a),
+    ("nebula 480x270 exact", 0x3aa5c3ba9619f047),
+    ("nebula 333x190 fast", 0x25157cbf3336a02f),
+    ("nebula 333x190 exact", 0x198ee31e970bbfb2),
+    ("nebula 1920x1080 fast", 0x4d0cf427b2c30921),
+    ("clear fast", 0x6776348b602bc6b5),
+    ("clear exact", 0xa186f4fb7092eafc),
+    ("clear view 12.5,7.25 fast", 0xfd6d594ee883c3d5),
+    ("clear view 12.5,7.25 exact", 0x00474fd60e13bd8b),
+    ("nebula 3840x2160 fast", 0xb824cf7fdbd64a26),
+];
+
+#[test]
+fn fast_and_exact_match_head_8a21b19() {
+    coarse::set_mode(Mode::Auto);
+    let mut cases = cases::cases();
+    let s = pigment_render::scenes::nebula_violet(3840, 2160);
+    cases.push((
+        "nebula 3840x2160 fast".into(),
+        s.cmds,
+        pigment_render::Quality::Fast,
+    ));
+    assert_eq!(cases.len(), HEAD_8A21B19.len());
+    let mut bad = Vec::new();
+    for ((name, cmds, q), &(want_name, want)) in cases.iter().zip(HEAD_8A21B19) {
+        assert_eq!(name, want_name);
+        let got = cases::fnv(&render(cmds, *q, &[]).expect("renders").rgba);
+        if got != want {
+            bad.push(format!("{name}: {got:016x}, want {want:016x}"));
+        }
+    }
+    assert!(bad.is_empty(), "differ from HEAD 8a21b19: {bad:?}");
 }
