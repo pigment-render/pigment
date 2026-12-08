@@ -26,7 +26,8 @@
 //!
 //! Per 16 bytes, `s1` gains the byte sum and `s2` gains `16 * s1 + sum((16 - j) * b[j])`. Blocks
 //! stay under 5552 bytes so nothing overflows before the modulo, the shape of Chromium zlib's
-//! `adler32_simd.c`.
+//! `adler32_simd.c`. In simd128 the weighted part is kept as the 16 byte columns' sums, weighed
+//! once per 128 chunks rather than per chunk (as Chromium's NEON version does).
 
 /// How far ahead (in 16-byte vectors) each vector is XORed: 300 minus the sparse multiple's
 /// lower exponents 155, 117, 89 and 0 (in units of 128 bits), the largest last.
@@ -134,34 +135,45 @@ mod imp {
         );
     }
 
-    /// One Adler block of at most 347 chunks.
+    /// Chunks per column-sum run: each byte column's u16 sum stays below 2^15 (128 x 255), so
+    /// the signed i16 dot product weighs it exactly.
+    const RUN: usize = 128;
+
+    /// One Adler block of at most 347 chunks. Per chunk: the running total `v1` (u32 lanes)
+    /// and the sum of the totals before each chunk (`ps`), and each of the 16 byte columns
+    /// summed in u16 lanes; the columns are weighed (16 - j) once per run of 128 chunks.
     pub(super) fn adler_block(s1: &mut u32, s2: &mut u32, chunks: &[[u8; 16]]) {
         let w_lo = i16x8(16, 15, 14, 13, 12, 11, 10, 9);
         let w_hi = i16x8(8, 7, 6, 5, 4, 3, 2, 1);
-        let (mut v1, mut v2, mut ps) = (u32x4_splat(0), u32x4_splat(0), u32x4_splat(0));
-        for c in chunks {
-            // SAFETY: `c` is 16 readable bytes; wasm loads need no alignment.
-            let b = unsafe { v128_load(c.as_ptr() as *const v128) };
-            ps = u32x4_add(ps, v1);
-            v1 = u32x4_add(
-                v1,
-                u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(b)),
-            );
-            v2 = u32x4_add(v2, i32x4_dot_i16x8(u16x8_extend_low_u8x16(b), w_lo));
-            v2 = u32x4_add(v2, i32x4_dot_i16x8(u16x8_extend_high_u8x16(b), w_hi));
-        }
         let h = |v: v128| -> u64 {
             u64::from(u32x4_extract_lane::<0>(v))
                 + u64::from(u32x4_extract_lane::<1>(v))
                 + u64::from(u32x4_extract_lane::<2>(v))
                 + u64::from(u32x4_extract_lane::<3>(v))
         };
-        let n = (chunks.len() * 16) as u64;
+        let (mut a, mut b) = (u64::from(*s1), u64::from(*s2));
+        for run in chunks.chunks(RUN) {
+            let (mut v1, mut ps) = (u32x4_splat(0), u32x4_splat(0));
+            let (mut c_lo, mut c_hi) = (u16x8_splat(0), u16x8_splat(0));
+            for c in run {
+                // SAFETY: `c` is 16 readable bytes; wasm loads need no alignment.
+                let x = unsafe { v128_load(c.as_ptr() as *const v128) };
+                ps = u32x4_add(ps, v1);
+                v1 = u32x4_add(
+                    v1,
+                    u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(x)),
+                );
+                c_lo = u16x8_add(c_lo, u16x8_extend_low_u8x16(x));
+                c_hi = u16x8_add(c_hi, u16x8_extend_high_u8x16(x));
+            }
+            let cols = u32x4_add(i32x4_dot_i16x8(c_lo, w_lo), i32x4_dot_i16x8(c_hi, w_hi));
+            let n = (run.len() * 16) as u64;
+            b += n * a + 16 * h(ps) + h(cols);
+            a += h(v1);
+        }
         let base = u64::from(super::ADLER_BASE);
-        let b2 = u64::from(*s2) + n * u64::from(*s1) + 16 * h(ps) + h(v2);
-        let a2 = u64::from(*s1) + h(v1);
-        *s1 = (a2 % base) as u32;
-        *s2 = (b2 % base) as u32;
+        *s1 = (a % base) as u32;
+        *s2 = (b % base) as u32;
     }
 }
 
