@@ -28,7 +28,7 @@ Seedwall's nebula wallpaper, drawn and saved as PNG. Each time is the median of 
 | Pigment, WebAssembly, Exact | 721.4 ms | 2934.7 ms | yes (61.7 dB, worst pixel 4 off) |
 | Pigment, WebAssembly, Turbo (opt in) | 31.5 ms | 95.7 ms | yes (53.7 dB, worst pixel 4 off) |
 
-Times are draw plus PNG encode (Pigment's "speed" setting). Fast is about 38x faster than resvg in WebAssembly and about 13x faster than native resvg at 1080p. Exact is the careful reference mode and is slower than native resvg today. Pigment's fastest PNG setting writes larger files (5.9 MB against 2.7 MB at 1080p).
+Times are draw plus PNG encode (Pigment's "speed" setting). Fast is about 38x faster than resvg in WebAssembly and about 13x faster than native resvg at 1080p. This run was taken on a busy machine (load about 3.5), which slowed resvg more than Pigment, so treat these ratios as approximate until a quiet rerun; the previous quiet run gave about 30x and 10x. Exact is the careful reference mode and is slower than native resvg today. Pigment's fastest PNG setting writes larger files (5.9 MB against 2.7 MB at 1080p).
 
 An opt-in Turbo mode (`quality: "turbo"`) also puts noise layers (the nebula's gas) on Fast's coarse grid: nebula draws and encodes in 31.5 ms instead of Fast's 47.3 at 1080p, still within the bar. It is not held to Fast's no-regression rule, so check it against resvg on your own scenes before shipping it; its benchmark rows are reported, not gated.
 
