@@ -36,6 +36,10 @@ mod imp {
             unsafe { F4(vabsq_f32(self.0)) }
         }
         #[inline(always)]
+        pub fn max(self, o: Self) -> Self {
+            unsafe { F4(vmaxq_f32(self.0, o.0)) }
+        }
+        #[inline(always)]
         pub fn to_array(self) -> [f32; 4] {
             let mut o = [0f32; 4];
             unsafe { vst1q_f32(o.as_mut_ptr(), self.0) };
@@ -91,6 +95,10 @@ mod imp {
         #[inline(always)]
         pub fn abs(self) -> Self {
             F4(f32x4_abs(self.0))
+        }
+        #[inline(always)]
+        pub fn max(self, o: Self) -> Self {
+            F4(f32x4_max(self.0, o.0))
         }
         #[inline(always)]
         pub fn to_array(self) -> [f32; 4] {
@@ -152,6 +160,10 @@ mod imp {
         #[inline(always)]
         pub fn abs(self) -> Self {
             F4(self.0.map(f32::abs))
+        }
+        #[inline(always)]
+        pub fn max(self, o: Self) -> Self {
+            F4(std::array::from_fn(|i| self.0[i].max(o.0[i])))
         }
         #[inline(always)]
         pub fn to_array(self) -> [f32; 4] {

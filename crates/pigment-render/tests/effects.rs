@@ -628,8 +628,9 @@ fn case_noise_cut_corner() -> Case {
 }
 
 /// Ruling R24: the corner cut with the blobs grown 1.4 times, so dense gas fills the small
-/// region. Not yet held to the bar (Fast read 94.4% within 2 over the drawn region); measured by
-/// `dense_corner_report`.
+/// region. Held to the bar in every quality by `noise_layers_dense_corner_meets_bar` (Fast read
+/// 93.648% within 2 over the drawn region before Task 11 round 5); `dense_corner_report` prints
+/// each mode for the perf log.
 fn case_noise_dense_corner() -> Case {
     let mut opts = gas_opts(ColorSpace::Srgb);
     opts.region = region(30.0, 24.0, 160.0, 130.0);
@@ -1071,7 +1072,24 @@ fn huge_region_noise_layers_render_in_fast_as_in_exact() {
     assert_bar("huge region Fast vs Exact", &f);
 }
 
-/// Ruling R24's dense corner in Fast, with the coarse frame on and off, for the perf log:
+/// Ruling R24's dense corner (dense gas cut by a small region) meets the bar against resvg in
+/// Exact, Fast and Turbo, over the whole canvas and over the drawn region. Every layer of the
+/// gas is one flat colour, the case where Fast must copy resvg's separate truncation of the
+/// colour channels (Task 11 round 5).
+#[test]
+fn noise_layers_dense_corner_meets_bar() {
+    let case = case_noise_dense_corner();
+    let f = case.check(Quality::Exact);
+    assert!(
+        f.max_err <= 3,
+        "Exact copies resvg's 8-bit filter pipeline: {f}"
+    );
+    case.check(Quality::Fast);
+    case.check(Quality::Turbo);
+}
+
+/// Ruling R24's dense corner in Exact, Fast with the coarse frame off and on, and Turbo, for the
+/// perf log:
 /// `cargo test --release --test effects dense_corner_report -- --ignored --nocapture`.
 #[test]
 #[ignore]
@@ -1079,12 +1097,17 @@ fn dense_corner_report() {
     use pigment_render::coarse::{Mode, set_mode};
     let case = case_noise_dense_corner();
     let want = case.reference();
-    for m in [Mode::Off, Mode::Auto] {
+    for (q, m) in [
+        (Quality::Exact, Mode::Auto),
+        (Quality::Fast, Mode::Off),
+        (Quality::Fast, Mode::Auto),
+        (Quality::Turbo, Mode::Auto),
+    ] {
         set_mode(m);
-        let got = case.render(Quality::Fast);
+        let got = case.render(q);
         let (f, drawn) = case.compare(&got.rgba, &want);
         let d = drawn.map_or(String::from("-"), |d| d.to_string());
-        println!("dense corner, coarse {m:?}: whole {f} | drawn {d}");
+        println!("dense corner, {q:?} coarse {m:?}: whole {f} | drawn {d}");
     }
     set_mode(Mode::Auto);
 }
