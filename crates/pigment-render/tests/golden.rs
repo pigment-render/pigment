@@ -2,6 +2,12 @@
 //! coarse frame): the hashes below were made by rendering `golden/cases.rs` with that commit.
 //! Covers opaque and transparent output, and a fractional view offset. Fast as shipped (coarse
 //! frame on) and Exact are also pinned to HEAD 8a21b19, before Turbo.
+//!
+//! Task 11 round 5 changed Fast's flat noise layers (their colour now loses what resvg's
+//! separate truncation of each colour channel takes off, `fast::trunc_loss`), so every Fast and
+//! Turbo case below holding noise layers is pinned to round 5's output instead, marked so; the
+//! Exact hashes are still the commits' own. Every re-pinned case measured moved closer to Exact
+//! (nebula 1080p Fast 52.61 to 53.85 dB, 99.118% to 99.769% within 2).
 
 #[allow(dead_code)]
 mod cases {
@@ -12,19 +18,19 @@ use pigment_render::coarse::{self, Mode};
 use pigment_render::render;
 
 const HEAD_6E8F9D6: &[(&str, u64)] = &[
-    ("nebula 480x270 fast", 0xdddd057f9bd0e3ee),
+    ("nebula 480x270 fast", 0x8d0b116ee53f57e3), // round 5
     ("nebula 480x270 exact", 0x3aa5c3ba9619f047),
-    ("nebula 333x190 fast", 0x25157cbf3336a02f),
+    ("nebula 333x190 fast", 0x730245c1061f0f0d), // round 5
     ("nebula 333x190 exact", 0x198ee31e970bbfb2),
-    ("nebula 1920x1080 fast", 0x2f20b78434cd1420),
-    ("clear fast", 0x6776348b602bc6b5),
+    ("nebula 1920x1080 fast", 0x2d067e4c8d47acb1), // round 5
+    ("clear fast", 0x3da5fdfdcb04c898),            // round 5
     ("clear exact", 0xa186f4fb7092eafc),
-    ("clear view 12.5,7.25 fast", 0xfd6d594ee883c3d5),
+    ("clear view 12.5,7.25 fast", 0x337ce6f541eeed63), // round 5
     ("clear view 12.5,7.25 exact", 0x00474fd60e13bd8b),
 ];
 
 #[test]
-fn todays_path_and_exact_match_head_6e8f9d6() {
+fn todays_path_and_exact_match_their_pins() {
     coarse::set_mode(Mode::Off);
     let cases = cases::cases();
     assert_eq!(cases.len(), HEAD_6E8F9D6.len());
@@ -38,7 +44,7 @@ fn todays_path_and_exact_match_head_6e8f9d6() {
         }
     }
     coarse::set_mode(Mode::Auto);
-    assert!(bad.is_empty(), "differ from HEAD 6e8f9d6: {bad:?}");
+    assert!(bad.is_empty(), "differ from their pins: {bad:?}");
 }
 
 /// The transparent case really is not opaque, and its coarse output is valid premultiplied.
@@ -58,22 +64,23 @@ fn golden_clear_case_is_not_opaque() {
 }
 
 /// Fast as shipped (coarse frame on) and Exact, pinned to HEAD 8a21b19, the last commit before
-/// Turbo: adding Turbo must leave both byte for byte as they were.
+/// Turbo: adding Turbo must leave both byte for byte as they were (Fast's noise cases since
+/// re-pinned to round 5, see the module docs).
 const HEAD_8A21B19: &[(&str, u64)] = &[
-    ("nebula 480x270 fast", 0x4b50bb838e35468a),
+    ("nebula 480x270 fast", 0xb11d68725c2434cd), // round 5
     ("nebula 480x270 exact", 0x3aa5c3ba9619f047),
-    ("nebula 333x190 fast", 0x25157cbf3336a02f),
+    ("nebula 333x190 fast", 0x730245c1061f0f0d), // round 5
     ("nebula 333x190 exact", 0x198ee31e970bbfb2),
-    ("nebula 1920x1080 fast", 0x4d0cf427b2c30921),
-    ("clear fast", 0x6776348b602bc6b5),
+    ("nebula 1920x1080 fast", 0xbab8c2ccbba66d7a), // round 5
+    ("clear fast", 0x3da5fdfdcb04c898),            // round 5
     ("clear exact", 0xa186f4fb7092eafc),
-    ("clear view 12.5,7.25 fast", 0xfd6d594ee883c3d5),
+    ("clear view 12.5,7.25 fast", 0x337ce6f541eeed63), // round 5
     ("clear view 12.5,7.25 exact", 0x00474fd60e13bd8b),
-    ("nebula 3840x2160 fast", 0xb824cf7fdbd64a26),
+    ("nebula 3840x2160 fast", 0x84f1c9a7a672463f), // round 5
 ];
 
 #[test]
-fn fast_and_exact_match_head_8a21b19() {
+fn fast_and_exact_match_their_pins() {
     coarse::set_mode(Mode::Auto);
     let mut cases = cases::cases();
     let s = pigment_render::scenes::nebula_violet(3840, 2160);
@@ -91,15 +98,17 @@ fn fast_and_exact_match_head_8a21b19() {
             bad.push(format!("{name}: {got:016x}, want {want:016x}"));
         }
     }
-    assert!(bad.is_empty(), "differ from HEAD 8a21b19: {bad:?}");
+    assert!(bad.is_empty(), "differ from their pins: {bad:?}");
 }
 
-/// Turbo on the nebula violet at 1080p (the mode Seedwall ships for nebula), pinned to its round
-/// 4 output (HEAD cf1dbee), so a later change to Turbo's plan or cells shows up here.
-const TURBO_NEBULA_1080P: u64 = 0x5d2e760009443964;
+/// Turbo on the nebula violet at 1080p (the mode Seedwall ships for nebula), pinned so a later
+/// change to Turbo's plan or cells shows up here: round 4's output (HEAD cf1dbee) was
+/// 0x5d2e760009443964; round 5's truncation loss on flat noise layers moved it closer to Exact
+/// (52.55 to 53.75 dB, 99.071% to 99.788% within 2).
+const TURBO_NEBULA_1080P: u64 = 0x5233b24c1f64e3d8;
 
 #[test]
-fn turbo_nebula_matches_round_4_and_is_deterministic() {
+fn turbo_nebula_matches_its_pin_and_is_deterministic() {
     coarse::set_mode(Mode::Auto);
     let s = pigment_render::scenes::nebula_violet(1920, 1080);
     let a = render(&s.cmds, pigment_render::Quality::Turbo, &[]).expect("renders");

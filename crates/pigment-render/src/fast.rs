@@ -32,7 +32,9 @@
 //!   (`normalise_edges`), so resvg's falloff at the cut lands on the right pixels. Where the
 //!   noise's alpha is low, resvg's premultiplied 8-bit round trip makes pixel-wide specks: those
 //!   cells take 2 x 2 samples with the round trip (`noise_grid`). A noise box under 4 cells
-//!   across runs as Exact (`too_narrow`).
+//!   across runs as Exact (`too_narrow`). A layer whose colour matrix gives one flat colour keeps
+//!   alpha only, and its colour is taken down by what resvg's separate truncation of each colour
+//!   channel costs (`trunc_loss`).
 
 use tiny_skia as ts;
 
@@ -684,6 +686,7 @@ pub(crate) fn group_layer(
             color: Some(c),
             planes,
             edge: None,
+            loss: None,
         }];
         merge_onto(tgt, &layers, b, false, opacity);
         return Ok(None);
@@ -702,6 +705,7 @@ pub(crate) fn group_layer(
             color: flat,
             planes,
             edge: None,
+            loss: None,
         }];
         let mut lt = Target {
             pm: pm.as_mut(),
@@ -870,6 +874,22 @@ struct Layer {
     /// box's own blurred profile (see [`normalise_edges`]), and the upsampled values are
     /// multiplied back by the per-pixel profiles.
     edge: Option<Edge>,
+    /// For a flat noise layer: what resvg's truncation of each colour channel takes off it
+    /// (see [`trunc_loss`]), taken off its colour as it is merged.
+    loss: Option<[f32; 4]>,
+}
+
+/// What resvg's arithmetic composite truncates off a flat noise layer's colour, per channel
+/// (premultiplied, 0..1), where the layer shows. resvg truncates the layer's alpha (`u`, in
+/// 8-bit levels) and each premultiplied colour channel (about `c u`) to 8 bits separately. A
+/// flat layer here holds the alpha alone and is coloured `c` times it as it is merged, which is
+/// `{c u} - c {u}` levels more than resvg's channel at each pixel: on average `(1 - c) / 2` of a
+/// level, once the alpha is a level or more (below that both truncate to 0). Left in, it summed
+/// over the nebula gas's five flat layers to about half a level too bright in red and green,
+/// enough to take a dense gas under the bar (ruling R24's dense corner, Task 11 round 5).
+fn trunc_loss(c: [f32; 3]) -> [f32; 4] {
+    let l = |c: f32| (1.0 - c) * 0.5 / 255.0;
+    [l(c[0]), l(c[1]), l(c[2]), 0.0]
 }
 
 /// resvg's zero padding at the layer box's edges, per pixel: how much of a constant survives
@@ -1047,7 +1067,43 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
             let u = &up[li];
             let ua = &u[u.len() - 1][s0..s1];
             let acc = &mut acc[s0..s1];
-            if l.color.is_some() {
+            if let Some(loss) = l.loss {
+                // A flat noise layer: its colour less resvg's truncation (see `trunc_loss`),
+                // which comes in over the first level of alpha and, where the box cuts the
+                // layer, falls off with the blur's profile there (`reach`) as the alpha does:
+                // `c a - loss min(255 a, reach)`, at least 0, which is the larger of
+                // `c a - loss reach` and `(c - 255 loss) a`. Four channels at once.
+                let c = colors[li];
+                let k = F4::load(&[c[0], c[1], c[2], 1.0]);
+                let loss = F4::load(&loss);
+                let k_low = k.sub(loss.mul(F4::splat(255.0)));
+                let zero = F4::splat(0.0);
+                let merge = |o: &mut [f32; 4], ua: f32, cut: F4| {
+                    let a = ua.clamp(0.0, 1.0);
+                    let ia = 1.0 - a;
+                    let av = F4::splat(a);
+                    *o = k
+                        .mul(av)
+                        .sub(cut)
+                        .max(k_low.mul(av))
+                        .max(zero)
+                        .add(F4::load(o).mul(F4::splat(ia)))
+                        .to_array();
+                };
+                match &edges[li] {
+                    Some((ex, ey)) => {
+                        let fy = ey[yy];
+                        for ((o, &ua), &fx) in acc.iter_mut().zip(ua).zip(&ex[s0..s1]) {
+                            merge(o, ua, loss.mul(F4::splat(fx * fy)));
+                        }
+                    }
+                    None => {
+                        for (o, &ua) in acc.iter_mut().zip(ua) {
+                            merge(o, ua, loss);
+                        }
+                    }
+                }
+            } else if l.color.is_some() {
                 // Four channels at once: the same products and sums as one at a time.
                 let c = colors[li];
                 let k = F4::load(&[c[0], c[1], c[2], 1.0]);
@@ -1549,6 +1605,7 @@ pub(crate) fn noise_layers(
                 color: None,
                 planes,
                 edge: None,
+                loss: None,
             });
             continue;
         }
@@ -1654,6 +1711,7 @@ pub(crate) fn noise_layers(
             color,
             planes,
             edge,
+            loss: color.map(trunc_loss),
         });
     }
     merge_onto(
@@ -1669,6 +1727,28 @@ pub(crate) fn noise_layers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `trunc_loss` is the mean of what resvg's separate truncations take off a flat colour's
+    /// channel (`c floor(u) - floor(c u)` levels) over alphas `u` from one level to 255, in
+    /// steps of 1/255 of a level, for the nebula gas's colour levels and the ends.
+    #[test]
+    fn trunc_loss_is_the_mean_truncation_gap() {
+        for c8 in [4u8, 0x2b, 0x6a, 0x9b, 0xd9, 0xff] {
+            let c = f64::from(c8) / 255.0;
+            let gaps: Vec<f64> = (255..255 * 255)
+                .map(|k| {
+                    let u = f64::from(k) / 255.0;
+                    c * u.floor() - (c * u).floor()
+                })
+                .collect();
+            let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+            let model = f64::from(trunc_loss([c as f32; 3])[0]) * 255.0;
+            assert!(
+                (mean - model).abs() < 0.005,
+                "colour {c8}: mean gap {mean:.4} levels, model {model:.4}"
+            );
+        }
+    }
 
     /// A box narrower than a cell on one axis: no cell's profile is large enough to divide by,
     /// so there is no per-pixel profile (it would apply the falloff a second time), and the
