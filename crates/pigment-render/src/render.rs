@@ -3,7 +3,8 @@
 //! The canvas starts transparent; [`Image::rgba`] is premultiplied RGBA8. Device pixel (0, 0) is
 //! scene point (`view_x`, `view_y`). It draws fills, strokes, groups (with masks, colour matrix
 //! and blur), externals, noise layers and grain (`crate::effects`). In [`Quality::Fast`], blurred
-//! content is computed on a coarse grid (`crate::fast`).
+//! content is computed on a coarse grid (`crate::fast`); [`Quality::Turbo`] draws as Fast, with
+//! noise layers on the coarse frame's cells too (`crate::coarse`).
 //!
 //! # Groups
 //!
@@ -50,9 +51,22 @@ use crate::profile::{self, Stage};
 use crate::{coarse, draw, effects, fast};
 
 /// How hard to work. `Exact` is the reference; `Fast` may compute blurred content on a coarser
-/// grid but must still meet the fidelity bar. Geometry is drawn the same in both.
+/// grid but must still meet the fidelity bar. Geometry is drawn the same in all three.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Quality {
+    Fast,
+    Exact,
+    /// Opt in (Task 11 round 4): `Fast`, plus noise layers (the nebula's gas) on the coarse
+    /// frame's cells (`crate::coarse`). Not held to "wherever Fast meets the bar, Turbo does
+    /// too": the caller's own parity checks against resvg guard it. Draws Fast's bytes for a
+    /// scene with nothing more to put on the cells.
+    Turbo,
+}
+
+/// How a frame is drawn inside the engine: Turbo draws as `Fast` (with `Ctx::turbo` set), so
+/// Turbo cannot reach a per-op quality branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Draw {
     Fast,
     Exact,
 }
@@ -240,7 +254,10 @@ pub(crate) fn draw_full(
 
 /// What every op needs besides its target.
 pub(crate) struct Ctx<'a, 'e> {
-    pub(crate) quality: Quality,
+    /// Turbo draws as `Draw::Fast`, with `turbo` set.
+    pub(crate) quality: Draw,
+    /// Turbo: noise layers may go to the coarse frame's cells (`crate::coarse`).
+    pub(crate) turbo: bool,
     externals: &'a [External<'e>],
     /// The output canvas size.
     pub(crate) width: u32,
@@ -261,8 +278,14 @@ impl<'a, 'e> Ctx<'a, 'e> {
         height: u32,
         anchor: (f32, f32),
     ) -> Self {
+        let (quality, turbo) = match quality {
+            Quality::Fast => (Draw::Fast, false),
+            Quality::Turbo => (Draw::Fast, true),
+            Quality::Exact => (Draw::Exact, false),
+        };
         Ctx {
             quality,
+            turbo,
             externals,
             width,
             height,
@@ -292,9 +315,14 @@ pub(crate) struct Target<'p> {
 impl Target<'_> {
     /// Composite what the 8-bit writers left in `pm` source-over onto the float cells, and clear
     /// `pm`. The cells under such a pixel are taken to 8 bits and composited with tiny-skia's
-    /// 8-bit arithmetic, as resvg composites the op onto its 8-bit canvas (exact float blending
-    /// read up to 3.8 dB below today's where a translucent cover sits between blurred groups).
-    /// Nothing to do without float cells.
+    /// lowp (8-bit) source-over, the arithmetic resvg's canvas uses, since resvg draws through
+    /// tiny-skia (exact float blending read up to 3.8 dB below today's where a translucent cover
+    /// sits between blurred groups). Nothing to do without float cells.
+    ///
+    /// Rounding: this rounds what is already on the cells wherever a later 8-bit op lands. A
+    /// layer merged unrounded onto the cells (`fast::merge_onto`) keeps its float value only
+    /// where nothing 8-bit is composited over it afterwards; under a later fill or layer
+    /// composite its cells are taken to 8 bits here, as on today's 8-bit canvas.
     pub(crate) fn flush(&mut self) {
         let Some(f) = self.float.as_deref_mut() else {
             return;
@@ -303,8 +331,9 @@ impl Target<'_> {
             if p[3] == 0 {
                 continue;
             }
-            // tiny-skia's 8-bit source-over (as resvg composites this op onto its 8-bit
-            // canvas): `s + div255(d * (255 - sa))`, `div255(v) = (v + 255) >> 8`.
+            // tiny-skia's lowp source-over, which resvg's canvas uses: `s + div255(d * (255 -
+            // sa))`, `div255(v) = (v + 255) >> 8`. `d` is the cell rounded to 8 bits (merged
+            // layers under this op lose their extra precision here).
             let ia = 255 - u32::from(p[3]);
             for k in 0..4 {
                 let d = (o[k] * 255.0).round_ties_even().clamp(0.0, 255.0) as u32;
@@ -467,7 +496,7 @@ fn group(
         Some(b) => b,
         None => return Ok(()),
     };
-    let fast_grid = ctx.quality == Quality::Fast && fast::coarse(opts, children);
+    let fast_grid = ctx.quality == Draw::Fast && fast::coarse(opts, children);
     if tgt.scale > 1 && effects && !fast_grid {
         // Effects run on device pixels (`coarse::smooth` keeps these off the grid).
         ctx.bail.set(true);

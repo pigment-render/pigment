@@ -9,8 +9,10 @@
 //!   ([`smooth`]): fills of the whole canvas (solid, or a gradient whose stops bend gently),
 //!   gradient fills that fade to transparent before the shape's edge, blurred groups that Fast
 //!   already computes on a grid with a blur of at least [`MIN_SIGMA`], and groups (masks
-//!   included) made only of those. Noise layers are never on the cells (see `noise_on_cells`).
-//!   The limits come from a measured sweep against resvg (`tests/coarse_rule.rs`). A blurred group or noise layers whose region cuts
+//!   included) made only of those. In Fast, noise layers are never on the cells; in
+//!   [`Quality::Turbo`] (opt in, round 4) they are, when every layer is on Fast's grid (see
+//!   `noise_on_cells`). The limits come from a measured sweep against resvg
+//!   (`tests/coarse_rule.rs`). A blurred group or noise layers whose region cuts
 //!   visible content is not smooth: resvg's falloff at the cut is a hard edge (round 2 measured
 //!   three effects cases below the bar when it went to the grid), so it keeps today's
 //!   full-resolution strips by staying off the grid.
@@ -31,9 +33,11 @@
 //! every side: the final pass reads one cell past the canvas edge. The prefix draws into it as a
 //! [`Target`] with scale 2 and float cells (premultiplied RGBA, f32, one value per cell, at the
 //! cell's centre; its 8-bit pixmap is only scratch for tiny-skia's fills and layer composites,
-//! flushed onto the float cells in order with tiny-skia's own 8-bit source-over, as resvg
-//! composites those ops onto its 8-bit canvas). Rounding: a flat, unmasked blurred layer Fast
-//! merges straight onto the cells (`fast::merge_onto`) stays unrounded until the final pass;
+//! flushed onto the float cells in order with tiny-skia's lowp (8-bit) source-over, the
+//! arithmetic resvg's canvas uses, since resvg draws through tiny-skia). Rounding: a flat,
+//! unmasked blurred layer Fast merges straight onto the cells (`fast::merge_onto`) stays
+//! unrounded until the final pass, except where a later 8-bit op is composited over it: the
+//! flush rounds the cells under that op to 8 bits (`Target::flush`);
 //! every other op (fills, and layers built in 8 bits and composited through the scratch: a
 //! non-flat group at opacity under 1, a masked group, nested and outer-opacity groups) rounds in
 //! the scratch and again at its flush, as today's path rounds it onto the canvas:
@@ -65,8 +69,8 @@ use crate::fast;
 use crate::layer::{self, Pool};
 use crate::profile::{self, Stage};
 use crate::render::{
-    Bounds, Ctx, Error, External, Quality, Sink, Target, check, child_transform, content_bounds,
-    draw_full, draw_ops, layer_limit, region_bounds,
+    Bounds, Ctx, Draw, Error, External, Quality, Sink, Target, check, child_transform,
+    content_bounds, draw_full, draw_ops, layer_limit, region_bounds,
 };
 use crate::simd::F4;
 
@@ -172,15 +176,23 @@ pub struct Plan {
 
 /// The plan Fast makes for `cmds`, or `None` when it draws it as today.
 pub fn describe(cmds: &[u8]) -> Result<Option<Plan>, Error> {
+    describe_for(cmds, Quality::Fast)
+}
+
+/// The plan `quality` makes for `cmds`, or `None` when it draws it as today (always for Exact).
+pub fn describe_for(cmds: &[u8], quality: Quality) -> Result<Option<Plan>, Error> {
     let scene = decode(cmds)?;
     let ctx = Ctx::new(
-        Quality::Fast,
+        quality,
         &[],
         scene.width,
         scene.height,
         (-scene.view_x, -scene.view_y),
     );
     let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
+    if ctx.quality != Draw::Fast {
+        return Ok(None);
+    }
     Ok(plan(&scene.ops, user, &ctx))
 }
 
@@ -238,7 +250,7 @@ pub(crate) fn frame(
     let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
     let m = mode();
     let setup = profile::span(Stage::Setup);
-    let plan = (quality == Quality::Fast && m != Mode::Off)
+    let plan = (ctx.quality == Draw::Fast && m != Mode::Off)
         .then(|| planned(&scene.ops, user, &ctx))
         .flatten();
     drop(setup);
@@ -837,7 +849,7 @@ pub(crate) fn smooth(op: &Op, user: ts::Transform, ctx: &Ctx) -> bool {
             if opts.color_space != ColorSpace::Srgb {
                 return false;
             }
-            let all_grid = noise_on_cells()
+            let all_grid = noise_on_cells(ctx)
                 && opts
                     .layers
                     .iter()
@@ -865,14 +877,16 @@ fn admits(sigma: f32) -> bool {
     sigma >= min
 }
 
-/// Whether noise layers go to the cells: never, unless measuring. Over the sweep in
-/// `tests/coarse_rule.rs` on float cells (eight colour matrices, gains 2 to 20, cuts, opacities,
-/// base frequencies 0.003 to 0.04, one or two sources, one or four layers, blurs 2 to 24) no blur
-/// limit kept the cells within the bar wherever today's path meets it: a two-channel gain-2
-/// layer at blur 16 read 94.990% within 2 against today's 95.026%, and gain 4 (the nebula's)
-/// failed up to blur 5.
-fn noise_on_cells() -> bool {
-    mode().measuring()
+/// Whether noise layers go to the cells: in Fast never (unless measuring), in Turbo always
+/// (when every layer is on Fast's grid and the region leaves no hard edge, as checked by the
+/// caller). Over the sweep in `tests/coarse_rule.rs` on float cells (eight colour matrices,
+/// gains 2 to 20, cuts, opacities, base frequencies 0.003 to 0.04, one or two sources, one or
+/// four layers, blurs 2 to 24) no blur limit kept the cells within the bar wherever today's path
+/// meets it: a two-channel gain-2 layer at blur 16 read 94.990% within 2 against today's
+/// 95.026%, and gain 4 (the nebula's) failed up to blur 5. Turbo takes that loss on purpose
+/// (owner decision, Task 11 round 4); its guard is the caller's parity checks against resvg.
+fn noise_on_cells(ctx: &Ctx) -> bool {
+    ctx.turbo || mode().measuring()
 }
 
 /// A blurred group's region cuts nothing the grid cannot place. Fast cuts strips at full

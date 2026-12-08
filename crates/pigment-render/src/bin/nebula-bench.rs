@@ -1,6 +1,6 @@
 //! The first speed gate: the nebula `violet` scene at 1920 x 1080, drawn in Fast and Exact and
 //! encoded as PNG (both modes). Prints the median of 9 runs after 2 warmups, the time each part
-//! of the scene adds, and how close Fast is to Exact.
+//! of the scene adds, and how close Fast is to Exact. Turbo is timed too (reported, not gated).
 //!
 //! `cargo run --release --bin nebula-bench` (exits with status 1 when the gate fails)
 
@@ -134,6 +134,25 @@ fn main() {
         w2 * 100.0,
         w4 * 100.0
     );
+
+    // Turbo (opt in, Task 11 round 4): reported, not gated.
+    let mut turbo_img = None;
+    let turbo = median_ms(|| turbo_img = Some(black_box(draw(&scene.cmds, Quality::Turbo))));
+    let turbo_img = turbo_img.expect("ran");
+    println!(
+        "Turbo: draw {turbo:7.1}  encode Small {:6.1} ({} KB)  Speed {:6.1} ({} KB)",
+        encode(&turbo_img, EncodeMode::Small),
+        size(&turbo_img, EncodeMode::Small) / 1024,
+        encode(&turbo_img, EncodeMode::Speed),
+        size(&turbo_img, EncodeMode::Speed) / 1024,
+    );
+    let (psnr, w2, w4, max) = fidelity(&turbo_img.rgba, &exact_img.rgba);
+    println!(
+        "Turbo vs Exact: PSNR {psnr:.2} dB, {:.3}% within ±2, {:.3}% within ±4, max error {max}",
+        w2 * 100.0,
+        w4 * 100.0
+    );
+
     let mut pass = true;
     for (name, enc) in [("Small", fast_small), ("Speed", fast_speed)] {
         let total = fast + enc;

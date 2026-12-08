@@ -10,6 +10,9 @@ assert.equal(meetsBar(null), false);
 assert.deepEqual(problems(results([row("pigment-native-exact", null)])), []);
 assert.equal(problems({ ...results([]), rows: rows([]).map((r) => (r.engine === "pigment-wasm-fast" && r.size === "4K" ? { ...r, fidelity: { ...good, maxErr: 23 } } : r)) }).length, 1);
 assert.equal(problems({ scenes: [{ id: "s" }], rows: rows([]).slice(1) }).length, 1);
+// Turbo rows are reported, not gated: a Turbo row below the bar, or none at all, is no problem.
+assert.deepEqual(problems(results([row("pigment-wasm-turbo", { ...good, maxErr: 23 })])), []);
+assert.deepEqual(problems(results([row("pigment-wasm-turbo", null)])), []);
 console.log("check tests passed");
 
 // --native-only: no results file fails clearly, and a failed native run leaves the file untouched.

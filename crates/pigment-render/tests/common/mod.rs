@@ -190,3 +190,84 @@ pub fn pixel(img: &Image, x: u32, y: u32) -> [u8; 4] {
         img.rgba[i + 3],
     ]
 }
+
+/// Turbo's numbers over a sweep (Task 11 round 4): reported, not asserted against today's path.
+#[derive(Debug, Default)]
+pub struct TurboTally {
+    /// Cases measured.
+    pub cases: usize,
+    /// Cases Turbo puts wholly on the cells.
+    pub admitted: usize,
+    /// Admitted cases that meet the bar against resvg.
+    pub meet: usize,
+    /// Admitted cases where today's path meets the bar.
+    pub today_meets: usize,
+    /// Admitted cases where today's path meets the bar and Turbo does not.
+    pub flips: Vec<String>,
+    /// Cases off the cells whose bytes differ from Fast's.
+    pub not_fast: usize,
+    /// The worst numbers over the admitted cases where today's path meets the bar (the others
+    /// are below it whatever the cells do), and the most lost against today's there.
+    pub psnr: f64,
+    pub within2: f64,
+    pub within4: f64,
+    pub max_err: u8,
+    pub db_lost: f64,
+    pub max_err_gained: i32,
+}
+
+impl TurboTally {
+    pub fn new() -> Self {
+        TurboTally {
+            psnr: f64::INFINITY,
+            within2: 1.0,
+            within4: 1.0,
+            ..Default::default()
+        }
+    }
+
+    /// One admitted case: Turbo's numbers `t` and today's `o` against resvg.
+    pub fn admit(&mut self, id: &str, t: &Fidelity, o: &Fidelity) {
+        self.admitted += 1;
+        self.meet += usize::from(meets_bar(t));
+        if !meets_bar(o) {
+            return;
+        }
+        self.today_meets += 1;
+        self.psnr = self.psnr.min(t.psnr);
+        self.within2 = self.within2.min(t.within2);
+        self.within4 = self.within4.min(t.within4);
+        self.max_err = self.max_err.max(t.max_err);
+        if t.psnr.is_finite() && o.psnr.is_finite() {
+            self.db_lost = self.db_lost.max(o.psnr - t.psnr);
+        }
+        self.max_err_gained = self
+            .max_err_gained
+            .max(i32::from(t.max_err) - i32::from(o.max_err));
+        if !meets_bar(t) {
+            self.flips.push(format!("{id}: turbo {t} | today {o}"));
+        }
+    }
+
+    /// Print the summary and every case Turbo takes below the bar where today's path meets it.
+    pub fn print(&self, name: &str) {
+        println!(
+            "{name}: {} cases, {} on the cells in Turbo, {} of them meet the bar; {} where today's path meets the bar, of which {} miss in Turbo; worst there: PSNR {:.2} dB, {:.3}% within ±2, {:.3}% within ±4, max error {}; most lost against today's there: {:.2} dB, max error +{}; {} off the cells differ from Fast",
+            self.cases,
+            self.admitted,
+            self.meet,
+            self.today_meets,
+            self.flips.len(),
+            self.psnr,
+            self.within2 * 100.0,
+            self.within4 * 100.0,
+            self.max_err,
+            self.db_lost,
+            self.max_err_gained,
+            self.not_fast
+        );
+        for m in &self.flips {
+            println!("  below the bar in Turbo only: {m}");
+        }
+    }
+}

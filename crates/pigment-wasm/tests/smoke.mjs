@@ -15,6 +15,13 @@ const fast = wasm.render(cmds, false, []);
 const exact = wasm.render(cmds, true, []);
 assert.equal(fast.length, 64 * 48 * 4);
 assert.equal(exact.length, 64 * 48 * 4);
+// Quality by name; booleans stay accepted (true = "exact"). The smoke scene has no noise layers,
+// so Turbo draws Fast's pixels.
+assert.deepEqual(wasm.render(cmds, "fast", []), fast);
+assert.deepEqual(wasm.render(cmds, "exact", []), exact);
+assert.deepEqual(wasm.render(cmds, "turbo", []), fast);
+assert.deepEqual(wasm.renderPng(cmds, "turbo", [], "speed", false), wasm.renderPng(cmds, false, [], "speed", false));
+assert.throws(() => wasm.render(cmds, "bogus", []), /quality must be/);
 
 for (const [mode, alpha] of [["small", true], ["speed", false]]) {
   for (const exactQ of [false, true]) {
