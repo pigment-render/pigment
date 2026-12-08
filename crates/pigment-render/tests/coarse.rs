@@ -251,6 +251,14 @@ fn build(w: u32, h: u32, view: (f32, f32), f: impl FnOnce(&mut SceneBuilder)) ->
     b.finish()
 }
 
+/// The plan for `cmds` with the coarse frame in `mode`.
+fn plan_in(cmds: &[u8], mode: Mode) -> Option<(usize, Suffix)> {
+    coarse::set_mode(mode);
+    let plan = coarse::describe(cmds).expect("decodes");
+    coarse::set_mode(Mode::Auto);
+    plan.map(|p| (p.prefix, p.suffix))
+}
+
 /// Render in Fast with the coarse frame in `mode`.
 fn fast(cmds: &[u8], mode: Mode) -> Image {
     coarse::set_mode(mode);
@@ -259,8 +267,9 @@ fn fast(cmds: &[u8], mode: Mode) -> Image {
     img.expect("renders")
 }
 
-/// The coarse frame against today's Fast on scenes made only of smooth ops: they all go to the
-/// cell grid, and the result stays within a few levels of today's (PSNR at least 50 dB).
+/// The coarse frame against today's Fast on scenes made only of smooth ops (noise layers put on
+/// the cells by `Mode::Every`): the result stays within a few levels of today's (PSNR at least
+/// 50 dB).
 #[test]
 fn coarse_prefix_matches_todays_fast_on_smooth_scenes() {
     for (w, h, view) in [
@@ -272,13 +281,19 @@ fn coarse_prefix_matches_todays_fast_on_smooth_scenes() {
     ] {
         let (sw, sh) = (320.0, 200.0);
         let cmds = build(w, h, view, |b| smooth_scene(b, sw, sh));
-        let plan = coarse::describe(&cmds).expect("decodes");
+        // Noise layers stay off the cells (`coarse::noise_on_cells`); `Mode::Every` puts them on
+        // to exercise the cells with every kind of smooth op.
         assert_eq!(
-            plan.map(|p| (p.prefix, p.suffix)),
+            plan_in(&cmds, Mode::Auto),
+            Some((3, Suffix::Whole)),
+            "{w}x{h} {view:?}: up to the noise layers"
+        );
+        assert_eq!(
+            plan_in(&cmds, Mode::Every),
             Some((5, Suffix::Bands)),
             "{w}x{h} {view:?}: every op smooth"
         );
-        let got = fast(&cmds, Mode::Auto);
+        let got = fast(&cmds, Mode::Every);
         let want = fast(&cmds, Mode::Off);
         let f = fidelity(&got.rgba, &want.rgba, w, Region::all(w, h));
         println!("smooth {w}x{h} {view:?} coarse vs today: {f}");
@@ -286,17 +301,14 @@ fn coarse_prefix_matches_todays_fast_on_smooth_scenes() {
     }
 }
 
-/// The full nebula meets the bar against resvg. Its filament layers blur by a quarter of a
-/// hundredth of the shorter side: under `coarse::MIN_SIGMA` (4 px) below 1600 px, so there the gas
-/// and everything after it stay at full resolution (prefix: sky, background, haze); from 1600 px
-/// the gas and core go to the cells too (the brightest stars' glows and sparkles are then taller
-/// than a band leaf, so the rest is drawn on the whole canvas).
+/// The full nebula meets the bar against resvg. Its gas (noise layers) stays off the cells, so
+/// the prefix is sky, background and haze, and everything from the gas on is drawn as today.
 #[test]
 fn coarse_nebula_meets_the_bar() {
     for (w, h, want_plan) in [
         (1280u32, 800u32, (3, Suffix::Whole)),
         (800, 1280, (3, Suffix::Whole)),
-        (2560, 1600, (5, Suffix::Whole)),
+        (2560, 1600, (3, Suffix::Whole)),
     ] {
         let s = scenes::nebula_violet(w, h);
         let plan = coarse::describe(&s.cmds).expect("decodes").expect("coarse");
@@ -329,9 +341,12 @@ fn bands_draw_like_the_whole_canvas() {
     };
     let s = scenes::nebula_violet_parts(1000, 800, parts);
     for cmds in [cmds, s.cmds] {
-        let plan = coarse::describe(&cmds).expect("decodes").expect("coarse");
-        assert_eq!(plan.suffix, Suffix::Bands);
-        let bands = fast(&cmds, Mode::Auto);
+        // `Mode::Every`: the custom scene's noise layers on the cells, so the stars are the suffix.
+        assert_eq!(
+            plan_in(&cmds, Mode::Every).map(|p| p.1),
+            Some(Suffix::Bands)
+        );
+        let bands = fast(&cmds, Mode::Every);
         let whole = fast(&cmds, Mode::Whole);
         let w = bands.width as usize;
         let f = fidelity(
@@ -613,13 +628,14 @@ fn render_png_speed_equals_encode_of_render() {
 #[test]
 fn coarse_crop_lines_up_with_full_render() {
     let (w, h) = (320u32, 200u32);
+    // `Mode::Every`: the noise layers on the cells too.
     let full = build(w, h, (0.0, 0.0), |b| smooth_scene(b, 320.0, 200.0));
-    let full = fast(&full, Mode::Auto);
+    let full = fast(&full, Mode::Every);
     for (vx, vy, cw, ch) in [(37u32, 23u32, 140u32, 100u32), (64, 30, 101, 77)] {
         let crop = build(cw, ch, (vx as f32, vy as f32), |b| {
             smooth_scene(b, 320.0, 200.0)
         });
-        let crop = fast(&crop, Mode::Auto);
+        let crop = fast(&crop, Mode::Every);
         let mut window = Vec::new();
         for y in vy..vy + ch {
             let i = ((y * w + vx) * 4) as usize;
@@ -656,7 +672,7 @@ fn coarse_output_on_a_transparent_canvas_is_premultiplied() {
     let cmds = build(w, h, (0.0, 0.0), |b| {
         b.group(
             GroupOpts {
-                blur: 4.0,
+                blur: 5.0,
                 color_space: ColorSpace::Srgb,
                 ..GroupOpts::default()
             },
@@ -683,9 +699,18 @@ fn coarse_output_on_a_transparent_canvas_is_premultiplied() {
             b.fill(circle(150.0, 100.0, 70.0), solid(0xffffff, 1.0), plain())
         });
     });
-    let plan = coarse::describe(&cmds).expect("decodes");
-    assert_eq!(plan.map(|p| p.prefix), Some(2), "both ops on the cells");
-    let img = fast(&cmds, Mode::Auto);
-    assert_eq!(over_alpha(&img.rgba), 0, "colour above alpha");
+    assert_eq!(
+        plan_in(&cmds, Mode::Auto).map(|p| p.0),
+        Some(1),
+        "the group on the cells"
+    );
+    assert_eq!(plan_in(&cmds, Mode::Every).map(|p| p.0), Some(2), "both");
+    for m in [Mode::Auto, Mode::Every] {
+        assert_eq!(
+            over_alpha(&fast(&cmds, m).rgba),
+            0,
+            "{m:?}: colour above alpha"
+        );
+    }
     assert_eq!(over_alpha(&fast(&cmds, Mode::Off).rgba), 0);
 }

@@ -8,11 +8,9 @@
 //! - the **prefix**, the longest run of leading ops that are smooth at the 2 pixel scale
 //!   ([`smooth`]): fills of the whole canvas (solid, or a gradient whose stops bend gently),
 //!   gradient fills that fade to transparent before the shape's edge, blurred groups that Fast
-//!   already computes on a grid with a blur of at least [`MIN_SIGMA`], noise layers whose blurs
-//!   are all at least [`MIN_SIGMA`] ([`MIN_SIGMA_STEEP`] for a layer whose colour matrix
-//!   thresholds the noise more steeply than [`STEEP_GAIN`]), and groups (masks included) made
-//!   only of those. The blur limits come from a measured sweep (`tests/coarse_rule.rs`): below
-//!   them the cells lose up to 20 levels against today's full-resolution merge. A blurred group or noise layers whose region cuts
+//!   already computes on a grid with a blur of at least [`MIN_SIGMA`], and groups (masks
+//!   included) made only of those. Noise layers are never on the cells (see `noise_on_cells`).
+//!   The limits come from a measured sweep against resvg (`tests/coarse_rule.rs`). A blurred group or noise layers whose region cuts
 //!   visible content is not smooth: resvg's falloff at the cut is a hard edge (round 2 measured
 //!   three effects cases below the bar when it went to the grid), so it keeps today's
 //!   full-resolution strips by staying off the grid.
@@ -78,19 +76,11 @@ pub(crate) const MAX_LEAF_ROWS: i64 = 96;
 /// The sharpen applied per axis before bilinear upsampling (round 2, research section 3.A).
 const SHARPEN: f32 = 0.115;
 
-/// The least blur (device pixels) for a blurred group or a noise layer on the cells. A matrix's
-/// threshold, or a group's content, makes hard edges before the blur, so the blur alone sets how
-/// sharp the layer is. Measured by `tests/coarse_rule.rs` (noise of 4 frequencies and 4 matrices,
-/// bars 1 to 17 px wide, with and without a background, against resvg): from 4 up the cells cost
-/// at most 4 levels of max error and 1.4 dB over today's path; at 2 to 3.5, 5 to 20 levels.
-pub const MIN_SIGMA: f32 = 4.0;
-
-/// The least blur for a noise layer whose matrix is steeper than [`STEEP_GAIN`]: a gain of 8 at
-/// blurs 4 to 5 lost 1.4% within 4 levels (same sweep).
-pub const MIN_SIGMA_STEEP: f32 = 6.0;
-
-/// The steepest colour matrix gain (see `noise_gain`) held by [`MIN_SIGMA`].
-pub const STEEP_GAIN: f32 = 4.0;
+/// The least blur (device pixels) for a blurred group on the cells. A group's content can have
+/// hard edges, so the blur alone sets how sharp its layer is. Measured by `tests/coarse_rule.rs`
+/// (bars 1 to 17 px wide, sRGB and linearRGB, with and without a background, against resvg):
+/// from 5 up the cells meet the bar wherever today's path does; at 4 one case did not.
+pub const MIN_SIGMA: f32 = 5.0;
 
 /// How a gradient may bend and still live on the cell grid: the largest change of slope at a
 /// stop, in 8-bit levels per pixel, times the step over 8 (the interpolation error at a kink)
@@ -104,12 +94,34 @@ pub enum Mode {
     Auto,
     /// Never: today's Fast.
     Off,
-    /// The prefix on the grid, the suffix always on a whole canvas.
+    /// As `Every`, with the suffix always on a whole canvas.
     Whole,
+    /// As `Auto`, but every blur Fast puts on a grid counts as smooth, whatever its size or
+    /// colour matrix (to measure the blur limits).
+    Every,
 }
 
 thread_local! {
     static MODE: Cell<Mode> = const { Cell::new(Mode::Auto) };
+}
+
+/// How the final pass reconstructs pixels from the cells (for measurements).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    /// Sharpen 0.115 per axis, then bilinear (3, 1) / 4.
+    #[default]
+    SharpBilinear,
+    /// Catmull-Rom through the cell values (point samples at the cell centres).
+    CatmullRom,
+}
+
+thread_local! {
+    static FILTER: Cell<Filter> = const { Cell::new(Filter::SharpBilinear) };
+}
+
+/// Choose the final pass's filter on this thread.
+pub fn set_filter(f: Filter) {
+    FILTER.set(f);
 }
 
 /// Choose how Fast's coarse frame runs on this thread.
@@ -594,8 +606,60 @@ impl<'a> Upsampler<'a> {
         }
     }
 
+    /// Output row `y` by Catmull-Rom (cell indices clamped to the grid).
+    fn row_cubic(&mut self, y: usize, out: &mut [u8]) {
+        let (gw, gh) = (self.gw as i64, self.gh as i64);
+        let (k0, w) = cubic(y as i64 - self.oy);
+        let rows = [0, 1, 2, 3].map(|j| {
+            let r = (k0 + j).clamp(0, gh - 1) as usize;
+            self.cells[r * self.gw * 4..(r + 1) * self.gw * 4]
+                .as_chunks::<4>()
+                .0
+        });
+        let wv = w.map(F4::splat);
+        for (i, o) in self.v.iter_mut().enumerate() {
+            let mut acc = F4::from_u8(&rows[0][i]).mul(wv[0]);
+            for j in 1..4 {
+                acc = acc.add(F4::from_u8(&rows[j][i]).mul(wv[j]));
+            }
+            *o = acc;
+        }
+        let v = &self.v;
+        let w0 = cubic(0).1.map(F4::splat);
+        let w1 = cubic(1).1.map(F4::splat);
+        let px = |x: usize| -> F4 {
+            let (k, _) = cubic(x as i64 - self.ox);
+            let w = if (x as i64 - self.ox) & 1 == 0 {
+                &w0
+            } else {
+                &w1
+            };
+            let at = |j: i64| v[(k + j).clamp(0, gw - 1) as usize];
+            at(0)
+                .mul(w[0])
+                .add(at(1).mul(w[1]))
+                .add(at(2).mul(w[2]))
+                .add(at(3).mul(w[3]))
+        };
+        let out = &mut out[..self.width * 4];
+        let (o16, rest) = out.as_chunks_mut::<16>();
+        for (i, o) in o16.iter_mut().enumerate() {
+            let x = i * 4;
+            *o = F4::pack4([px(x), px(x + 1), px(x + 2), px(x + 3)]);
+        }
+        let done = o16.len() * 4;
+        for (i, o) in rest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let p = F4::pack4([px(done + i); 4]);
+            o.copy_from_slice(&p[..4]);
+        }
+        premultiplied(out);
+    }
+
     /// Output row `y` (device) into `out` (`width` premultiplied RGBA8 pixels).
     pub(crate) fn row(&mut self, y: usize, out: &mut [u8]) {
+        if FILTER.get() == Filter::CatmullRom {
+            return self.row_cubic(y, out);
+        }
         // The pixel centre sits a quarter cell from the nearer cell centre: weights (3, 1) / 4.
         let (ka, kb, wa, wb) = pair(y as i64 - self.oy);
         self.sharpen(ka);
@@ -641,6 +705,19 @@ fn premultiplied(rgba: &mut [u8]) {
         p[0] = p[0].min(a);
         p[1] = p[1].min(a);
         p[2] = p[2].min(a);
+    }
+}
+
+/// For the pixel `d` device pixels past the grid's origin along an axis: the first of the four
+/// cells Catmull-Rom reads and their weights. Cell `k` is centred at `2 k + 1`, so the pixel
+/// centre `d + 0.5` sits a quarter cell before cell `d / 2` (even `d`) or after it (odd `d`).
+fn cubic(d: i64) -> (i64, [f32; 4]) {
+    const NEAR: [f32; 4] = [-0.070_312_5, 0.867_187_5, 0.226_562_5, -0.023_437_5];
+    let k = d >> 1;
+    if d & 1 == 0 {
+        (k - 2, [NEAR[3], NEAR[2], NEAR[1], NEAR[0]])
+    } else {
+        (k - 1, NEAR)
     }
 }
 
@@ -777,7 +854,7 @@ pub(crate) fn smooth(op: &Op, user: ts::Transform, ctx: &Ctx) -> bool {
             if layer::has_effects(opts) {
                 // On Fast's own grid; the children are drawn there, whatever they are.
                 return mask_ok
-                    && opts.blur >= MIN_SIGMA
+                    && admits(opts.blur)
                     && fast::coarse(opts, children)
                     && group_uncut(opts, children, user, ctx);
             }
@@ -799,14 +876,11 @@ pub(crate) fn smooth(op: &Op, user: ts::Transform, ctx: &Ctx) -> bool {
             if opts.color_space != ColorSpace::Srgb {
                 return false;
             }
-            let all_grid = opts.layers.iter().all(|l| {
-                let min = if noise_gain(&l.matrix) <= STEEP_GAIN {
-                    MIN_SIGMA
-                } else {
-                    MIN_SIGMA_STEEP
-                };
-                l.blur >= min && fast::step(l.blur) > 1
-            });
+            let all_grid = noise_on_cells()
+                && opts
+                    .layers
+                    .iter()
+                    .all(|l| l.blur >= crate::blur::MIN_SIGMA && fast::step(l.blur) > 1);
             let Some(b) =
                 region_bounds(opts.region, user).and_then(|b| b.intersect(layer_limit(ctx)))
             else {
@@ -820,15 +894,25 @@ pub(crate) fn smooth(op: &Op, user: ts::Transform, ctx: &Ctx) -> bool {
     }
 }
 
-/// The steepest dependence of a colour matrix's output on the noise (its coefficients on the
-/// noise's four channels; the fifth column is the constant). A thresholding matrix (gain g, cut c)
-/// turns noise into edges about 1/g of the noise's range wide, before the layer's blur.
-fn noise_gain(m: &[f32; 20]) -> f32 {
-    m.as_chunks::<5>()
-        .0
-        .iter()
-        .flat_map(|row| row[..4].iter().map(|v| v.abs()))
-        .fold(0.0, f32::max)
+/// Whether a blurred group's layer blurred by `sigma` (device pixels) is held by the cells.
+fn admits(sigma: f32) -> bool {
+    sigma
+        >= if matches!(mode(), Mode::Every | Mode::Whole) {
+            crate::blur::MIN_SIGMA
+        } else {
+            MIN_SIGMA
+        }
+}
+
+/// Whether noise layers go to the cells. Never, unless measuring (`Mode::Every`, `Mode::Whole`): over the sweep
+/// in `tests/coarse_rule.rs` (eight colour matrices, gains 2 to 20, cuts, opacities, base
+/// frequencies 0.003 to 0.04, one or two sources, one or four layers) no blur limit kept the
+/// cells within the bar wherever today's path meets it; even at blur 12 a gain 2.4 layer read
+/// 94.9% within 2 against today's 95.3%, and gain 4 (the nebula's) failed up to blur 6. A
+/// Catmull-Rom final pass ([`Filter::CatmullRom`]) measured the same, so the loss is in the cell
+/// values, not their reconstruction.
+fn noise_on_cells() -> bool {
+    matches!(mode(), Mode::Every | Mode::Whole)
 }
 
 /// A blurred group's region cuts nothing the grid cannot place. Fast cuts strips at full
