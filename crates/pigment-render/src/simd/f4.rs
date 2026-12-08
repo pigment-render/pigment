@@ -57,6 +57,10 @@ mod imp {
             unsafe { F4(vrndnq_f32(self.0)) }
         }
         #[inline(always)]
+        pub fn sqrt(self) -> Self {
+            unsafe { F4(vsqrtq_f32(self.0)) }
+        }
+        #[inline(always)]
         pub fn to_array(self) -> [f32; 4] {
             let mut o = [0f32; 4];
             unsafe { vst1q_f32(o.as_mut_ptr(), self.0) };
@@ -132,6 +136,10 @@ mod imp {
         #[inline(always)]
         pub fn nearest(self) -> Self {
             F4(f32x4_nearest(self.0))
+        }
+        #[inline(always)]
+        pub fn sqrt(self) -> Self {
+            F4(f32x4_sqrt(self.0))
         }
         #[inline(always)]
         pub fn to_array(self) -> [f32; 4] {
@@ -213,6 +221,10 @@ mod imp {
         #[inline(always)]
         pub fn nearest(self) -> Self {
             F4(self.0.map(f32::round_ties_even))
+        }
+        #[inline(always)]
+        pub fn sqrt(self) -> Self {
+            F4(self.0.map(f32::sqrt))
         }
         #[inline(always)]
         pub fn to_array(self) -> [f32; 4] {

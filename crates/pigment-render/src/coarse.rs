@@ -1000,6 +1000,25 @@ fn stretch(t: ts::Transform) -> (f32, f32) {
 /// gradient's centre, where the slope turns around) a change of slope of at most
 /// `8 GRADIENT_LEVELS / STEP` levels per device pixel.
 fn gentle(paint: &Paint, t: ts::Transform, opacity: f32) -> bool {
+    match paint {
+        Paint::Solid(_) => true,
+        _ => kink(paint, t, opacity, 0..4)
+            .is_some_and(|kink| kink * STEP as f32 / 8.0 <= GRADIENT_LEVELS),
+    }
+}
+
+/// The largest change of slope of a gradient paint drawn under `t` with `opacity`, in 8-bit
+/// levels per device pixel, over the premultiplied channels `channels` (0 to 3, alpha last): at
+/// every stop, and at a radial gradient's centre, where the slope turns around (twice the first
+/// segment's). `None` when the paint is not a gradient that bends only there: a spread other than
+/// pad, a radial gradient off its focus, a hard step between two stops, or a degenerate
+/// transform. `Some(0.0)` for pad with no stops (nothing drawn).
+pub(crate) fn kink(
+    paint: &Paint,
+    t: ts::Transform,
+    opacity: f32,
+    channels: std::ops::Range<usize>,
+) -> Option<f32> {
     let (stops, spread, pt, radial) = match paint {
         Paint::Linear {
             x1,
@@ -1024,14 +1043,17 @@ fn gentle(paint: &Paint, t: ts::Transform, opacity: f32) -> bool {
             stops,
         } => {
             if fx != cx || fy != cy {
-                return false;
+                return None;
             }
             (stops, *spread, (transform, *r), true)
         }
-        Paint::Solid(_) => return true,
+        Paint::Solid(_) => return None,
     };
-    if spread != Spread::Pad || stops.is_empty() {
-        return spread == Spread::Pad;
+    if spread != Spread::Pad {
+        return None;
+    }
+    if stops.is_empty() {
+        return Some(0.0);
     }
     // Device pixels per gradient unit: the smallest stretch of the paint's full transform.
     let full = match pt.0 {
@@ -1040,7 +1062,7 @@ fn gentle(paint: &Paint, t: ts::Transform, opacity: f32) -> bool {
     };
     let px = pt.1 * stretch(full).0;
     if !(px.is_finite() && px > 0.0) {
-        return false;
+        return None;
     }
     let level = |s: &crate::cmd::Stop| {
         let a = draw::unit(s.color[3]) * opacity;
@@ -1060,7 +1082,7 @@ fn gentle(paint: &Paint, t: ts::Transform, opacity: f32) -> bool {
         let dt = (t1 - prev.0) * px;
         if dt <= 0.0 {
             if c1.iter().zip(&prev.1).any(|(x, y)| (x - y).abs() > 0.5) {
-                return false; // a hard step
+                return None; // a hard step
             }
         } else {
             slopes.push(std::array::from_fn(|k| (c1[k] - prev.1[k]) / dt));
@@ -1071,7 +1093,8 @@ fn gentle(paint: &Paint, t: ts::Transform, opacity: f32) -> bool {
     let mut kink = slopes
         .windows(2)
         .map(|w| {
-            (0..4)
+            channels
+                .clone()
                 .map(|k| (w[1][k] - w[0][k]).abs())
                 .fold(0.0f32, f32::max)
         })
@@ -1079,15 +1102,15 @@ fn gentle(paint: &Paint, t: ts::Transform, opacity: f32) -> bool {
     if radial && draw::unit(stops[0].offset) == 0.0 {
         // At the centre the slope turns around: twice the first segment's.
         let s0 = slopes.get(1).copied().unwrap_or([0.0; 4]);
-        kink = kink.max(s0.iter().map(|v| 2.0 * v.abs()).fold(0.0f32, f32::max));
+        kink = kink.max(channels.map(|k| 2.0 * s0[k].abs()).fold(0.0f32, f32::max));
     }
-    kink * STEP as f32 / 8.0 <= GRADIENT_LEVELS
+    Some(kink)
 }
 
 /// Whether a radial paint is transparent all along `shape`'s edge (an ellipse): its last stop
 /// is transparent and every edge point lies at or past that stop. Then the shape's edge does
 /// not show, and the fill is as smooth as its gradient.
-fn fades_inside(shape: &Shape, paint: &Paint) -> bool {
+pub(crate) fn fades_inside(shape: &Shape, paint: &Paint) -> bool {
     let (
         Shape::Ellipse { cx, cy, rx, ry },
         Paint::Radial {

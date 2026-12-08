@@ -23,9 +23,11 @@
 //!   resolution as Exact makes it and replaces the grid's pixels (`cut_strips`). linearRGB groups
 //!   with more than one colour run as Exact (see `coarse`).
 //! - Noise layers: per layer, the step of its blur. The shape's alpha is drawn once (on the grid
-//!   of the steps' common divisor, summed into the others), the turbulence is computed per cell
-//!   (only where the shape shows), the colour matrix and the arithmetic composite per cell, the
-//!   blur on the grid; the merge, the conversion to sRGB and the composite run per output pixel.
+//!   of the steps' common divisor, summed into the others; a shape of radial-gradient blobs is
+//!   evaluated directly instead, `blob_alpha`, on a coarser grid where its gradients allow,
+//!   `mask_step`, and interpolated onto that one), the turbulence is computed per cell (only
+//!   where the shape shows), the colour matrix and the arithmetic composite per cell, the blur on
+//!   the grid; the merge, the conversion to sRGB and the composite run per output pixel.
 //!   Layers whose step is 1 (blur under 2, resvg's recursive blur, or none) are made as Exact
 //!   makes them (`effects::exact_layers`). A layer whose blur reaches content the noise box cuts
 //!   is divided by the box's blurred profile on the grid and multiplied back by it per pixel
@@ -329,6 +331,262 @@ fn grid_planes(
         p.iter_mut().for_each(|v| *v *= norm);
     }
     Ok(planes)
+}
+
+/// How far the shape mask's own grid may be from the true mask: the largest change of slope of
+/// its gradients (levels per device pixel) times the grid step over 8 (the interpolation error
+/// at a kink, research section 3.E) must stay under this many levels.
+const MASK_LEVELS: f32 = 0.5;
+
+/// One fill of a noise layers' shape evaluated directly ([`direct_shape`]): an ellipse filled
+/// with a radial gradient that fades to transparent inside it, so its alpha is the gradient's
+/// alpha everywhere (zero outside the ellipse).
+struct Blob {
+    /// Device to gradient space, less the gradient's centre: `(u, v)`, with `t = |(u, v)| / r`.
+    inv: ts::Transform,
+    /// `1 / r`.
+    inv_r: f32,
+    /// The alpha at `t` = 0: the first stop's, with opacity.
+    a0: f32,
+    /// Per segment between stops: its start offset, length and slope of alpha per unit of `t`.
+    segs: Vec<(f32, f32, f32)>,
+    /// Device box where the alpha can show (the ellipse's, a pixel wider).
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl Blob {
+    /// The alpha at `t` (four lanes): piecewise linear through the stops, padded.
+    #[inline(always)]
+    fn alpha(&self, t: F4) -> F4 {
+        let zero = F4::splat(0.0);
+        let mut a = F4::splat(self.a0);
+        for &(o, len, slope) in &self.segs {
+            let d = t.sub(F4::splat(o)).max(zero).min(F4::splat(len));
+            a = a.add(d.mul(F4::splat(slope)));
+        }
+        a
+    }
+}
+
+/// The shape of noise layers as [`Blob`]s, and the largest change of slope of their alpha (levels
+/// per device pixel, `coarse::kink`), when every op in it is a fill of an ellipse with a radial
+/// gradient (pad, centred on its focus, centre inside the ellipse, no hard step) that is
+/// transparent all along the ellipse's edge (`coarse::fades_inside`). Then the shape's alpha is
+/// a smooth function the mask can evaluate directly, at any step, instead of drawing it with
+/// tiny-skia. Fills that draw nothing are left out. `None` for any other shape.
+fn direct_shape(shape: &[Op], user: ts::Transform) -> Option<(Vec<Blob>, f32)> {
+    use crate::cmd::{Shape, Spread};
+    let mut blobs = Vec::with_capacity(shape.len());
+    let mut kink = 0.0f32;
+    for op in shape {
+        let Op::Fill {
+            shape: sh @ Shape::Ellipse { cx, cy, rx, ry },
+            paint:
+                paint @ Paint::Radial {
+                    cx: gx,
+                    cy: gy,
+                    r,
+                    fx,
+                    fy,
+                    spread: Spread::Pad,
+                    transform,
+                    stops,
+                },
+            opts,
+        } = op
+        else {
+            return None;
+        };
+        let opacity = draw::unit(opts.opacity);
+        let Some(t) = draw::full_transform(opts, user) else {
+            continue; // draws nothing
+        };
+        if opacity == 0.0 || stops.is_empty() || *rx <= 0.0 || *ry <= 0.0 {
+            continue; // draws nothing
+        }
+        if fx != gx || fy != gy || *r <= 0.0 || !crate::coarse::fades_inside(sh, paint) {
+            return None;
+        }
+        let pt = transform
+            .as_ref()
+            .map_or(ts::Transform::identity(), draw::transform);
+        // The gradient's centre inside the ellipse: then where the gradient shows lies inside it.
+        let mut c = [ts::Point::from_xy(*gx, *gy)];
+        pt.map_points(&mut c);
+        let (dx, dy) = ((c[0].x - cx) / rx, (c[0].y - cy) / ry);
+        if dx * dx + dy * dy >= 1.0 {
+            return None;
+        }
+        let k = crate::coarse::kink(paint, t, opacity, 3..4)?;
+        let full = t.pre_concat(pt);
+        if !draw::invertible(full) {
+            return None;
+        }
+        let inv = full.invert()?.post_translate(-gx, -gy);
+        let alpha = |s: &crate::cmd::Stop| draw::unit(s.color[3]) * opacity;
+        let mut segs = Vec::with_capacity(stops.len());
+        let mut prev = (draw::unit(stops[0].offset), alpha(&stops[0]));
+        for st in &stops[1..] {
+            let o = draw::unit(st.offset).max(prev.0);
+            let a = alpha(st);
+            if o > prev.0 {
+                segs.push((prev.0, o - prev.0, (a - prev.1) / (o - prev.0)));
+            }
+            prev = (o, a);
+        }
+        let mut corners = [
+            ts::Point::from_xy(cx - rx, cy - ry),
+            ts::Point::from_xy(cx + rx, cy - ry),
+            ts::Point::from_xy(cx - rx, cy + ry),
+            ts::Point::from_xy(cx + rx, cy + ry),
+        ];
+        t.map_points(&mut corners);
+        let xs = corners.map(|p| p.x);
+        let ys = corners.map(|p| p.y);
+        let lo = |v: [f32; 4]| v.into_iter().fold(f32::INFINITY, f32::min) - 1.0;
+        let hi = |v: [f32; 4]| v.into_iter().fold(f32::NEG_INFINITY, f32::max) + 1.0;
+        kink = kink.max(k);
+        blobs.push(Blob {
+            inv,
+            inv_r: 1.0 / r,
+            a0: alpha(&stops[0]),
+            segs,
+            x0: lo(xs),
+            y0: lo(ys),
+            x1: hi(xs),
+            y1: hi(ys),
+        });
+    }
+    Some((blobs, kink))
+}
+
+/// The largest grid step the [`MASK_LEVELS`] rule allows for a mask whose alpha changes slope by
+/// at most `kink` levels per device pixel: `8 MASK_LEVELS / kink`, 1 to [`MAX_STEP`].
+fn mask_step(kink: f32) -> usize {
+    let h = 8.0 * MASK_LEVELS / kink;
+    if h.is_nan() {
+        1
+    } else {
+        h.floor().clamp(1.0, MAX_STEP as f32) as usize
+    }
+}
+
+/// The alpha (0..1) of `blobs` composited source-over in order, per cell of `g`: the mean of
+/// `q` x `q` samples at the centres of the cell's sub-pixels (as tiny-skia draws the shape at `q`
+/// pixels per cell), each cell weighted by its share of the box `b` when `b` is given. Each
+/// blob's alpha is rounded to 8 bits and composited with tiny-skia's lowp source-over, as
+/// tiny-skia draws the shape: then the two agree to a level on a few cells (float compositing
+/// read up to 2.5 levels apart where blobs overlap, 0.1 level darker on average).
+fn blob_alpha(blobs: &[Blob], g: &Grid, q: usize, b: Option<Bounds>) -> Result<Vec<f32>, Error> {
+    let mut out = zeros::<f32>(g.len())?;
+    let q = q.max(1);
+    let d = g.s as f64 / q as f64;
+    // Sample x positions, padded to whole lanes (the padding lies past the grid: those samples
+    // are computed and not used). Each row holds 8-bit levels.
+    let n = g.gw * q;
+    let n4 = n.div_ceil(4) * 4;
+    let xs: Vec<f32> = (0..n4)
+        .map(|k| (g.x0 + (k as f64 + 0.5) * d) as f32)
+        .collect();
+    let mut row = vec![0f32; n4];
+    let norm = 1.0 / (q * q) as f32;
+    let (one, zero, k255) = (F4::splat(1.0), F4::splat(0.0), F4::splat(255.0));
+    let inv256 = F4::splat(1.0 / 256.0);
+    for r in 0..g.gh * q {
+        let y = (g.y0 + (r as f64 + 0.5) * d) as f32;
+        row.fill(0.0);
+        for bl in blobs {
+            if y < bl.y0 || y > bl.y1 {
+                continue;
+            }
+            // The lanes holding samples inside the blob's box.
+            let at = |x: f32| {
+                ((f64::from(x) - g.x0) / d - 0.5)
+                    .floor()
+                    .clamp(0.0, n4 as f64) as usize
+            };
+            let (k0, k1) = (
+                at(bl.x0) / 4 * 4,
+                at(bl.x1).saturating_add(1).min(n4).div_ceil(4) * 4,
+            );
+            let i = bl.inv;
+            let (ua, ub) = (F4::splat(i.sx), F4::splat(i.kx * y + i.tx));
+            let (va, vb) = (F4::splat(i.ky), F4::splat(i.sy * y + i.ty));
+            let inv_r = F4::splat(bl.inv_r);
+            for (m, x) in row[k0..k1]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(xs[k0..k1].as_chunks::<4>().0)
+            {
+                let x = F4::load(x);
+                let u = ua.mul(x).add(ub);
+                let v = va.mul(x).add(vb);
+                let t = u.mul(u).add(v.mul(v)).sqrt().mul(inv_r);
+                let a = bl.alpha(t).max(zero).min(one);
+                // Source-over in tiny-skia's lowp arithmetic, on levels: `s + div255(m (255 -
+                // s))`, `div255(v) = (v + 255) >> 8`.
+                let s8 = a.mul(k255).nearest();
+                let kept = F4::load(m).mul(k255.sub(s8)).add(k255).mul(inv256).floor();
+                *m = s8.add(kept).to_array();
+            }
+        }
+        let cells = &mut out[(r / q) * g.gw..][..g.gw];
+        for (c, v) in cells.iter_mut().zip(row[..n].chunks_exact(q)) {
+            *c += v.iter().sum::<f32>() * norm / 255.0;
+        }
+    }
+    if let Some(b) = b {
+        apply_cover(&mut out, g, b);
+    }
+    Ok(out)
+}
+
+/// Weight each cell of `p` (on `g`) by its share of the box `b`.
+fn apply_cover(p: &mut [f32], g: &Grid, b: Bounds) {
+    let wx = cover(g.x0, g.s, g.gw, b.x0, b.x1);
+    let wy = cover(g.y0, g.s, g.gh, b.y0, b.y1);
+    for (row, &fy) in p.chunks_exact_mut(g.gw).zip(&wy) {
+        for (v, &fx) in row.iter_mut().zip(&wx) {
+            *v *= fx * fy;
+        }
+    }
+}
+
+/// `p` (cell centre values on `from`) interpolated bilinearly at the cell centres of `to`
+/// (clamped at the edges of `from`).
+fn bilinear(p: &[f32], from: &Grid, to: &Grid) -> Result<Vec<f32>, Error> {
+    let taps = |o_to: f64, n_to: usize, o_from: f64, n_from: usize| -> Vec<(usize, usize, f32)> {
+        (0..n_to)
+            .map(|i| {
+                let c = o_to + (i as f64 + 0.5) * to.s as f64;
+                let pos = ((c - o_from) / from.s as f64 - 0.5).clamp(0.0, (n_from - 1) as f64);
+                let k = (pos.floor() as usize).min(n_from.saturating_sub(2));
+                let k1 = (k + 1).min(n_from - 1);
+                (k, k1, (pos - k as f64).clamp(0.0, 1.0) as f32)
+            })
+            .collect()
+    };
+    let tx = taps(to.x0, to.gw, from.x0, from.gw);
+    let ty = taps(to.y0, to.gh, from.y0, from.gh);
+    // Along x, every row of `from`, then along y.
+    let mut rows = zeros::<f32>(from.gh * to.gw)?;
+    for (src, dst) in p.chunks_exact(from.gw).zip(rows.chunks_exact_mut(to.gw)) {
+        for (o, &(k0, k1, w)) in dst.iter_mut().zip(&tx) {
+            *o = src[k0] + (src[k1] - src[k0]) * w;
+        }
+    }
+    let mut out = zeros::<f32>(to.len())?;
+    for (dst, &(k0, k1, w)) in out.chunks_exact_mut(to.gw).zip(&ty) {
+        let (a, b) = (&rows[k0 * to.gw..][..to.gw], &rows[k1 * to.gw..][..to.gw]);
+        for ((o, &a), &b) in dst.iter_mut().zip(a).zip(b) {
+            *o = a + (b - a) * w;
+        }
+    }
+    Ok(out)
 }
 
 /// Whether the blur of `buf` (on `g`) by `sigma` reaches the layer box's edges: then resvg's
@@ -1460,11 +1718,33 @@ fn nest(fine: &[f32], gf: &Grid, g: &Grid) -> Result<Vec<f32>, Error> {
         }
         let row = &fine[fj * gf.gw..(fj + 1) * gf.gw];
         let orow = &mut out[(j as usize / r) * g.gw..][..g.gw];
-        for (fi, &v) in row.iter().enumerate() {
-            let i = fi as i64 - ox;
-            if v != 0.0 && i >= 0 && (i as usize) < g.gw * r {
-                orow[i as usize / r] += v * norm;
+        // Fine columns `ox..ox + g.gw r` fall in `g`, `r` to a coarse column, in order.
+        let (f0, f1) = (ox.max(0), (ox + (g.gw * r) as i64).min(gf.gw as i64));
+        if f0 >= f1 {
+            continue;
+        }
+        let i0 = (f0 - ox) as usize;
+        let row = &row[f0 as usize..f1 as usize];
+        // A first coarse column the fine columns enter part way through, then whole ones. Each
+        // sum runs in the fine cells' order. No test for zero: the cells are 0 or more, and
+        // adding 0 leaves a sum as it was.
+        let head = ((r - i0 % r) % r).min(row.len());
+        let (first, rest) = row.split_at(head);
+        let mut c = i0 / r;
+        if !first.is_empty() {
+            let mut a = orow[c];
+            for &v in first {
+                a += v * norm;
             }
+            orow[c] = a;
+            c += 1;
+        }
+        for (o, chunk) in orow[c..].iter_mut().zip(rest.chunks(r)) {
+            let mut a = *o;
+            for &v in chunk {
+                a += v * norm;
+            }
+            *o = a;
         }
     }
     Ok(out)
@@ -1611,19 +1891,44 @@ pub(crate) fn noise_layers(
     // (one pixel per cell: the shapes are soft, and edges placed to a quarter of a cell are
     // close enough before the blur), and summed into the coarser ones, whose cells nest in it.
     let mask_span = profile::span(Stage::Mask);
+    // A shape of radial-gradient blobs is evaluated directly, never finer than the grids below
+    // and coarser where its gradients allow (`MASK_LEVELS`), then interpolated onto them.
+    let direct = direct_shape(shape, user);
     let shared = if distinct.len() > 1 {
         let f = distinct.iter().fold(0, |a, &b| gcd(a, b));
         let gf = Grid::covering(b, f, ctx.anchor);
-        let mut p = grid_planes(shape, &gf, b, user, ctx, pool, true, false, 1, &mut full)?;
-        Some((gf, p.pop().unwrap_or_default()))
+        let fine = match &direct {
+            Some((blobs, kink)) => {
+                let h = f * (mask_step(*kink) / f).max(1);
+                if h == f {
+                    blob_alpha(blobs, &gf, 1, Some(b))?
+                } else {
+                    let gh = Grid::covering(b, h, ctx.anchor);
+                    let coarse = blob_alpha(blobs, &gh, 1, None)?;
+                    let mut fine = bilinear(&coarse, &gh, &gf)?;
+                    apply_cover(&mut fine, &gf, b);
+                    fine
+                }
+            }
+            None => {
+                let mut p = grid_planes(shape, &gf, b, user, ctx, pool, true, false, 1, &mut full)?;
+                p.pop().unwrap_or_default()
+            }
+        };
+        Some((gf, fine))
     } else {
         None
     };
     for &s in &distinct {
         let g = Grid::covering(b, s, ctx.anchor);
-        let a = match &shared {
-            Some((gf, fine)) => nest(fine, gf, &g)?,
-            None => {
+        let a = match (&shared, &direct) {
+            (Some((gf, fine)), _) => nest(fine, gf, &g)?,
+            (None, Some((blobs, kink))) => {
+                // As many samples per cell as the rule asks for, at most as many as tiny-skia's.
+                let q = s.div_ceil(mask_step(*kink)).clamp(1, s.min(SUPERSAMPLE));
+                blob_alpha(blobs, &g, q, Some(b))?
+            }
+            (None, None) => {
                 let mut planes = grid_planes(
                     shape,
                     &g,
@@ -1781,6 +2086,296 @@ pub(crate) fn noise_layers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The nebula's gas: its shape ops, layer box and transform at `w` x `h`.
+    fn gas_shape(w: u32, h: u32) -> (Vec<Op>, Bounds, ts::Transform) {
+        let scene = crate::cmd::decode(&crate::scenes::nebula_violet(w, h).cmds).unwrap();
+        let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
+        for op in scene.ops {
+            if let Op::NoiseLayers { opts, shape } = op {
+                let b = crate::render::region_bounds(opts.region, user).unwrap();
+                return (shape, b, user);
+            }
+        }
+        panic!("no gas");
+    }
+
+    /// The direct mask is the shape tiny-skia draws, to a level on a few cells and a thousandth of
+    /// a level on average (measured: worst 1, mean 3e-5), on a step 2 grid at one sample per cell
+    /// and a step 7 grid at four, over the nebula's gas at 1080p and 1179x2556 and with the scene
+    /// shifted by a fraction of a pixel.
+    #[test]
+    fn blob_alpha_matches_the_drawn_shape() {
+        for (w, h, shift) in [(1920, 1080, 0.0), (1179, 2556, 0.0), (1920, 1080, 0.37)] {
+            let (shape, b, user) = gas_shape(w, h);
+            let user = user.post_translate(shift, shift * 0.5);
+            let (blobs, _) = direct_shape(&shape, user).expect("blobs");
+            assert_eq!(blobs.len(), shape.len());
+            let ctx = Ctx::new(crate::render::Quality::Fast, &[], w, h, (0.0, 0.0));
+            let mut pool = Pool::default();
+            for (step, q) in [(2, 1), (7, 4)] {
+                let g = Grid::covering(b, step, (0.0, 0.0));
+                let mut full = None;
+                let drawn = grid_planes(
+                    &shape, &g, b, user, &ctx, &mut pool, true, false, q, &mut full,
+                )
+                .unwrap()
+                .pop()
+                .unwrap();
+                let direct = blob_alpha(&blobs, &g, q, Some(b)).unwrap();
+                let (mut worst, mut sum) = (0f32, 0f32);
+                for (a, d) in drawn.iter().zip(&direct) {
+                    worst = worst.max((a - d).abs());
+                    sum += (a - d).abs();
+                }
+                let mean = sum / drawn.len() as f32 * 255.0;
+                assert!(
+                    worst * 255.0 < 1.01,
+                    "{w}x{h} step {step}: worst {} levels",
+                    worst * 255.0
+                );
+                assert!(mean < 0.001, "{w}x{h} step {step}: mean {mean} levels");
+            }
+        }
+    }
+
+    /// Only shapes whose alpha is a smooth gradient inside every ellipse are evaluated directly.
+    #[test]
+    fn direct_shape_takes_only_fading_radial_ellipses() {
+        use crate::cmd::{Shape, Stop};
+        let (shape, _, user) = gas_shape(1920, 1080);
+        let Op::Fill {
+            shape: sh,
+            paint,
+            opts,
+        } = shape[0].clone()
+        else {
+            panic!("a fill");
+        };
+        let Paint::Radial { stops, .. } = paint.clone() else {
+            panic!("radial");
+        };
+        let with_paint = |p: Paint| {
+            vec![Op::Fill {
+                shape: sh.clone(),
+                paint: p,
+                opts,
+            }]
+        };
+        let radial = |f: &dyn Fn(&mut Paint)| {
+            let mut p = paint.clone();
+            f(&mut p);
+            with_paint(p)
+        };
+        assert!(direct_shape(&shape, user).is_some());
+        // A solid fill has a hard edge.
+        assert!(direct_shape(&with_paint(Paint::Solid([1.0; 4])), user).is_none());
+        // The last stop opaque: the ellipse's edge shows.
+        let mut opaque = stops.clone();
+        opaque.last_mut().unwrap().color[3] = 1.0;
+        assert!(
+            direct_shape(
+                &radial(&|p| if let Paint::Radial { stops, .. } = p {
+                    *stops = opaque.clone()
+                }),
+                user
+            )
+            .is_none()
+        );
+        // A hard step between two stops.
+        let mut hard: Vec<Stop> = stops.clone();
+        hard[2].offset = hard[1].offset;
+        assert!(
+            direct_shape(
+                &radial(&|p| if let Paint::Radial { stops, .. } = p {
+                    *stops = hard.clone()
+                }),
+                user
+            )
+            .is_none()
+        );
+        // Off its focus.
+        assert!(
+            direct_shape(
+                &radial(&|p| if let Paint::Radial { fx, .. } = p {
+                    *fx += 0.1
+                }),
+                user
+            )
+            .is_none()
+        );
+        // A rect, not an ellipse.
+        let rect = vec![Op::Fill {
+            shape: Shape::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+                rx: 0.0,
+            },
+            paint: paint.clone(),
+            opts,
+        }];
+        assert!(direct_shape(&rect, user).is_none());
+    }
+
+    /// The step rule: `8 MASK_LEVELS / kink`. The blob gradient's largest change of slope is at
+    /// its centre, twice the first segment's (0.25 of alpha over 0.3 of the radius): 425 levels
+    /// over the gradient's radius in pixels.
+    #[test]
+    fn mask_step_follows_the_gradient() {
+        for (ry, want) in [(134.4f32, 1), (268.8, 2), (540.0, 5), (5000.0, MAX_STEP)] {
+            let kink = 2.0 * 0.25 * 255.0 / (0.3 * ry);
+            assert_eq!(mask_step(kink), want, "radius {ry}");
+        }
+        assert_eq!(mask_step(0.0), MAX_STEP);
+        assert_eq!(mask_step(f32::NAN), 1);
+        let (shape, _, user) = gas_shape(1920, 1080);
+        let (_, kink) = direct_shape(&shape, user).unwrap();
+        assert!(
+            (kink - 425.0 / 134.4).abs() < 0.01,
+            "nebula 1080p kink {kink}"
+        );
+    }
+
+    /// `nest` as first written (a division per fine cell): the reference for the one in use.
+    fn nest_reference(fine: &[f32], gf: &Grid, g: &Grid) -> Vec<f32> {
+        let r = g.s / gf.s;
+        let off = |a: f64, b: f64| ((a - b) / gf.s as f64).round() as i64;
+        let (ox, oy) = (off(g.x0, gf.x0), off(g.y0, gf.y0));
+        let mut out = vec![0f32; g.len()];
+        let norm = 1.0 / (r * r) as f32;
+        for fj in 0..gf.gh {
+            let j = fj as i64 - oy;
+            if j < 0 || j as usize >= g.gh * r {
+                continue;
+            }
+            let row = &fine[fj * gf.gw..(fj + 1) * gf.gw];
+            let orow = &mut out[(j as usize / r) * g.gw..][..g.gw];
+            for (fi, &v) in row.iter().enumerate() {
+                let i = fi as i64 - ox;
+                if v != 0.0 && i >= 0 && (i as usize) < g.gw * r {
+                    orow[i as usize / r] += v * norm;
+                }
+            }
+        }
+        out
+    }
+
+    /// `nest` gives the reference's cells bit for bit, for coarse grids starting before, on and
+    /// after the fine one, and boxes whose grids differ in size.
+    #[test]
+    fn nest_matches_the_reference() {
+        for (b, f, s) in [
+            (
+                Bounds {
+                    x0: 0,
+                    y0: 0,
+                    x1: 101,
+                    y1: 37,
+                },
+                2,
+                6,
+            ),
+            (
+                Bounds {
+                    x0: -13,
+                    y0: 7,
+                    x1: 211,
+                    y1: 99,
+                },
+                2,
+                10,
+            ),
+            (
+                Bounds {
+                    x0: 5,
+                    y0: -3,
+                    x1: 64,
+                    y1: 40,
+                },
+                3,
+                9,
+            ),
+            (
+                Bounds {
+                    x0: 1,
+                    y0: 1,
+                    x1: 20,
+                    y1: 9,
+                },
+                1,
+                7,
+            ),
+        ] {
+            for anchor in [(0.0, 0.0), (3.0, -5.0)] {
+                let gf = Grid::covering(b, f, anchor);
+                let g = Grid::covering(b, s, anchor);
+                let fine: Vec<f32> = (0..gf.len())
+                    .map(|k| {
+                        if k % 7 == 3 {
+                            0.0
+                        } else {
+                            (k * 37 % 101) as f32 / 101.0
+                        }
+                    })
+                    .collect();
+                let got = nest(&fine, &gf, &g).unwrap();
+                let want = nest_reference(&fine, &gf, &g);
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{b:?} {f} {s}"
+                );
+                // Also a fine grid shifted against the coarse one.
+                let shifted = Grid {
+                    x0: gf.x0 + 3.0 * f as f64,
+                    ..gf
+                };
+                let got = nest(&fine, &shifted, &g).unwrap();
+                let want = nest_reference(&fine, &shifted, &g);
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{b:?} {f} {s} shifted"
+                );
+            }
+        }
+    }
+
+    /// Bilinear onto another grid keeps a constant and a linear ramp.
+    #[test]
+    fn bilinear_keeps_ramps() {
+        let from = Grid {
+            x0: -8.0,
+            y0: -4.0,
+            s: 4,
+            gw: 20,
+            gh: 12,
+        };
+        let to = Grid {
+            x0: -2.0,
+            y0: 0.0,
+            s: 2,
+            gw: 30,
+            gh: 18,
+        };
+        let centre = |g: &Grid, i: usize, o: f64| o + (i as f64 + 0.5) * g.s as f64;
+        let ramp = |x: f64, y: f64| (0.3 + 0.01 * x - 0.02 * y) as f32;
+        let p: Vec<f32> = (0..from.len())
+            .map(|k| {
+                ramp(
+                    centre(&from, k % from.gw, from.x0),
+                    centre(&from, k / from.gw, from.y0),
+                )
+            })
+            .collect();
+        let got = bilinear(&p, &from, &to).unwrap();
+        for (k, v) in got.iter().enumerate() {
+            let want = ramp(centre(&to, k % to.gw, to.x0), centre(&to, k / to.gw, to.y0));
+            assert!((v - want).abs() < 1e-5, "cell {k}: {v} want {want}");
+        }
+    }
 
     /// `trunc_loss` is the mean of what resvg's separate truncations take off a flat colour's
     /// channel (`c floor(u) - floor(c u)` levels) over alphas `u` from one level to 255, in
