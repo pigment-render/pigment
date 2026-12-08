@@ -1889,21 +1889,10 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 }
                 continue;
             }
-            // Four channels at once, the same products and sums as `merged` and one channel at a
-            // time: the colour at most alpha (alpha's own lane is `min(a, a) = a`), then
-            // `c opacity + px (1 - a opacity)`.
-            let op = F4::splat(opacity);
             for (px, m) in line.iter_mut().zip(acc) {
-                let a = m[3];
-                if a <= 0.0 {
-                    continue;
+                if m[3] > 0.0 {
+                    cell_over(px, m, opacity);
                 }
-                let ia = F4::splat(1.0 - a * opacity);
-                *px = F4::load(m)
-                    .min(F4::splat(a))
-                    .mul(op)
-                    .add(F4::load(px).mul(ia))
-                    .to_array();
             }
             continue;
         }
@@ -1925,6 +1914,21 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
             px[3] = (a * 255.0 + f32::from(px[3]) * ia + 0.5) as u8;
         }
     }
+}
+
+/// A merged pixel `m` (alpha above 0) written onto a float cell four channels at once, the same
+/// products and sums as [`merged`] and one channel at a time: the colour at most alpha (alpha's
+/// own lane is `min(a, a) = a`; a NaN colour lane takes alpha, as `f32::min` does), then
+/// `c opacity + px (1 - a opacity)`.
+#[inline(always)]
+fn cell_over(px: &mut [f32; 4], m: &[f32; 4], opacity: f32) {
+    let a = m[3];
+    let ia = F4::splat(1.0 - a * opacity);
+    *px = F4::load(m)
+        .min_num(F4::splat(a))
+        .mul(F4::splat(opacity))
+        .add(F4::load(px).mul(ia))
+        .to_array();
 }
 
 /// A merged pixel (premultiplied, 0..1) as it is composited: colour at most alpha, and in
@@ -3196,6 +3200,39 @@ mod tests {
             }
         }
         assert_eq!(cases, 4 * 7 * 2 * 4);
+    }
+
+    /// The write of a merged pixel onto a float cell (four channels at once) gives the scalar
+    /// one's values bit for bit (`merged` and one channel at a time): colour at most alpha, then
+    /// `c opacity + px (1 - a opacity)`; a NaN colour channel counts as alpha there (`f32::min`),
+    /// so it does here on every target.
+    #[test]
+    fn cell_over_matches_the_scalar_write() {
+        let vals = [0.0f32, 0.1, 0.25, 0.5, 0.9, 1.0, 1.2, f32::NAN];
+        let mut n = 0;
+        for &a in &[0.05f32, 0.3, 0.5, 1.0] {
+            for &c0 in &vals {
+                for &c1 in &[0.0f32, 0.2, f32::NAN] {
+                    for &op in &[0.245f32, 1.0] {
+                        let m = [c0, c1, a * 0.5, a];
+                        let px = [0.1f32, 0.3, 0.2, 0.6];
+                        let mut got = px;
+                        cell_over(&mut got, &m, op);
+                        let (c, ma) = merged(m, false).unwrap();
+                        let ma = ma * op;
+                        let ia = 1.0 - ma;
+                        let mut want = px;
+                        for k in 0..3 {
+                            want[k] = c[k] * op + px[k] * ia;
+                        }
+                        want[3] = ma + px[3] * ia;
+                        assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{m:?} {op}");
+                        n += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(n, 4 * 8 * 3 * 2);
     }
 
     /// A box narrower than a cell on one axis: no cell's profile is large enough to divide by,
