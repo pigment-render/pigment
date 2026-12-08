@@ -19,10 +19,9 @@ pub mod profile;
 mod raster;
 mod render;
 pub mod rng;
-// Test and bench scenes only; never reachable from the WASM exports, so kept out of wasm32
-// builds. (Their trig did not cause rustc's wasm crash; it only made it more likely. See
+// Test and bench scenes only; never reachable from the WASM exports, so LTO drops them there.
+// (Kept out of wasm32 for a while in round 11, wrongly blamed for rustc's crash: see
 // docs/rustc-wasm-crash.md.)
-#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod scenes;
 #[allow(unsafe_code)]

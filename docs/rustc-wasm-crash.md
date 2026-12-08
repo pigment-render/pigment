@@ -58,6 +58,16 @@ let cols = u32x4_add(
 which handles poison. Do not reintroduce `i32x4_dot_i16x8` (or any `llvm.wasm.dot` caller) on
 values that LLVM might fold to constants until the toolchain carries the upstream fix.
 
+Guards:
+- `scripts/check-wasm-size.sh` fails if any `.rs` file under `crates/` calls `i32x4_dot_i16x8`.
+- `tests/x_adler.rs` checks `encode::adler32` against zlib's byte-at-a-time definition on all-0xFF
+  data, on lengths around the 2048-byte run and the 5552-byte block, and on random data. Built
+  for `wasm32-wasip1` with `+simd128` and run under Node's WASI, it passes with both the old (dot)
+  and the new (extmul) SIMD block. The WASM byte pins hash PNG output, which ends in the Adler-32
+  trailer.
+- `scenes` is compiled for wasm32 again. It was never the trigger, the shipped `.wasm` is
+  byte-identical with it, and `clippy --target wasm32 --all-targets` needs it.
+
 Summary (`cargo build` of `pigment-wasm`, wasm-release, `+simd128`; one attempt per fresh target
 folder, no retry; SIGSEGV builds out of all builds):
 
