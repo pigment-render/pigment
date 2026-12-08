@@ -330,12 +330,15 @@ impl Target<'_> {
             return;
         };
         let data = self.pm.data_mut();
+        let k255 = F4::splat(255.0);
+        // A pixel's levels over 255, as `v as f32 / 255.0` gives them (the same division).
+        let levels = |p: &[u8; 4]| F4::from_u8(p).div(k255).to_array();
         if f.is_empty() {
             // Onto transparent cells: `d` is 0, so each cell is its pixel's levels over 255
             // (`p + div255(0)`), and 0 where the pixel has no alpha.
             f.extend(data.as_chunks::<4>().0.iter().map(|p| match p[3] {
                 0 => [0.0; 4],
-                _ => p.map(|c| LEVELS[usize::from(c)]),
+                _ => levels(p),
             }));
             data.fill(0);
             return;
@@ -345,12 +348,11 @@ impl Target<'_> {
         // this op lose their extra precision here). Four channels at once in f32, where every
         // step is exact: `d (255 - sa) + 255` is a whole number under 2^16, and times 1/256
         // then floored it is the shift. A NaN cell counts as 0 (`max_num`), as the scalar
-        // clamp and cast did, on every target. An opaque pixel replaces the cell (`d (255 - 255) + 255`
-        // shifts to 0): its levels over 255, from a table. Four pixels with no alpha are skipped
-        // at once.
+        // clamp and cast did, on every target. An opaque pixel replaces the cell (`d (255 - 255) +
+        // 255` shifts to 0): its levels over 255. Four pixels with no alpha are skipped at once.
         // The alpha bytes of four RGBA pixels read little-endian.
         const ALPHAS: u128 = 0xff00_0000_ff00_0000_ff00_0000_ff00_0000;
-        let (k255, inv256, zero) = (F4::splat(255.0), F4::splat(1.0 / 256.0), F4::splat(0.0));
+        let (inv256, zero) = (F4::splat(1.0 / 256.0), F4::splat(0.0));
         for (os, ps) in f.chunks_mut(4).zip(data.chunks_mut(16)) {
             if let Ok(four) = <[u8; 16]>::try_from(&*ps)
                 && u128::from_le_bytes(four) & ALPHAS == 0
@@ -360,7 +362,7 @@ impl Target<'_> {
             for (o, p) in os.iter_mut().zip(ps.as_chunks_mut::<4>().0) {
                 match p[3] {
                     0 => continue,
-                    255 => *o = p.map(|c| LEVELS[usize::from(c)]),
+                    255 => *o = levels(p),
                     a => {
                         let ia = F4::splat(f32::from(255 - a));
                         let d = F4::load(o).mul(k255).nearest().max_num(zero).min(k255);
@@ -405,17 +407,6 @@ impl Target<'_> {
         pool.pixmap(b.width() / s, b.height() / s)
     }
 }
-
-/// Each 8-bit level over 255, as `v as f32 / 255.0` gives it.
-const LEVELS: [f32; 256] = {
-    let mut t = [0f32; 256];
-    let mut i = 0;
-    while i < 256 {
-        t[i] = i as f32 / 255.0;
-        i += 1;
-    }
-    t
-};
 
 /// A box of device pixels, `x0..x1` by `y0..y1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
