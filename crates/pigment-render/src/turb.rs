@@ -14,6 +14,7 @@ const PERLIN_N: f64 = 4096.0;
 /// `seed / 127773`); since `RAND_M` is `2^31 - 1`, folding the 46-bit product's high bits onto its
 /// low 31 gives the same value without a division (the test below checks every seed).
 fn random(seed: i32) -> i32 {
+    debug_assert!((1..RAND_M).contains(&seed), "seed {seed}");
     let x = RAND_A as u64 * seed as u64;
     let r = (x & RAND_M as u64) + (x >> 31);
     (if r >= RAND_M as u64 {
@@ -465,7 +466,8 @@ impl Turbulence {
     /// cell covers the whole groups of four inside it with its own coefficients. A group that
     /// several runs share is evaluated once, each lane with its own run's coefficients (picked
     /// lane by lane), and only its lanes inside `range` are written. The first octave adds to 0,
-    /// so what `out` held before is never read. One copy for both kinds of noise (`fractal`):
+    /// so what `out` held before never enters the arithmetic (a shared group's row is loaded only
+    /// to keep its lanes outside `range`). With no octaves the range is set to 0. One copy for both kinds of noise (`fractal`):
     /// turbulence's `abs` is the sign bit cleared, fractal noise keeps every bit.
     #[allow(clippy::too_many_arguments)]
     pub fn row_lanes(
@@ -485,11 +487,18 @@ impl Turbulence {
             return;
         }
         let octaves = xa.len().min(ya.len());
+        if octaves == 0 {
+            // No octaves: the sums are 0, as `row_sums` gives.
+            for &c in chans.iter().take(4) {
+                out[c][range.clone()].fill(0.0);
+            }
+            return;
+        }
         if cache.per.len() < 4 * octaves {
             cache.per.resize_with(4 * octaves, || None);
         }
         for &c in chans.iter().take(4) {
-            let c = c & 3;
+            debug_assert!(c < 4, "channel {c}");
             self.lanes(xa, ya, yj, range.clone(), c, &mut out[c], cache, fold);
         }
     }
@@ -591,9 +600,10 @@ impl Turbulence {
                 let s1 = starts
                     .get(k + 1)
                     .map_or(range.end, |&e| (e as usize).min(range.end));
-                // The run's coefficients. Made through `array::from_fn`: the same values made in
-                // place measured about 0.3 ms slower per nebula frame in WASM (V8), with the same
-                // group loop, so this form stays.
+                // The run's coefficients. Made through `array::from_fn`: with rustc 1.99.1, the
+                // same values made in place measured about 0.3 ms slower per nebula frame in WASM
+                // (V8), with the same group loop, so this form stays. Re-measure after a
+                // toolchain change.
                 let cf: [[V4; 4]; 1] = std::array::from_fn(|_| {
                     coefs(corners.get(k), (ry0, ry1, sy, inv)).map(V4::splat)
                 });
