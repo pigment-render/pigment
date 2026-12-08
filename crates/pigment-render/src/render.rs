@@ -3,7 +3,8 @@
 //! The canvas starts transparent; [`Image::rgba`] is premultiplied RGBA8. Device pixel (0, 0) is
 //! scene point (`view_x`, `view_y`). It draws fills, strokes, groups (with masks, colour matrix
 //! and blur), externals, noise layers and grain (`crate::effects`). In [`Quality::Fast`], blurred
-//! content is computed on a coarse grid (`crate::fast`).
+//! content is computed on a coarse grid (`crate::fast`); [`Quality::Turbo`] draws as Fast, with
+//! noise layers on the coarse frame's cells too (`crate::coarse`).
 //!
 //! # Groups
 //!
@@ -50,11 +51,16 @@ use crate::profile::{self, Stage};
 use crate::{coarse, draw, effects, fast};
 
 /// How hard to work. `Exact` is the reference; `Fast` may compute blurred content on a coarser
-/// grid but must still meet the fidelity bar. Geometry is drawn the same in both.
+/// grid but must still meet the fidelity bar. Geometry is drawn the same in all three.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Quality {
     Fast,
     Exact,
+    /// Opt in (Task 11 round 4): `Fast`, plus noise layers (the nebula's gas) on the coarse
+    /// frame's cells (`crate::coarse`). Not held to "wherever Fast meets the bar, Turbo does
+    /// too": the caller's own parity checks against resvg guard it. Draws Fast's bytes for a
+    /// scene with nothing more to put on the cells.
+    Turbo,
 }
 
 /// Host drawn pixels for one External slot: premultiplied RGBA8, exactly bounds sized.
@@ -240,7 +246,10 @@ pub(crate) fn draw_full(
 
 /// What every op needs besides its target.
 pub(crate) struct Ctx<'a, 'e> {
+    /// `Fast` or `Exact`: Turbo draws as Fast, with `turbo` set.
     pub(crate) quality: Quality,
+    /// Turbo: noise layers may go to the coarse frame's cells (`crate::coarse`).
+    pub(crate) turbo: bool,
     externals: &'a [External<'e>],
     /// The output canvas size.
     pub(crate) width: u32,
@@ -261,8 +270,10 @@ impl<'a, 'e> Ctx<'a, 'e> {
         height: u32,
         anchor: (f32, f32),
     ) -> Self {
+        let turbo = quality == Quality::Turbo;
         Ctx {
-            quality,
+            quality: if turbo { Quality::Fast } else { quality },
+            turbo,
             externals,
             width,
             height,

@@ -69,7 +69,8 @@ pub(crate) fn noise_layers(
         return Ok(());
     };
     let max_blur = opts.layers.iter().map(|l| l.blur).fold(0.0f32, f32::max);
-    // Fast runs as Exact on a box too narrow for its grids (see `fast::too_narrow`).
+    // Fast runs as Exact on a box too narrow for its grids (see `fast::too_narrow`). (`ctx.quality`
+    // is never Turbo: Turbo draws as Fast, `Ctx::turbo`.)
     let quality = match ctx.quality {
         Quality::Fast if fast::too_narrow(opts, b) => Quality::Exact,
         q => q,
@@ -83,7 +84,7 @@ pub(crate) fn noise_layers(
                 .saturating_mul(h)
                 .saturating_mul(4 * (4 + opts.sources.len()))
                 .saturating_add(layer::blur_scratch_bytes(w, h, max_blur)),
-            Quality::Fast => fast::noise_layers_bytes(opts, w, h),
+            Quality::Fast | Quality::Turbo => fast::noise_layers_bytes(opts, w, h),
         }
     };
     // Too big for the budget: cut to the canvas plus the blur's reach, as groups are.
@@ -115,7 +116,9 @@ pub(crate) fn noise_layers(
     }
     match quality {
         Quality::Exact => exact_noise_layers(opts, shape, b, opacity, tgt, user, ctx, pool),
-        Quality::Fast => fast::noise_layers(opts, shape, b, opacity, tgt, user, ctx, pool),
+        Quality::Fast | Quality::Turbo => {
+            fast::noise_layers(opts, shape, b, opacity, tgt, user, ctx, pool)
+        }
     }
 }
 

@@ -9,8 +9,10 @@
 //!   ([`smooth`]): fills of the whole canvas (solid, or a gradient whose stops bend gently),
 //!   gradient fills that fade to transparent before the shape's edge, blurred groups that Fast
 //!   already computes on a grid with a blur of at least [`MIN_SIGMA`], and groups (masks
-//!   included) made only of those. Noise layers are never on the cells (see `noise_on_cells`).
-//!   The limits come from a measured sweep against resvg (`tests/coarse_rule.rs`). A blurred group or noise layers whose region cuts
+//!   included) made only of those. In Fast, noise layers are never on the cells; in
+//!   [`Quality::Turbo`] (opt in, round 4) they are, when every layer is on Fast's grid (see
+//!   `noise_on_cells`). The limits come from a measured sweep against resvg
+//!   (`tests/coarse_rule.rs`). A blurred group or noise layers whose region cuts
 //!   visible content is not smooth: resvg's falloff at the cut is a hard edge (round 2 measured
 //!   three effects cases below the bar when it went to the grid), so it keeps today's
 //!   full-resolution strips by staying off the grid.
@@ -172,15 +174,23 @@ pub struct Plan {
 
 /// The plan Fast makes for `cmds`, or `None` when it draws it as today.
 pub fn describe(cmds: &[u8]) -> Result<Option<Plan>, Error> {
+    describe_for(cmds, Quality::Fast)
+}
+
+/// The plan `quality` makes for `cmds`, or `None` when it draws it as today (always for Exact).
+pub fn describe_for(cmds: &[u8], quality: Quality) -> Result<Option<Plan>, Error> {
     let scene = decode(cmds)?;
     let ctx = Ctx::new(
-        Quality::Fast,
+        quality,
         &[],
         scene.width,
         scene.height,
         (-scene.view_x, -scene.view_y),
     );
     let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
+    if ctx.quality != Quality::Fast {
+        return Ok(None);
+    }
     Ok(plan(&scene.ops, user, &ctx))
 }
 
@@ -238,7 +248,7 @@ pub(crate) fn frame(
     let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
     let m = mode();
     let setup = profile::span(Stage::Setup);
-    let plan = (quality == Quality::Fast && m != Mode::Off)
+    let plan = (ctx.quality == Quality::Fast && m != Mode::Off)
         .then(|| planned(&scene.ops, user, &ctx))
         .flatten();
     drop(setup);
@@ -837,7 +847,7 @@ pub(crate) fn smooth(op: &Op, user: ts::Transform, ctx: &Ctx) -> bool {
             if opts.color_space != ColorSpace::Srgb {
                 return false;
             }
-            let all_grid = noise_on_cells()
+            let all_grid = noise_on_cells(ctx)
                 && opts
                     .layers
                     .iter()
@@ -865,14 +875,16 @@ fn admits(sigma: f32) -> bool {
     sigma >= min
 }
 
-/// Whether noise layers go to the cells: never, unless measuring. Over the sweep in
-/// `tests/coarse_rule.rs` on float cells (eight colour matrices, gains 2 to 20, cuts, opacities,
-/// base frequencies 0.003 to 0.04, one or two sources, one or four layers, blurs 2 to 24) no blur
-/// limit kept the cells within the bar wherever today's path meets it: a two-channel gain-2
-/// layer at blur 16 read 94.990% within 2 against today's 95.026%, and gain 4 (the nebula's)
-/// failed up to blur 5.
-fn noise_on_cells() -> bool {
-    mode().measuring()
+/// Whether noise layers go to the cells: in Fast never (unless measuring), in Turbo always
+/// (when every layer is on Fast's grid and the region leaves no hard edge, as checked by the
+/// caller). Over the sweep in `tests/coarse_rule.rs` on float cells (eight colour matrices,
+/// gains 2 to 20, cuts, opacities, base frequencies 0.003 to 0.04, one or two sources, one or
+/// four layers, blurs 2 to 24) no blur limit kept the cells within the bar wherever today's path
+/// meets it: a two-channel gain-2 layer at blur 16 read 94.990% within 2 against today's
+/// 95.026%, and gain 4 (the nebula's) failed up to blur 5. Turbo takes that loss on purpose
+/// (owner decision, Task 11 round 4); its guard is the caller's parity checks against resvg.
+fn noise_on_cells(ctx: &Ctx) -> bool {
+    ctx.turbo || mode().measuring()
 }
 
 /// A blurred group's region cuts nothing the grid cannot place. Fast cuts strips at full
