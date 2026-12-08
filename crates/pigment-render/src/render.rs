@@ -309,8 +309,9 @@ pub(crate) struct Target<'p> {
     /// canvas proper. `pm` is then scratch for the 8-bit writers (tiny-skia fills, layer
     /// composites), flushed onto the cells before any float write and at the end (see `flush`).
     /// Only layers merged straight onto the cells stay unrounded; what goes through the scratch
-    /// is 8-bit, as on today's canvas.
-    pub(crate) float: Option<&'p mut [[f32; 4]]>,
+    /// is 8-bit, as on today's canvas. Empty until the first flush: cells nothing has written
+    /// are transparent, and the first flush makes them from `pm` without zeroing them first.
+    pub(crate) float: Option<&'p mut Vec<[f32; 4]>>,
 }
 
 impl Target<'_> {
@@ -328,36 +329,57 @@ impl Target<'_> {
         let Some(f) = self.float.as_deref_mut() else {
             return;
         };
+        let data = self.pm.data_mut();
+        let k255 = F4::splat(255.0);
+        // A pixel's levels over 255, as `v as f32 / 255.0` gives them (the same division).
+        let levels = |p: &[u8; 4]| F4::from_u8(p).div(k255).to_array();
+        if f.is_empty() {
+            // Onto transparent cells: `d` is 0, so each cell is its pixel's levels over 255
+            // (`p + div255(0)`), and 0 where the pixel has no alpha.
+            f.extend(data.as_chunks::<4>().0.iter().map(|p| match p[3] {
+                0 => [0.0; 4],
+                _ => levels(p),
+            }));
+            data.fill(0);
+            return;
+        }
         // tiny-skia's lowp source-over, which resvg's canvas uses: `s + div255(d * (255 - sa))`,
         // `div255(v) = (v + 255) >> 8`. `d` is the cell rounded to 8 bits (merged layers under
         // this op lose their extra precision here). Four channels at once in f32, where every
         // step is exact: `d (255 - sa) + 255` is a whole number under 2^16, and times 1/256
         // then floored it is the shift. A NaN cell counts as 0 (`max_num`), as the scalar
-        // clamp and cast did, on every target. An opaque pixel replaces the cell (`d (255 - 255) + 255`
-        // shifts to 0): its levels over 255, from a table. Four pixels with no alpha are skipped
-        // at once.
+        // clamp and cast did, on every target. An opaque pixel replaces the cell (`d (255 - 255) +
+        // 255` shifts to 0): its levels over 255. Sixty-four pixels, then four, with no alpha are
+        // skipped at once.
         // The alpha bytes of four RGBA pixels read little-endian.
         const ALPHAS: u128 = 0xff00_0000_ff00_0000_ff00_0000_ff00_0000;
-        let (k255, inv256, zero) = (F4::splat(255.0), F4::splat(1.0 / 256.0), F4::splat(0.0));
-        let data = self.pm.data_mut();
-        for (os, ps) in f.chunks_mut(4).zip(data.chunks_mut(16)) {
-            if let Ok(four) = <[u8; 16]>::try_from(&*ps)
-                && u128::from_le_bytes(four) & ALPHAS == 0
-            {
+        let (inv256, zero) = (F4::splat(1.0 / 256.0), F4::splat(0.0));
+        for (os, ps) in f.chunks_mut(64).zip(data.chunks_mut(256)) {
+            // Sixty-four pixels at once first (a scratch with nothing on it is the common case).
+            let (p16, tail) = ps.as_chunks::<16>();
+            let alpha = p16.iter().fold(0, |a, c| a | u128::from_le_bytes(*c)) & ALPHAS;
+            if alpha == 0 && tail.iter().all(|&b| b == 0) {
                 continue;
             }
-            for (o, p) in os.iter_mut().zip(ps.as_chunks_mut::<4>().0) {
-                match p[3] {
-                    0 => continue,
-                    255 => *o = p.map(|c| LEVELS[usize::from(c)]),
-                    a => {
-                        let ia = F4::splat(f32::from(255 - a));
-                        let d = F4::load(o).mul(k255).nearest().max_num(zero).min(k255);
-                        let shifted = d.mul(ia).add(k255).mul(inv256).floor();
-                        *o = F4::from_u8(p).add(shifted).min(k255).div(k255).to_array();
-                    }
+            for (os, ps) in os.chunks_mut(4).zip(ps.chunks_mut(16)) {
+                if let Ok(four) = <[u8; 16]>::try_from(&*ps)
+                    && u128::from_le_bytes(four) & ALPHAS == 0
+                {
+                    continue;
                 }
-                *p = [0; 4];
+                for (o, p) in os.iter_mut().zip(ps.as_chunks_mut::<4>().0) {
+                    match p[3] {
+                        0 => continue,
+                        255 => *o = levels(p),
+                        a => {
+                            let ia = F4::splat(f32::from(255 - a));
+                            let d = F4::load(o).mul(k255).nearest().max_num(zero).min(k255);
+                            let shifted = d.mul(ia).add(k255).mul(inv256).floor();
+                            *o = F4::from_u8(p).add(shifted).min(k255).div(k255).to_array();
+                        }
+                    }
+                    *p = [0; 4];
+                }
             }
         }
     }
@@ -394,17 +416,6 @@ impl Target<'_> {
         pool.pixmap(b.width() / s, b.height() / s)
     }
 }
-
-/// Each 8-bit level over 255, as `v as f32 / 255.0` gives it.
-const LEVELS: [f32; 256] = {
-    let mut t = [0f32; 256];
-    let mut i = 0;
-    while i < 256 {
-        t[i] = i as f32 / 255.0;
-        i += 1;
-    }
-    t
-};
 
 /// A box of device pixels, `x0..x1` by `y0..y1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -868,7 +879,7 @@ mod tests {
     /// `Target::flush` gives the reference's cells and clears the scratch, over every 8-bit alpha
     /// and colour level on top of cells holding exact levels, half levels (the ties), values
     /// between them, values outside 0..1, and NaN (taken as 0, as the reference's clamp and cast
-    /// do, on every target).
+    /// do, on every target), and over a long run of empty pixels and a short tail.
     #[test]
     fn flush_matches_the_per_channel_reference() {
         let mut cells = Vec::new();
@@ -898,6 +909,11 @@ mod tests {
                 }
             }
         }
+        // A run with no alpha (skipped many pixels at a time), then a short tail with some.
+        for i in 0..205 {
+            cells.push([0.3, 0.2, 0.1, 0.5]);
+            scratch.extend_from_slice(if i < 200 { &[0; 4] } else { &[10, 20, 30, 40] });
+        }
         let (w, h) = (cells.len() as u32, 1);
         let mut want = cells.clone();
         let mut want_pm = scratch.clone();
@@ -914,6 +930,45 @@ mod tests {
         assert!(t.pm.data_mut().iter().all(|&b| b == 0));
         for (k, (g, w)) in got.iter().zip(&want).enumerate() {
             assert_eq!(g.map(f32::to_bits), w.map(f32::to_bits), "cell {k}");
+        }
+    }
+
+    /// Cells nothing has written yet (an empty `Vec`): the flush fills them with what it gives
+    /// on cells holding 0, bit for bit, over every 8-bit alpha and colour level, and clears the
+    /// scratch. Holds with no 8-bit content too (transparent cells).
+    #[test]
+    fn flush_onto_fresh_cells_matches_zeroed_cells() {
+        let mut scratch = Vec::new();
+        for a in 0..=255u8 {
+            for c in [0u8, 1, 37, 128, 254, 255] {
+                let c = c.min(a);
+                scratch.extend_from_slice(&[c, c / 2, a - c / 3, a]);
+            }
+        }
+        // A run of empty pixels (skipped four at a time) and an odd tail.
+        scratch.extend_from_slice(&[0; 4 * 9]);
+        scratch.extend_from_slice(&[9, 9, 9, 9]);
+        let n = scratch.len() / 4;
+        for pm in [scratch.clone(), vec![0; scratch.len()]] {
+            let run = |cells: Vec<[f32; 4]>| {
+                let (mut cells, mut pm) = (cells, pm.clone());
+                let mut t = Target {
+                    pm: ts::PixmapMut::from_bytes(&mut pm, n as u32, 1).unwrap(),
+                    ox: 0,
+                    oy: 0,
+                    scale: 2,
+                    float: Some(&mut cells),
+                };
+                t.flush();
+                assert!(t.pm.data_mut().iter().all(|&b| b == 0));
+                cells
+            };
+            let want = run(vec![[0.0; 4]; n]);
+            let got = run(Vec::new());
+            assert_eq!(got.len(), n);
+            for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.map(f32::to_bits), w.map(f32::to_bits), "cell {k}");
+            }
         }
     }
 }

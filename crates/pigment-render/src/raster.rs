@@ -1529,6 +1529,116 @@ mod tests {
         (drawn, px, ch, max)
     }
 
+    /// usvg's outline built with the reference arc code (`arc::tests::reference`, the kurbo port
+    /// before round 10): the start point and the segments' points, untransformed.
+    fn reference_outline(cx: f32, cy: f32, rx: f32, ry: f32) -> (Point, Vec<Seg>) {
+        let start = Point::from_xy(cx + rx, cy);
+        let mut segs = Vec::new();
+        let mut last = start;
+        for (x, y) in [(cx, cy + ry), (cx - rx, cy), (cx, cy - ry), (cx + rx, cy)] {
+            let curved = crate::arc::tests::reference::to_cubics(
+                (f64::from(last.x), f64::from(last.y)),
+                (f64::from(x), f64::from(y)),
+                (f64::from(rx), f64::from(ry)),
+                0.0,
+                false,
+                true,
+                0.1,
+                |p1, p2, p| {
+                    let pt = |q: (f64, f64)| Point::from_xy(q.0 as f32, q.1 as f32);
+                    segs.push(Seg::Cubic(pt(p1), pt(p2), pt(p)));
+                },
+            );
+            if !curved {
+                segs.push(Seg::Line(Point::from_xy(x, y)));
+            }
+            // An arc of non-finite numbers can make no cubics: the last point stays.
+            if let Some(&(Seg::Line(p) | Seg::Cubic(_, _, p))) = segs.last() {
+                last = p;
+            }
+        }
+        (start, segs)
+    }
+
+    /// Points as bits, so NaN and signed zeros compare too.
+    fn point_bits(start: Point, segs: &[Seg]) -> Vec<(u32, u32)> {
+        let mut v = vec![(start.x.to_bits(), start.y.to_bits())];
+        for s in segs {
+            match *s {
+                Seg::Line(p) => v.push((p.x.to_bits(), p.y.to_bits())),
+                Seg::Cubic(a, b, c) => {
+                    v.extend([a, b, c].map(|p| (p.x.to_bits(), p.y.to_bits())));
+                }
+            }
+        }
+        v
+    }
+
+    /// The outlines `Outline::ellipse` and `draw::ellipse` build equal the reference arc code's,
+    /// bit for bit: random small and large ellipses under every transform kind, and odd centres
+    /// and radii (zero, subnormal, huge; infinite and NaN for `draw::ellipse` only, as the
+    /// decoder rejects them).
+    #[test]
+    fn outlines_match_the_reference_arcs() {
+        let mut rng = Rng::new(12.0);
+        // Huge radii are left out: they make millions of cubics (kurbo's error bound).
+        let odd = [0.0, -0.0, 1e-40, 1e-3, 1e5, f32::INFINITY, f32::NAN];
+        let (mut raster, mut paths) = (0, 0);
+        for i in 0..20_000u32 {
+            let mut c = random_case(
+                &mut rng,
+                300.0,
+                200.0,
+                [6.0, 63.0, 400.0][i as usize % 3],
+                i % 5,
+            );
+            if i % 7 == 0 {
+                let mut pick = || odd[(rng.next() * odd.len() as f64) as usize];
+                match i % 4 {
+                    0 => c.cx = pick(),
+                    1 => c.cy = pick(),
+                    2 => c.rx = pick(),
+                    _ => (c.rx, c.ry) = (pick(), pick()),
+                }
+            }
+            let (start, segs) = reference_outline(c.cx, c.cy, c.rx, c.ry);
+            let mut pb = ts::PathBuilder::new();
+            crate::draw::ellipse(&mut pb, c.cx, c.cy, c.rx, c.ry);
+            if let Some(path) = pb.finish() {
+                let got: Vec<(u32, u32)> = path
+                    .points()
+                    .iter()
+                    .map(|p| (p.x.to_bits(), p.y.to_bits()))
+                    .collect();
+                assert_eq!(got, point_bits(start, &segs), "draw::ellipse {i}");
+                paths += 1;
+            }
+            // `draw::fill`'s guard; the decoder lets only finite numbers through.
+            let finite = [c.cx, c.cy, c.rx, c.ry].iter().all(|v| v.is_finite());
+            if !(c.rx > 0.0 && c.ry > 0.0 && finite) {
+                continue;
+            }
+            if let Some(o) = Outline::ellipse(c.cx, c.cy, c.rx, c.ry, c.ts, 300, 200) {
+                let mut want = Outline {
+                    start,
+                    segs: [Seg::Line(start); MAX_SEGS],
+                    n_segs: segs.len(),
+                    ir: (0, 0, 0, 0),
+                    area: 0.0,
+                };
+                want.segs[..segs.len()].copy_from_slice(&segs);
+                want.map(c.ts);
+                assert_eq!(
+                    point_bits(o.start, &o.segs[..o.n_segs]),
+                    point_bits(want.start, &want.segs[..want.n_segs]),
+                    "Outline::ellipse {i}"
+                );
+                raster += 1;
+            }
+        }
+        assert!(raster > 5_000 && paths > 15_000, "{raster} {paths}");
+    }
+
     /// The micro-rasteriser draws tiny-skia's bytes: thousands of random small ellipses (radii
     /// 0.3 to the size limit, sub-pixel centres, opacities including opaque, identity,
     /// translate, scale, non-uniform scale, and rotation with skew) on random backgrounds.

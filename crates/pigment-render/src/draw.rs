@@ -31,6 +31,8 @@ pub(crate) fn fill(
     opts: &DrawOpts,
     base: ts::Transform,
 ) {
+    // Opened before the outline is built, so building it counts toward the draw's stage.
+    let p = profile::span_top(|| Stage::Fill);
     let Some(ts) = full_transform(opts, base) else {
         return;
     };
@@ -43,7 +45,7 @@ pub(crate) fn fill(
     {
         // A small ellipse with a solid or simple radial paint: tiny-skia's bytes without its
         // general pipeline (`crate::raster`).
-        let _p = profile::span_top(|| area_stage(o.area));
+        profile::retag(&p, || area_stage(o.area));
         raster::fill(canvas, &o, &paint);
         return;
     }
@@ -55,7 +57,6 @@ pub(crate) fn fill(
     {
         // A radial gradient over the whole canvas (the nebula's sky): tiny-skia's bytes, the
         // colour straight per pixel (`crate::raster::fill_cover`).
-        let _p = profile::span_top(|| Stage::Fill);
         raster::fill_cover(canvas, &g);
         return;
     }
@@ -65,7 +66,7 @@ pub(crate) fn fill(
     let Some(paint) = ts_paint(paint, opts.opacity) else {
         return;
     };
-    let _p = profile::span_top(|| path_stage(&path, ts));
+    profile::retag(&p, || path_stage(&path, ts));
     canvas.fill_path(&path, &paint, fill_rule(shape), ts, None);
 }
 
@@ -119,6 +120,7 @@ pub(crate) fn stroke(
     opts: &DrawOpts,
     base: ts::Transform,
 ) {
+    let p = profile::span_top(|| Stage::Fill);
     let Some(ts) = full_transform(opts, base) else {
         return;
     };
@@ -131,7 +133,7 @@ pub(crate) fn stroke(
     let Some(paint) = ts_paint(paint, opts.opacity) else {
         return;
     };
-    let _p = profile::span_top(|| path_stage(&path, ts));
+    profile::retag(&p, || path_stage(&path, ts));
     canvas.stroke_path(&path, &paint, &stroke, ts, None);
 }
 
