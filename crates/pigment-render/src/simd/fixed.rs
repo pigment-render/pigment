@@ -23,6 +23,18 @@ pub(crate) fn over(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+/// Each premultiplied RGBA8 pixel's colour channels taken down to at most its alpha.
+pub(crate) fn clamp_to_alpha(rgba: &mut [u8]) {
+    let n = rgba.len() & !3;
+    let done = imp::clamp_bulk(&mut rgba[..n]);
+    for p in rgba[done..n].as_chunks_mut::<4>().0 {
+        let a = p[3];
+        p[0] = p[0].min(a);
+        p[1] = p[1].min(a);
+        p[2] = p[2].min(a);
+    }
+}
+
 /// `round(v / 255)` for `v` at most 255 * 255.
 #[inline(always)]
 fn div255(v: u16) -> u8 {
@@ -65,12 +77,33 @@ mod imp {
         }
         d16.len().min(s16.len()) * 16
     }
+
+    /// Four pixels at a time. Returns how many bytes it did.
+    pub(super) fn clamp_bulk(rgba: &mut [u8]) -> usize {
+        let (p16, _) = rgba.as_chunks_mut::<16>();
+        let alpha = i8x16(3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
+        for p in p16.iter_mut() {
+            // SAFETY: `p` is 16 bytes; wasm loads and stores need no alignment.
+            unsafe {
+                let v = v128_load(p.as_ptr() as *const v128);
+                // The alpha lane's own minimum is itself.
+                let o = u8x16_min(v, i8x16_swizzle(v, alpha));
+                v128_store(p.as_mut_ptr() as *mut v128, o);
+            }
+        }
+        p16.len() * 16
+    }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 mod imp {
     /// Nothing in bulk: the caller's loop does every pixel.
     pub(super) fn bulk(_dst: &mut [u8], _src: &[u8]) -> usize {
+        0
+    }
+
+    /// Nothing in bulk: the caller's loop does every pixel.
+    pub(super) fn clamp_bulk(_rgba: &mut [u8]) -> usize {
         0
     }
 }

@@ -583,8 +583,8 @@ pub(crate) struct Upsampler<'a> {
     hx: [(usize, Vec<F4>); 3],
     /// Cell rows sharpened along both axes, by row index modulo 2.
     hs: [(usize, Vec<F4>); 2],
-    /// The current output row interpolated along y, per cell.
-    v: Vec<F4>,
+    /// The current output row interpolated along y, per cell, times 1/4 and 3/4.
+    v: Vec<[F4; 2]>,
 }
 
 impl<'a> Upsampler<'a> {
@@ -604,7 +604,7 @@ impl<'a> Upsampler<'a> {
             width,
             hx: [row(), row(), row()],
             hs: [row(), row()],
-            v: vec![F4::splat(0.0); g.gw],
+            v: vec![[F4::splat(0.0); 2]; g.gw],
         }
     }
 
@@ -652,45 +652,40 @@ impl<'a> Upsampler<'a> {
         self.sharpen(kb);
         let (a, b) = (&self.hs[ka % 2].1, &self.hs[kb % 2].1);
         let (wa, wb) = (F4::splat(wa), F4::splat(wb));
-        for ((o, &p), &q) in self.v.iter_mut().zip(a).zip(b) {
-            *o = p.mul(wa).add(q.mul(wb));
-        }
         let (q1, q3) = (F4::splat(0.25), F4::splat(0.75));
+        // Each cell's row along y times 1/4 and 3/4: the two terms every pixel sums, made once.
+        for ((o, &p), &q) in self.v.iter_mut().zip(a).zip(b) {
+            let v = p.mul(wa).add(q.mul(wb));
+            *o = [v.mul(q1), v.mul(q3)];
+        }
         let v = &self.v;
-        let d0 = -self.ox;
-        let px = |x: usize| -> F4 {
-            let d = d0 + x as i64;
-            let k = (d >> 1) as usize;
-            if d & 1 == 0 {
-                v[k - 1].mul(q1).add(v[k].mul(q3))
-            } else {
-                v[k].mul(q3).add(v[k + 1].mul(q1))
-            }
-        };
+        // Pixel `d` device pixels past the grid's origin, in cell `k = d / 2`: `v[k - 1] / 4 +
+        // 3 v[k] / 4` when `d` is even, `3 v[k] / 4 + v[k + 1] / 4` when odd.
+        let even = |k: usize| v[k - 1][0].add(v[k][1]);
+        let odd = |k: usize| v[k][1].add(v[k + 1][0]);
+        let d0 = (-self.ox) as usize;
         let out = &mut out[..self.width * 4];
         let (o16, rest) = out.as_chunks_mut::<16>();
         for (i, o) in o16.iter_mut().enumerate() {
-            let x = i * 4;
-            *o = F4::pack4([px(x), px(x + 1), px(x + 2), px(x + 3)]);
+            let d = d0 + i * 4;
+            let k = d >> 1;
+            *o = F4::pack4(if d & 1 == 0 {
+                [even(k), odd(k), even(k + 1), odd(k + 1)]
+            } else {
+                [odd(k), even(k + 1), odd(k + 1), even(k + 2)]
+            });
         }
         let done = o16.len() * 4;
         for (i, o) in rest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let p = F4::pack4([px(done + i); 4]);
-            o.copy_from_slice(&p[..4]);
+            let d = d0 + done + i;
+            let k = d >> 1;
+            let p = if d & 1 == 0 { even(k) } else { odd(k) };
+            o.copy_from_slice(&F4::pack4([p; 4])[..4]);
         }
-        premultiplied(out);
-    }
-}
-
-/// Keep each pixel's colour at most its alpha. The sharpen overshoots at soft edges, and on a
-/// transparent canvas that can lift a colour above its alpha: not premultiplied RGBA, which the
-/// output image promises and the ops drawn after it assume.
-fn premultiplied(rgba: &mut [u8]) {
-    for p in rgba.as_chunks_mut::<4>().0 {
-        let a = p[3];
-        p[0] = p[0].min(a);
-        p[1] = p[1].min(a);
-        p[2] = p[2].min(a);
+        // Keep each pixel's colour at most its alpha. The sharpen overshoots at soft edges, and
+        // on a transparent canvas that can lift a colour above its alpha: not premultiplied
+        // RGBA, which the output image promises and the ops drawn after it assume.
+        crate::simd::fixed::clamp_to_alpha(out);
     }
 }
 
@@ -1254,6 +1249,77 @@ mod tests {
                     max <= 1 && off * 1000 <= got.len(),
                     "{w}x{h}: {off} off, max {max}"
                 );
+            }
+        }
+    }
+
+    /// Round 7's output row, kept as the reference the final pass must match bit for bit.
+    fn row_round7(cells: &[[f32; 4]], g: &Cells, width: usize, y: usize, out: &mut [u8]) {
+        let (c0, sa) = (F4::splat(1.0 + 2.0 * SHARPEN), F4::splat(SHARPEN));
+        let k255 = F4::splat(255.0);
+        let hx = |j: usize, i: usize| {
+            let at = |k: usize| F4::load(&cells[j * g.gw + k]).mul(k255);
+            let (c, l, r) = (at(i), at(i.saturating_sub(1)), at((i + 1).min(g.gw - 1)));
+            c.mul(c0).sub(l.add(r).mul(sa))
+        };
+        let hs = |j: usize, i: usize| {
+            let (u, d) = (j.saturating_sub(1), (j + 1).min(g.gh - 1));
+            hx(j, i).mul(c0).sub(hx(u, i).add(hx(d, i)).mul(sa))
+        };
+        let (ka, kb, wa, wb) = pair(y as i64 - i64::from(g.oy));
+        let (wa, wb) = (F4::splat(wa), F4::splat(wb));
+        let v: Vec<F4> = (0..g.gw)
+            .map(|i| hs(ka, i).mul(wa).add(hs(kb, i).mul(wb)))
+            .collect();
+        let (q1, q3) = (F4::splat(0.25), F4::splat(0.75));
+        let d0 = -i64::from(g.ox);
+        let px = |x: usize| -> F4 {
+            let d = d0 + x as i64;
+            let k = (d >> 1) as usize;
+            if d & 1 == 0 {
+                v[k - 1].mul(q1).add(v[k].mul(q3))
+            } else {
+                v[k].mul(q3).add(v[k + 1].mul(q1))
+            }
+        };
+        let out = &mut out[..width * 4];
+        for (x, o) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            o.copy_from_slice(&F4::pack4([px(x); 4])[..4]);
+        }
+        for p in out.as_chunks_mut::<4>().0 {
+            let a = p[3];
+            p[0] = p[0].min(a);
+            p[1] = p[1].min(a);
+            p[2] = p[2].min(a);
+        }
+    }
+
+    /// The final pass gives round 7's bytes: random cells (sharpen overshoot, saturation,
+    /// colour over alpha) and values out of range, both grid phases on each axis, widths that
+    /// are and are not a multiple of four pixels.
+    #[test]
+    fn final_pass_matches_round_7() {
+        for (w, h, anchor) in [
+            (37usize, 23usize, (0.0, 0.0)),
+            (64, 41, (-7.0, 3.0)),
+            (5, 3, (1.0, 1.0)),
+            (1, 2, (0.0, 1.0)),
+            (130, 9, (1.0, 0.0)),
+        ] {
+            let ctx = Ctx::new(Quality::Fast, &[], w as u32, h as u32, anchor);
+            let g = Cells::new(&ctx);
+            let fc: Vec<[f32; 4]> = noise(g.gw * g.gh * 4, 3 + w as u32)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p.map(|v| f32::from(v) / 200.0 - 0.1))
+                .collect();
+            let mut up = Upsampler::with(&fc, &g, w);
+            let (mut got, mut want) = (vec![0u8; w * 4], vec![0u8; w * 4]);
+            for y in 0..h {
+                up.row(y, &mut got);
+                row_round7(&fc, &g, w, y, &mut want);
+                assert_eq!(got, want, "{w}x{h} anchor {anchor:?} row {y}");
             }
         }
     }
