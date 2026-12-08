@@ -219,23 +219,23 @@ impl Phases {
             if a >= b {
                 continue;
             }
-            let mut m = a;
-            while m + 4 <= b {
-                let d = m - r.m0;
-                let g = |k: usize| F4::load(row[r.i[k] + d..][..4].as_array().unwrap());
-                let v = g(0)
+            // Four outputs at a time: tap `k` reads cells `i[k] + m - m0` on, four at a time,
+            // and the outputs are `pd` apart from `p + a pd`.
+            let n = (b - a) / 4 * 4;
+            let cells = |k: usize| row[r.i[k] + a - r.m0..][..n].as_chunks::<4>().0;
+            let mut dst = out[r.p + a * pd..].iter_mut().step_by(pd);
+            for (((c0, c1), c2), c3) in cells(0).iter().zip(cells(1)).zip(cells(2)).zip(cells(3)) {
+                let v = F4::load(c0)
                     .mul(r.w[0])
-                    .add(g(1).mul(r.w[1]))
-                    .add(g(2).mul(r.w[2]))
-                    .add(g(3).mul(r.w[3]))
-                    .to_array();
-                let x = r.p + m * pd;
-                for (l, v) in v.into_iter().enumerate() {
-                    out[x + l * pd] = v;
+                    .add(F4::load(c1).mul(r.w[1]))
+                    .add(F4::load(c2).mul(r.w[2]))
+                    .add(F4::load(c3).mul(r.w[3]));
+                // The lanes first: `zip` stops on them without taking a fifth output.
+                for (v, o) in v.to_array().into_iter().zip(&mut dst) {
+                    *o = v;
                 }
-                m += 4;
             }
-            for m in m..b {
+            for m in a + n..b {
                 one(m, out);
             }
         }
