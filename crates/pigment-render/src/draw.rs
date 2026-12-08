@@ -50,7 +50,7 @@ pub(crate) fn fill(
             canvas.height(),
             match paint {
                 raster::Paint::Solid(_) => raster::MAX_SOLID_SIDE,
-                raster::Paint::Radial(_) => raster::MAX_SIDE,
+                raster::Paint::Radial(_) => raster::MAX_RADIAL_SIDE,
             },
         )
     {
