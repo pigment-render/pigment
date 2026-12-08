@@ -22,8 +22,8 @@
 //!
 //! It applies only where tiny-skia takes its simple route: the shape's pixel box is inside the
 //! pixmap (no edge clipping), the pixmap is under 8192 pixels a side (no tiling), and with a
-//! gradient the box is at most [`MAX_SIDE`] pixels a side; a gradient must be a simple radial
-//! (focus on the centre, pad). Otherwise [`Outline::ellipse_within`] or [`Radial::new`] gives
+//! gradient the box is at most [`MAX_RADIAL_SIDE`] pixels a side; a gradient must be a simple
+//! radial (focus on the centre, pad). Otherwise [`Outline::ellipse_within`] or [`Radial::new`] gives
 //! `None` and the caller draws with tiny-skia.
 //!
 //! Adapted from tiny-skia 0.12.0 (`scan/path_aa.rs`, `scan/path.rs`, `edge.rs`,
@@ -70,6 +70,11 @@ pub(crate) const MAX_SIDE: u32 = 128;
 /// spans are blended in bulk ([`solid_span`]), so a large flat ellipse (the nebula's haze, 100
 /// to 260 pixels a side on its grid) is cheaper here than in tiny-skia's pipeline too.
 pub(crate) const MAX_SOLID_SIDE: u32 = MAX_PIXMAP;
+
+/// The largest pixel box side for a simple radial gradient. Full-coverage spans run four pixels
+/// at a time ([`Radial::over4`]), which keeps it ahead of tiny-skia's pipeline up to here
+/// (round 12: the nebula's core, 243 cells across on the coarse grid).
+pub(crate) const MAX_RADIAL_SIDE: u32 = 256;
 
 /// Boxes at most this wide accumulate every span as it comes ([`SuperBlitter`]).
 const HOLD_MIN: u32 = 32;
@@ -127,7 +132,8 @@ impl Outline {
     }
 
     /// [`Outline::ellipse`] with a pixel box of at most `max_side` a side: [`MAX_SIDE`] for any
-    /// paint, or the pixmap's size ([`MAX_SOLID_SIDE`]) for a solid colour.
+    /// paint, [`MAX_RADIAL_SIDE`] for a simple radial, or the pixmap's size
+    /// ([`MAX_SOLID_SIDE`]) for a solid colour.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ellipse_within(
         cx: f32,
@@ -411,7 +417,12 @@ pub(crate) fn covers(rect: ts::Rect, ts: ts::Transform, w: u32, h: u32) -> bool 
 /// lane per channel, in f32 on whole numbers. The same values as [`Radial::color`] and
 /// [`blend`]: `v as u16` of the positive `v` is its floor, and every product and sum of the
 /// integer steps (`(x + 255) >> 8` with `x` at most 255 * 255 + 255) is exact in f32.
-pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Radial) {
+///
+/// `under`: every pixel of `pm` holds this colour (premultiplied), as after an opaque solid fill
+/// that covers it. Each pixel is then written without being read: the same bytes as filling
+/// `pm` with `under` first. In the four-pixel path the source-over term `div255(d (255 - a))`
+/// of the constant `d` comes from a table by `a`, made with the same steps.
+pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Radial, under: Option<[u8; 4]>) {
     let w = pm.width() as usize;
     let m = &g.ts;
     let (zero, one) = (F4::splat(0.0), F4::splat(1.0));
@@ -421,6 +432,14 @@ pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Radial) {
     let (fa, ba) = (F4::splat(g.f[0][3]), F4::splat(g.b[0][3]));
     // `round_f32_to_u16`, as whole numbers in f32.
     let level = |v: F4| v.max(zero).min(one).mul(k255).add(half).floor();
+    // `div255(d (255 - a))` of `under` for every whole `a`, as the loop computes it per pixel.
+    let over_under: Option<[[f32; 4]; 256]> = under.filter(|_| g.len == 1).map(|u| {
+        let d = F4::from_u8(&u);
+        std::array::from_fn(|a| {
+            let d = d.mul(F4::splat(255.0 - a as f32));
+            d.add(k255).mul(inv256).floor().to_array()
+        })
+    });
     for (y, row) in pm.data_mut().chunks_exact_mut(w * 4).enumerate() {
         let fy = y as f32 + 0.5;
         let (row_x, row_y) = (F4::splat(fy * m.kx + m.tx), F4::splat(fy * m.sy + m.ty));
@@ -451,6 +470,10 @@ pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Radial) {
                             .floor();
                     }
                     // `source_over_rgba`: `c + div255(d (255 - a))`.
+                    if let Some(t) = &over_under {
+                        // `a` is a whole number in 0..=255.
+                        return c.add(F4::load(&t[a as usize & 255]));
+                    }
                     let d = F4::from_u8(&px[j]).mul(F4::splat(255.0 - a));
                     c.add(d.add(k255).mul(inv256).floor())
                 });
@@ -459,12 +482,18 @@ pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Radial) {
         } else {
             for (i, q) in quads.iter_mut().enumerate() {
                 for (j, p) in q.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    if let Some(u) = under {
+                        *p = u;
+                    }
                     blend(p, g.color((i * 4 + j) as f32 + 0.5, fy), false, 255);
                 }
             }
         }
         let done = quads.len() * 4;
         for (j, p) in rest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if let Some(u) = under {
+                *p = u;
+            }
             blend(p, g.color((done + j) as f32 + 0.5, fy), false, 255);
         }
     }
@@ -1211,6 +1240,52 @@ impl Radial {
         Some(g)
     }
 
+    /// Four pixels at full coverage, device pixels `x0` to `x0 + 3` on the row whose centre is
+    /// `y`: `blend(p, self.color(x, y), false, 255)` for each, with the radius of all four in
+    /// one vector. The same steps as `color` and `blend` in f32 on whole numbers (as
+    /// [`fill_cover`]): `x0 + 1.5` is `(x0 + 1) + 0.5` exactly for a pixel index.
+    fn over4(&self, q: &mut [[u8; 4]; 4], x0: f32, y: f32) {
+        let m = &self.ts;
+        let (zero, one) = (F4::splat(0.0), F4::splat(1.0));
+        let (k255, half, inv256) = (F4::splat(255.0), F4::splat(0.5), F4::splat(1.0 / 256.0));
+        let xs = F4::load(&[x0 + 0.5, x0 + 1.5, x0 + 2.5, x0 + 3.5]);
+        let nx = xs.mul(F4::splat(m.sx)).add(F4::splat(y * m.kx + m.tx));
+        let ny = xs.mul(F4::splat(m.ky)).add(F4::splat(y * m.sy + m.ty));
+        let mut t = nx.mul(nx).add(ny.mul(ny)).sqrt();
+        if self.pad {
+            t = t.max(zero).min(one);
+        }
+        for (p, t) in q.iter_mut().zip(t.to_array()) {
+            let mut idx = 0;
+            for &tt in &self.t[1..self.len] {
+                idx += usize::from(t >= tt);
+            }
+            let mut c = F4::splat(t)
+                .mul(F4::load(&self.f[idx]))
+                .add(F4::load(&self.b[idx]))
+                .max(zero)
+                .min(one)
+                .mul(k255)
+                .add(half)
+                .floor();
+            let a = c.to_array()[3];
+            if self.premul {
+                // `div255(c a)` on the colour; alpha's own lane `(256 a + 255) >> 8`.
+                c = c
+                    .mul(F4::load(&[a, a, a, 256.0]))
+                    .add(k255)
+                    .mul(inv256)
+                    .floor();
+            }
+            // `source_over_rgba`: `c + div255(d (255 - a))`.
+            let d = F4::from_u8(p).mul(F4::splat(255.0 - a));
+            *p = c
+                .add(d.add(k255).mul(inv256).floor())
+                .to_array()
+                .map(|v| v as u8);
+        }
+    }
+
     /// The premultiplied colour (0..255 in 16-bit lanes) at device point (`x`, `y`), a pixel
     /// centre.
     fn color(&self, x: f32, y: f32) -> [u16; 4] {
@@ -1445,14 +1520,26 @@ impl SuperBlitter<'_, '_> {
                         }
                     }
                     Src::Radial(g) => {
-                        self.runs[l..r].fill(255);
                         let y = row as f32 + 0.5;
-                        let runs = &mut self.runs[lo..hi];
-                        for (i, (p, a)) in px[lo..hi].iter_mut().zip(runs).enumerate() {
-                            if *a != 0 {
-                                let x = (self.left as usize + lo + i) as f32 + 0.5;
-                                blend(p, g.color(x, y), false, *a);
-                                *a = 0;
+                        let left = self.left as usize;
+                        // `l..r` at full coverage, four pixels at a time (`Radial::over4`); the
+                        // last few, and `lo..l` and `r..hi`, pixel by pixel. The runs of `l..r`
+                        // were never added to, so they stay 0.
+                        let (quads, tail) = px[l..r].as_chunks_mut::<4>();
+                        for (k, q) in quads.iter_mut().enumerate() {
+                            g.over4(q, (left + l + k * 4) as f32, y);
+                        }
+                        let t0 = r - tail.len();
+                        for (k, p) in (t0..).zip(tail) {
+                            let x = (left + k) as f32 + 0.5;
+                            blend(p, g.color(x, y), false, 255);
+                        }
+                        for k in (lo..l).chain(r..hi) {
+                            let a = self.runs[k];
+                            if a != 0 {
+                                let x = (left + k) as f32 + 0.5;
+                                blend(&mut px[k], g.color(x, y), false, a);
+                                self.runs[k] = 0;
                             }
                         }
                     }
@@ -1598,6 +1685,8 @@ mod tests {
             1 => ts::Transform::from_translate(tx, ty),
             2 => ts::Transform::from_row(s1, 0.0, 0.0, s1, tx, ty),
             3 => ts::Transform::from_row(s1, 0.0, 0.0, s2, tx, ty),
+            // A mirror (negative determinant).
+            5 => ts::Transform::from_row(-s1, 0.0, 0.0, s2, tx, ty),
             _ => ts::Transform::from_row(
                 s1 * a.cos(),
                 s1 * a.sin(),
@@ -1642,10 +1731,12 @@ mod tests {
         // Room for the largest ellipses, scaled by up to 2.
         let side = (max_r * 5.0).max(96.0) as u32;
         let (w, h) = (side, side - 16);
+        // Radial gradients also meet a mirror (`random_case`'s kind 5).
+        let kinds = if gradient { 6 } else { 5 };
         let mut rng = Rng::new(seed);
         let (mut drawn, mut px, mut ch, mut max) = (0, 0, 0, 0u8);
         for i in 0..count {
-            let c = random_case(&mut rng, w as f32, h as f32, max_r, i as u32 % 5);
+            let c = random_case(&mut rng, w as f32, h as f32, max_r, i as u32 % kinds);
             let bg = background(w, h, &mut rng);
             let (shader, mine) = if gradient {
                 let (shader, g) = random_radial(&mut rng, &c);
@@ -1653,7 +1744,11 @@ mod tests {
             } else {
                 (ts::Shader::SolidColor(c.color), Paint::Solid(c.color))
             };
-            let max_side = if gradient { MAX_SIDE } else { MAX_SOLID_SIDE };
+            let max_side = if gradient {
+                MAX_RADIAL_SIDE
+            } else {
+                MAX_SOLID_SIDE
+            };
             let Some(o) = Outline::ellipse_within(c.cx, c.cy, c.rx, c.ry, c.ts, w, h, max_side)
             else {
                 continue;
@@ -1835,7 +1930,7 @@ mod tests {
     /// The same for radial gradients (the nebula's star glows): tiny-skia's bytes.
     #[test]
     fn matches_tiny_skia_on_random_radial_ellipses() {
-        let (drawn, px, ch, max) = compare(13.0, 4000, MAX_SIDE as f32 / 2.0 - 1.0, true);
+        let (drawn, px, ch, max) = compare(13.0, 4000, MAX_RADIAL_SIDE as f32 / 2.0 - 1.0, true);
         println!("radial: {drawn} drawn, {px} pixels ({ch} channels) differ, max {max}");
         assert!(drawn > 500, "{drawn}");
         assert_eq!((px, max), (0, 0));
@@ -2001,11 +2096,30 @@ mod tests {
                 None,
             );
             let mut got = bg.clone();
-            fill_cover(&mut got.as_mut(), &g);
+            fill_cover(&mut got.as_mut(), &g, None);
             assert!(
                 got.data() == want.data(),
                 "case {i}: {w}x{h} {ts:?} {rect:?}"
             );
+            // Over an opaque colour that fills the pixmap: drawn without reading it, the same
+            // bytes as filling it first (the sky over the nebula's background).
+            let u =
+                ts::Color::from_rgba(rng.next() as f32, rng.next() as f32, rng.next() as f32, 1.0)
+                    .unwrap();
+            let mut want = bg.clone();
+            want.fill(u);
+            want.fill_path(
+                &ts::PathBuilder::from_rect(rect),
+                &paint,
+                ts::FillRule::Winding,
+                ts,
+                None,
+            );
+            let mut got = bg.clone();
+            let u = u.premultiply().to_color_u8();
+            let u = [u.red(), u.green(), u.blue(), u.alpha()];
+            fill_cover(&mut got.as_mut(), &g, Some(u));
+            assert!(got.data() == want.data(), "case {i} over {u:?}");
             checked += 1;
         }
         assert!(checked > 300, "{checked}");
@@ -2041,6 +2155,11 @@ mod tests {
         assert!(solid(1000.0, 999.0, 2000).is_some());
         assert!(solid(1000.0, 1001.0, 2000).is_none());
         assert!(solid(100.0, 3.0, 9000).is_none());
+        // A simple radial's limit is `MAX_RADIAL_SIDE`.
+        let radial =
+            |rx| Outline::ellipse_within(200.0, 200.0, rx, 3.0, id, 400, 400, MAX_RADIAL_SIDE);
+        assert!(radial(127.0).is_some());
+        assert!(radial(129.0).is_none());
     }
 
     /// Fixed large and edge cases against tiny-skia, solid colours at alpha 0.5, 1 and 0.013 on
