@@ -33,9 +33,11 @@
 //! every side: the final pass reads one cell past the canvas edge. The prefix draws into it as a
 //! [`Target`] with scale 2 and float cells (premultiplied RGBA, f32, one value per cell, at the
 //! cell's centre; its 8-bit pixmap is only scratch for tiny-skia's fills and layer composites,
-//! flushed onto the float cells in order with tiny-skia's own 8-bit source-over, as resvg
-//! composites those ops onto its 8-bit canvas). Rounding: a flat, unmasked blurred layer Fast
-//! merges straight onto the cells (`fast::merge_onto`) stays unrounded until the final pass;
+//! flushed onto the float cells in order with tiny-skia's lowp (8-bit) source-over, the
+//! arithmetic resvg's canvas uses, since resvg draws through tiny-skia). Rounding: a flat,
+//! unmasked blurred layer Fast merges straight onto the cells (`fast::merge_onto`) stays
+//! unrounded until the final pass, except where a later 8-bit op is composited over it: the
+//! flush rounds the cells under that op to 8 bits (`Target::flush`);
 //! every other op (fills, and layers built in 8 bits and composited through the scratch: a
 //! non-flat group at opacity under 1, a masked group, nested and outer-opacity groups) rounds in
 //! the scratch and again at its flush, as today's path rounds it onto the canvas:

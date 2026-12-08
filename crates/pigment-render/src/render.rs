@@ -303,9 +303,14 @@ pub(crate) struct Target<'p> {
 impl Target<'_> {
     /// Composite what the 8-bit writers left in `pm` source-over onto the float cells, and clear
     /// `pm`. The cells under such a pixel are taken to 8 bits and composited with tiny-skia's
-    /// 8-bit arithmetic, as resvg composites the op onto its 8-bit canvas (exact float blending
-    /// read up to 3.8 dB below today's where a translucent cover sits between blurred groups).
-    /// Nothing to do without float cells.
+    /// lowp (8-bit) source-over, the arithmetic resvg's canvas uses, since resvg draws through
+    /// tiny-skia (exact float blending read up to 3.8 dB below today's where a translucent cover
+    /// sits between blurred groups). Nothing to do without float cells.
+    ///
+    /// Rounding: this rounds what is already on the cells wherever a later 8-bit op lands. A
+    /// layer merged unrounded onto the cells (`fast::merge_onto`) keeps its float value only
+    /// where nothing 8-bit is composited over it afterwards; under a later fill or layer
+    /// composite its cells are taken to 8 bits here, as on today's 8-bit canvas.
     pub(crate) fn flush(&mut self) {
         let Some(f) = self.float.as_deref_mut() else {
             return;
@@ -314,8 +319,9 @@ impl Target<'_> {
             if p[3] == 0 {
                 continue;
             }
-            // tiny-skia's 8-bit source-over (as resvg composites this op onto its 8-bit
-            // canvas): `s + div255(d * (255 - sa))`, `div255(v) = (v + 255) >> 8`.
+            // tiny-skia's lowp source-over, which resvg's canvas uses: `s + div255(d * (255 -
+            // sa))`, `div255(v) = (v + 255) >> 8`. `d` is the cell rounded to 8 bits (merged
+            // layers under this op lose their extra precision here).
             let ia = 255 - u32::from(p[3]);
             for k in 0..4 {
                 let d = (o[k] * 255.0).round_ties_even().clamp(0.0, 255.0) as u32;
