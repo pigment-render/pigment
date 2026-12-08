@@ -184,29 +184,24 @@ pub(crate) fn rows3(
 ) {
     let n = kernels.len();
     debug_assert!(n >= 2 && kernels.iter().all(|k| k.len() == 3));
-    // The input rows' spans, before the last pass overwrites them. Checking the plane for the
-    // scaled sums reads every row, so it finds them all up front; otherwise each is found just
-    // before the first pass reads its row, so the row is in cache when it does.
-    let mut input = vec![(0usize, 0usize); h];
+    // The input rows' spans, before the last pass overwrites them, and for the binomial whether
+    // its quarters may wait until the end (in the same sweep of the rows).
     let limits = if kernels.iter().all(|k| binomial(k)) {
         scale_limits(n, wy, wx)
     } else {
         None
     };
-    let unit = match limits {
-        Some(limits) => {
-            let mut bits = Bits::default();
-            for (span, row) in input.iter_mut().zip(buf.chunks_exact(w)) {
+    let mut bits = Bits::default();
+    let input: Vec<(usize, usize)> = buf
+        .chunks_exact(w)
+        .map(|row| {
+            if limits.is_some() {
                 bits.add(row);
-                *span = nonzero(row);
             }
-            bits.within(limits)
-        }
-        None => {
-            input[0] = nonzero(&buf[..w]);
-            false
-        }
-    };
+            nonzero(row)
+        })
+        .collect();
+    let unit = limits.is_some_and(|l| bits.within(l));
     // `4^-2n`: two of the binomial's quarters per pass.
     let post = f32::from_bits((127 - 4 * n as u32) << 23);
     let kernels: Vec<[f32; 3]> = kernels
@@ -231,9 +226,6 @@ pub(crate) fn rows3(
                 continue;
             };
             let (lo, hi) = (y.saturating_sub(1), (y + 1).min(h - 1));
-            if p == 0 && hi > y && limits.is_none() {
-                input[hi] = nonzero(&buf[hi * w..(hi + 1) * w]);
-            }
             let taps = &k[lo + 1 - y..=hi + 1 - y];
             let span_of = |yi: usize| {
                 if p == 0 {
