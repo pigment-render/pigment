@@ -1,5 +1,6 @@
-# Pinned to 1.99.1. 1.100.1's wasm crashes had the same cause as 1.99.1's (docs/rustc-wasm-crash.md);
-# moving to it is a separate decision, because its WASM must pass the byte pins first.
+# Pinned to 1.99.1. With the checksum fix (docs/rustc-wasm-crash.md), 1.100.1 also builds without
+# crashing and passes the WASM byte pins; it stays out for now because its WASM is +403 B gzip and
+# its speed is unmeasured.
 [toolchain]
 channel = "1.99.1"
 targets = ["wasm32-unknown-unknown"]

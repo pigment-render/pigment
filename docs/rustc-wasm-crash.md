@@ -26,8 +26,10 @@ pointer). Whether that faults depends on what happens to be on the heap there, s
   That code was never the trigger itself;
 - the rate differs between rustc versions and between `cargo` and a bare `rustc` call.
 
-LLVM main has since changed it to `dyn_cast` and returns `nullptr` (no fold) when a lane is not a
-`ConstantInt`. No Rust toolchain ships that fix yet (checked up to nightly 1.102 / LLVM 23.1.7).
+LLVM main's source on 2026-12-09 (`ConstantFolding.cpp` on the `main` branch; I did not identify
+the commit that changed it) uses `dyn_cast` there and returns `nullptr` (no fold) when a lane is not
+a `ConstantInt`. No Rust toolchain I tried behaves that way yet: nightly 1.102 (LLVM 23.1.7) still
+crashes on the reproducer.
 
 ## Reproducer (no Rust needed)
 ```llvm
@@ -78,6 +80,7 @@ folder, no retry; SIGSEGV builds out of all builds):
 | fe743ca + round 12 Q's `libm::sincos` in `arc.rs` (profile build) | 6 / 10 | 0 / 10 |
 | bare `rustc` of `pigment-render`, 1.99.1 | 19 / 20 | 0 / 20 |
 | the same with `scenes` compiled into wasm32 | 10 / 10 | 0 / 20 |
+| **Total** | **49 / 62** | **0 / 72** |
 
 All 22 crash backtraces collected fault at the same instruction (`ConstantFoldCall+2544`).
 The fix keeps the WASM byte pins. On 1.99.1 it costs +128 B raw and +102 B gzip.
@@ -98,6 +101,6 @@ The fix keeps the WASM byte pins. On 1.99.1 it costs +128 B raw and +102 B gzip.
 > undef lane makes the cast invalid. Assertion builds abort; release builds read past the
 > `PoisonValue` and crash at random (SIGSEGV in `ConstantFoldCall`). InstCombine produces such
 > operands itself: `foldOpIntoPhi` folds the call into a phi whose incoming value on a dead edge
-> was replaced by `poison`. Reproducer: the IR above with `opt -passes=instsimplify`. Already
-> fixed on main by using `dyn_cast` and bailing out; requesting a backport to the 23.x release
-> branch.
+> was replaced by `poison`. Reproducer: the IR above with `opt -passes=instsimplify`. LLVM main's
+> source (checked 2026-12-09) uses `dyn_cast` and bails out instead; if that is the fix, please
+> consider a backport to the 23.x release branch.
