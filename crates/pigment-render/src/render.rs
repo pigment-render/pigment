@@ -349,28 +349,37 @@ impl Target<'_> {
         // step is exact: `d (255 - sa) + 255` is a whole number under 2^16, and times 1/256
         // then floored it is the shift. A NaN cell counts as 0 (`max_num`), as the scalar
         // clamp and cast did, on every target. An opaque pixel replaces the cell (`d (255 - 255) +
-        // 255` shifts to 0): its levels over 255. Four pixels with no alpha are skipped at once.
+        // 255` shifts to 0): its levels over 255. Sixty-four pixels, then four, with no alpha are
+        // skipped at once.
         // The alpha bytes of four RGBA pixels read little-endian.
         const ALPHAS: u128 = 0xff00_0000_ff00_0000_ff00_0000_ff00_0000;
         let (inv256, zero) = (F4::splat(1.0 / 256.0), F4::splat(0.0));
-        for (os, ps) in f.chunks_mut(4).zip(data.chunks_mut(16)) {
-            if let Ok(four) = <[u8; 16]>::try_from(&*ps)
-                && u128::from_le_bytes(four) & ALPHAS == 0
-            {
+        for (os, ps) in f.chunks_mut(64).zip(data.chunks_mut(256)) {
+            // Sixty-four pixels at once first (a scratch with nothing on it is the common case).
+            let (p16, tail) = ps.as_chunks::<16>();
+            let alpha = p16.iter().fold(0, |a, c| a | u128::from_le_bytes(*c)) & ALPHAS;
+            if alpha == 0 && tail.iter().all(|&b| b == 0) {
                 continue;
             }
-            for (o, p) in os.iter_mut().zip(ps.as_chunks_mut::<4>().0) {
-                match p[3] {
-                    0 => continue,
-                    255 => *o = levels(p),
-                    a => {
-                        let ia = F4::splat(f32::from(255 - a));
-                        let d = F4::load(o).mul(k255).nearest().max_num(zero).min(k255);
-                        let shifted = d.mul(ia).add(k255).mul(inv256).floor();
-                        *o = F4::from_u8(p).add(shifted).min(k255).div(k255).to_array();
-                    }
+            for (os, ps) in os.chunks_mut(4).zip(ps.chunks_mut(16)) {
+                if let Ok(four) = <[u8; 16]>::try_from(&*ps)
+                    && u128::from_le_bytes(four) & ALPHAS == 0
+                {
+                    continue;
                 }
-                *p = [0; 4];
+                for (o, p) in os.iter_mut().zip(ps.as_chunks_mut::<4>().0) {
+                    match p[3] {
+                        0 => continue,
+                        255 => *o = levels(p),
+                        a => {
+                            let ia = F4::splat(f32::from(255 - a));
+                            let d = F4::load(o).mul(k255).nearest().max_num(zero).min(k255);
+                            let shifted = d.mul(ia).add(k255).mul(inv256).floor();
+                            *o = F4::from_u8(p).add(shifted).min(k255).div(k255).to_array();
+                        }
+                    }
+                    *p = [0; 4];
+                }
             }
         }
     }
@@ -870,7 +879,7 @@ mod tests {
     /// `Target::flush` gives the reference's cells and clears the scratch, over every 8-bit alpha
     /// and colour level on top of cells holding exact levels, half levels (the ties), values
     /// between them, values outside 0..1, and NaN (taken as 0, as the reference's clamp and cast
-    /// do, on every target).
+    /// do, on every target), and over a long run of empty pixels and a short tail.
     #[test]
     fn flush_matches_the_per_channel_reference() {
         let mut cells = Vec::new();
@@ -899,6 +908,11 @@ mod tests {
                     scratch.extend_from_slice(&[c, c / 2, a - c / 3, a]);
                 }
             }
+        }
+        // A run with no alpha (skipped many pixels at a time), then a short tail with some.
+        for i in 0..205 {
+            cells.push([0.3, 0.2, 0.1, 0.5]);
+            scratch.extend_from_slice(if i < 200 { &[0; 4] } else { &[10, 20, 30, 40] });
         }
         let (w, h) = (cells.len() as u32, 1);
         let mut want = cells.clone();
