@@ -1,7 +1,11 @@
-//! Small filled ellipses with a solid or simple radial-gradient paint, drawn without tiny-skia's
+//! Filled ellipses with a solid or simple radial-gradient paint, drawn without tiny-skia's
 //! general path pipeline (Task 11 round 7): the nebula's 1,777 star dots cost about 2 µs each
 //! there, mostly setup (a path, its transformed copy, an edge list, alpha runs and two compiled
-//! raster pipelines per fill), and its 38 glows about 26 µs each.
+//! raster pipelines per fill), and its 38 glows about 26 µs each. Round 12 added large solid
+//! ellipses (the haze's, 100 to 260 pixels a side on its grid), where tiny-skia's cost is its
+//! pipeline run per partial-coverage pixel and per full span: here a row whose four
+//! sub-scanlines each have one span blends its fully covered pixels in bulk without
+//! accumulating them ([`SuperBlitter::flush`]).
 //!
 //! This is tiny-skia 0.12's anti-aliased fill copied for those cases, so it draws the same
 //! bytes: the outline is usvg's cubics (`crate::arc`), transformed and turned into fixed-point
@@ -17,10 +21,10 @@
 //! flattens small cubics into a few lines: see the tests.
 //!
 //! It applies only where tiny-skia takes its simple route: the shape's pixel box is inside the
-//! pixmap (no edge clipping), the pixmap is under 8192 pixels a side (no tiling), and the box is
-//! at most [`MAX_SIDE`] pixels a side; a gradient must be a simple radial (focus on the centre,
-//! pad). Otherwise [`Outline::ellipse`] or [`Radial::new`] gives `None` and the caller draws with
-//! tiny-skia.
+//! pixmap (no edge clipping), the pixmap is under 8192 pixels a side (no tiling), and with a
+//! gradient the box is at most [`MAX_SIDE`] pixels a side; a gradient must be a simple radial
+//! (focus on the centre, pad). Otherwise [`Outline::ellipse_within`] or [`Radial::new`] gives
+//! `None` and the caller draws with tiny-skia.
 //!
 //! Adapted from tiny-skia 0.12.0 (`scan/path_aa.rs`, `scan/path.rs`, `edge.rs`,
 //! `edge_builder.rs`, `alpha_runs.rs`, `fixed_point.rs`, `pipeline/lowp.rs`, `pipeline/blitter.rs`)
@@ -62,6 +66,14 @@ use crate::simd::F4;
 /// 30 against 47 µs, radial 82 against 119), level for an opaque solid at 63 (25 against 25).
 pub(crate) const MAX_SIDE: u32 = 128;
 
+/// The largest pixel box side for a solid colour: any box inside the pixmap. Full-coverage
+/// spans are blended in bulk ([`solid_span`]), so a large flat ellipse (the nebula's haze, 100
+/// to 260 pixels a side on its grid) is cheaper here than in tiny-skia's pipeline too.
+pub(crate) const MAX_SOLID_SIDE: u32 = MAX_PIXMAP;
+
+/// Boxes at most this wide accumulate every span as it comes ([`SuperBlitter`]).
+const HOLD_MIN: u32 = 32;
+
 /// tiny-skia's supersampling: 4 sub-scanlines per pixel row, x in quarter pixels.
 const SHIFT: i32 = 2;
 const SCALE: u32 = 1 << SHIFT;
@@ -99,8 +111,9 @@ enum Seg {
 
 impl Outline {
     /// usvg's outline of the ellipse at (`cx`, `cy`) with radii `rx`, `ry` (both positive),
-    /// mapped by `ts`, when this module can fill it on a `width` x `height` pixmap: `None`
-    /// otherwise (draw it with tiny-skia).
+    /// mapped by `ts`, when this module can fill it on a `width` x `height` pixmap with any
+    /// paint: `None` otherwise (draw it with tiny-skia).
+    #[cfg(test)]
     pub(crate) fn ellipse(
         cx: f32,
         cy: f32,
@@ -110,11 +123,27 @@ impl Outline {
         width: u32,
         height: u32,
     ) -> Option<Outline> {
+        Self::ellipse_within(cx, cy, rx, ry, ts, width, height, MAX_SIDE)
+    }
+
+    /// [`Outline::ellipse`] with a pixel box of at most `max_side` a side: [`MAX_SIDE`] for any
+    /// paint, or the pixmap's size ([`MAX_SOLID_SIDE`]) for a solid colour.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ellipse_within(
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        ts: ts::Transform,
+        width: u32,
+        height: u32,
+        max_side: u32,
+    ) -> Option<Outline> {
         if width > MAX_PIXMAP || height > MAX_PIXMAP {
             return None;
         }
         // The outline passes through the ends of both axes: when they already span more than
-        // `MAX_SIDE`, skip the arcs (a large ellipse goes to tiny-skia).
+        // `max_side`, skip the arcs (a large ellipse goes to tiny-skia).
         let mut ends = [
             Point::from_xy(cx + rx, cy),
             Point::from_xy(cx - rx, cy),
@@ -131,7 +160,7 @@ impl Outline {
             v.iter().copied().fold(f32::NEG_INFINITY, f32::max)
                 - v.iter().copied().fold(f32::INFINITY, f32::min)
         };
-        if !(span(|p| p.x) <= MAX_SIDE as f32 && span(|p| p.y) <= MAX_SIDE as f32) {
+        if !(span(|p| p.x) <= max_side as f32 && span(|p| p.y) <= max_side as f32) {
             return None;
         }
         // `draw::ellipse`: four arcs from the rightmost point, clockwise on screen.
@@ -209,7 +238,7 @@ impl Outline {
         let (il, it) = (il as u32, it as u32);
         let iw = (ir_ as u32).saturating_sub(il).max(1);
         let ih = (ib as u32).saturating_sub(it).max(1);
-        if iw > MAX_SIDE || ih > MAX_SIDE || il + iw > width || it + ih > height {
+        if iw > max_side || ih > max_side || il + iw > width || it + ih > height {
             return None;
         }
         o.ir = (il, it, iw, ih);
@@ -325,6 +354,16 @@ pub(crate) fn fill(pm: &mut ts::PixmapMut, o: &Outline, paint: &Paint) {
     };
 
     let (left, top, width, height) = o.ir;
+    // `AlphaRuns` holds the box's width plus one: on the stack up to `MAX_SIDE` (the stars), on
+    // the heap past it.
+    let mut small = [0; MAX_SIDE as usize + 1];
+    let mut large;
+    let runs = if width <= MAX_SIDE {
+        &mut small[..]
+    } else {
+        large = vec![0; width as usize + 1];
+        &mut large[..]
+    };
     let mut blitter = SuperBlitter {
         pm,
         src: match paint {
@@ -336,7 +375,11 @@ pub(crate) fn fill(pm: &mut ts::PixmapMut, o: &Outline, paint: &Paint) {
         left,
         super_left: left << SHIFT,
         top: top as i32,
-        runs: [0; MAX_SIDE as usize + 1],
+        runs,
+        held: [(0, 0, 0); SCALE as usize],
+        n_held: 0,
+        direct: width <= HOLD_MIN,
+        narrow: width <= HOLD_MIN,
     };
     let right_clip = blitter.pm.width() << SHIFT;
     walk_edges(
@@ -1226,8 +1269,18 @@ struct SuperBlitter<'a, 'p> {
     left: u32,
     super_left: u32,
     top: i32,
-    /// The current row's coverage per pixel from `left` (`AlphaRuns::alpha`, expanded).
-    runs: [u8; MAX_SIDE as usize + 1],
+    /// The current row's coverage per pixel from `left` (`AlphaRuns::alpha`, expanded): at
+    /// least `width + 1` long.
+    runs: &'a mut [u8],
+    /// The current row's spans `(x, y, width)` (`x` from `super_left`), held back until the row
+    /// is flushed while each sub-scanline has at most one ([`SuperBlitter::flush`]).
+    held: [(u32, u32, u32); SCALE as usize],
+    n_held: usize,
+    /// A sub-scanline of the current row had two spans: its spans are accumulated as they come.
+    direct: bool,
+    /// Boxes this narrow (the stars) never hold their spans: the bookkeeping costs more than it
+    /// saves.
+    narrow: bool,
 }
 
 impl SuperBlitter<'_, '_> {
@@ -1246,6 +1299,29 @@ impl SuperBlitter<'_, '_> {
             self.flush();
             self.curr_iy = iy;
         }
+        if !self.direct {
+            let n = self.n_held;
+            // Sub-scanlines come in order, so a repeat of `y` is the last one held.
+            if n < self.held.len() && (n == 0 || self.held[n - 1].1 != y) {
+                self.held[n] = (x, y, width);
+                self.n_held += 1;
+                return;
+            }
+            // Two spans on one sub-scanline: accumulate the row as it comes, in order.
+            self.direct = true;
+            self.n_held = 0;
+            let held = self.held;
+            for &(x, y, width) in &held[..n] {
+                self.add(x, y, width, (0, 0));
+            }
+        }
+        self.add(x, y, width, (0, 0));
+    }
+
+    /// The span's pixels: the first, its partial coverage (`start_alpha`), the number of full
+    /// pixels after it, the partial coverage of the one after those (`stop_alpha`), and the full
+    /// pixels' coverage (`max_value`).
+    fn parts(x: u32, y: u32, width: u32) -> (usize, u8, usize, u8, u8) {
         let start = x;
         let stop = x + width;
         let mut fb = start & MASK;
@@ -1261,10 +1337,21 @@ impl SuperBlitter<'_, '_> {
             fb = SCALE - fb;
         }
         let max_value = ((1 << (8 - SHIFT)) - (((y & MASK) + 1) >> SHIFT)) as u8;
-        // `AlphaRuns::add`.
-        let mut i = (x >> SHIFT) as usize;
         let start_alpha = (fb << (8 - 2 * SHIFT)) as u8;
         let stop_alpha = (fe << (8 - 2 * SHIFT)) as u8;
+        (
+            (x >> SHIFT) as usize,
+            start_alpha,
+            n as usize,
+            stop_alpha,
+            max_value,
+        )
+    }
+
+    /// `AlphaRuns::add` of a span, except the full pixels in `skip` (a range of them).
+    #[inline(never)]
+    fn add(&mut self, x: u32, y: u32, width: u32, skip: (usize, usize)) {
+        let (mut i, start_alpha, n, stop_alpha, max_value) = Self::parts(x, y, width);
         // Every index below lies in the box (`AlphaRuns` holds its width plus one): the guards
         // keep a release build from panicking, and debug builds check they never act.
         let len = self.runs.len();
@@ -1276,11 +1363,17 @@ impl SuperBlitter<'_, '_> {
             }
             i += 1;
         }
-        let n = n as usize;
         debug_assert!(i + n <= len, "run {i}..{} past the runs ({len})", i + n);
-        for a in &mut self.runs[i.min(len)..(i + n).min(len)] {
-            let tmp = u16::from(*a) + u16::from(max_value);
-            *a = (tmp - (tmp >> 8)) as u8;
+        let (l, r) = if skip.0 < skip.1 {
+            skip
+        } else {
+            (i + n, i + n)
+        };
+        for range in [i..l, r..i + n] {
+            for a in &mut self.runs[range.start.min(len)..range.end.min(len)] {
+                let tmp = u16::from(*a) + u16::from(max_value);
+                *a = (tmp - (tmp >> 8)) as u8;
+            }
         }
         i += n;
         debug_assert!(stop_alpha == 0 || i < len, "stop {i} past the runs ({len})");
@@ -1292,30 +1385,72 @@ impl SuperBlitter<'_, '_> {
     }
 
     /// Blend the finished row onto the pixmap (`blit_anti_h`) and clear it.
+    ///
+    /// A row whose four sub-scanlines each held one span: the pixels full in all four get
+    /// 64 + 64 + 64 + 63 = 255 and nothing else (each pixel's coverage comes from its own adds
+    /// alone), so they are blended at full coverage without accumulating them; every other
+    /// pixel gets its adds as tiny-skia makes them, in the same order.
     fn flush(&mut self) {
         if self.curr_iy >= self.top {
-            let row = self.curr_iy as usize;
             let w = self.width as usize;
+            let mut full = (0, 0);
+            // The pixels the row's spans touch: `lo..hi`.
+            let (mut lo, mut hi) = (0, w);
+            if !self.direct {
+                let held = self.held;
+                let held = &held[..self.n_held];
+                (lo, hi) = (w, 0);
+                for &(x, _, width) in held {
+                    lo = lo.min((x >> SHIFT) as usize);
+                    hi = hi.max(((x + width) >> SHIFT) as usize + 1);
+                }
+                hi = hi.min(w);
+                lo = lo.min(hi);
+                if held.len() == SCALE as usize {
+                    let (mut l, mut r) = (0, usize::MAX);
+                    for &(x, y, width) in held {
+                        let (i, start_alpha, n, _, _) = Self::parts(x, y, width);
+                        let i = i + usize::from(start_alpha != 0);
+                        l = l.max(i);
+                        r = r.min(i + n);
+                    }
+                    if l < r && r <= w {
+                        full = (l, r);
+                    }
+                }
+                for &(x, y, width) in held {
+                    self.add(x, y, width, full);
+                }
+            }
+            self.n_held = 0;
+            self.direct = self.narrow;
+            // `lo..l` and `r..hi` blended pixel by pixel, `l..r` full.
+            let (l, r) = if full.0 < full.1 { full } else { (hi, hi) };
+            let row = self.curr_iy as usize;
             let stride = self.pm.width() as usize * 4;
             let start = row * stride + self.left as usize * 4;
             let data = self.pm.data_mut();
             debug_assert!(start + w * 4 <= data.len(), "row {row} past the pixmap");
             if let Some(px) = data.get_mut(start..start + w * 4) {
-                let px = px.as_chunks_mut::<4>().0.iter_mut();
+                let px = px.as_chunks_mut::<4>().0;
                 match self.src {
                     Src::Solid(s, opaque) => {
-                        for (p, a) in px.zip(&mut self.runs[..w]) {
-                            if *a != 0 {
-                                blend(p, s, opaque, *a);
-                                *a = 0;
+                        solid_span(&mut px[l..r], s, opaque);
+                        for k in (lo..l).chain(r..hi) {
+                            let a = self.runs[k];
+                            if a != 0 {
+                                blend(&mut px[k], s, opaque, a);
+                                self.runs[k] = 0;
                             }
                         }
                     }
                     Src::Radial(g) => {
+                        self.runs[l..r].fill(255);
                         let y = row as f32 + 0.5;
-                        for (i, (p, a)) in px.zip(&mut self.runs[..w]).enumerate() {
+                        let runs = &mut self.runs[lo..hi];
+                        for (i, (p, a)) in px[lo..hi].iter_mut().zip(runs).enumerate() {
                             if *a != 0 {
-                                let x = (self.left as usize + i) as f32 + 0.5;
+                                let x = (self.left as usize + lo + i) as f32 + 0.5;
                                 blend(p, g.color(x, y), false, *a);
                                 *a = 0;
                             }
@@ -1363,6 +1498,29 @@ fn blend(p: &mut [u8; 4], s: [u16; 4], opaque: bool, a: u8) {
         })
     };
     *p = out.map(|v| v as u8);
+}
+
+/// [`blend`] of `s` at full coverage over every pixel of `px`: the opaque colour stored, or
+/// source-over `s + div255(d (255 - sa))` per channel, 16 bytes at a time (the compiler makes
+/// 16-bit lanes of it), the same integers as [`blend`].
+fn solid_span(px: &mut [[u8; 4]], s: [u16; 4], opaque: bool) {
+    let s8 = s.map(|v| v as u8);
+    if opaque {
+        px.fill(s8);
+        return;
+    }
+    let k = 255 - s[3];
+    let over = |d: &mut u8, c: u8| *d = c.wrapping_add(div255(u16::from(*d) * k) as u8);
+    let s16: [u8; 16] = std::array::from_fn(|i| s8[i % 4]);
+    let (quads, rest) = px.as_flattened_mut().as_chunks_mut::<16>();
+    for q in quads {
+        for (d, &c) in q.iter_mut().zip(&s16) {
+            over(d, c);
+        }
+    }
+    for (d, &c) in rest.iter_mut().zip(&s16) {
+        over(d, c);
+    }
 }
 
 /// The lowp pipeline's `div255`, on 16-bit lanes.
@@ -1495,7 +1653,9 @@ mod tests {
             } else {
                 (ts::Shader::SolidColor(c.color), Paint::Solid(c.color))
             };
-            let Some(o) = Outline::ellipse(c.cx, c.cy, c.rx, c.ry, c.ts, w, h) else {
+            let max_side = if gradient { MAX_SIDE } else { MAX_SOLID_SIDE };
+            let Some(o) = Outline::ellipse_within(c.cx, c.cy, c.rx, c.ry, c.ts, w, h, max_side)
+            else {
                 continue;
             };
             drawn += 1;
@@ -1658,6 +1818,17 @@ mod tests {
         let (drawn, px, ch, max) = compare(11.0, 1500, MAX_SIDE as f32 / 2.0 - 1.0, false);
         println!("radius to max: {drawn} drawn, {px} pixels ({ch} channels) differ, max {max}");
         assert!(drawn > 50, "{drawn}");
+        assert_eq!((px, max), (0, 0));
+    }
+
+    /// Large solid ellipses (boxes past [`MAX_SIDE`], up to about 1,000 pixels a side; the
+    /// nebula's haze is 100 to 260 on its grid): tiny-skia's bytes, the full-coverage spans in
+    /// bulk included, translucent and opaque.
+    #[test]
+    fn matches_tiny_skia_on_random_large_solid_ellipses() {
+        let (drawn, px, ch, max) = compare(17.0, 300, 250.0, false);
+        println!("radius to 250: {drawn} drawn, {px} pixels ({ch} channels) differ, max {max}");
+        assert!(drawn > 150, "{drawn}");
         assert_eq!((px, max), (0, 0));
     }
 
@@ -1864,6 +2035,130 @@ mod tests {
         assert!(Outline::ellipse(100.0, 100.0, 63.0, 3.0, id, 400, 400).is_some());
         assert!(Outline::ellipse(100.0, 100.0, 65.0, 3.0, id, 400, 400).is_none());
         assert!(Outline::ellipse(10.0, 10.0, 3.0, 3.0, id, 9000, 40).is_none());
+        // A solid colour's limit is the pixmap.
+        let solid =
+            |cx, rx, w| Outline::ellipse_within(cx, 100.0, rx, 3.0, id, w, 400, MAX_SOLID_SIDE);
+        assert!(solid(1000.0, 999.0, 2000).is_some());
+        assert!(solid(1000.0, 1001.0, 2000).is_none());
+        assert!(solid(100.0, 3.0, 9000).is_none());
+    }
+
+    /// One row of spans `(x, y, width)` (quarter pixels from the box's left; `y` the
+    /// sub-scanline) accumulated as tiny-skia's `AlphaRuns::add` does, in order, then blended
+    /// pixel by pixel: the reference for [`SuperBlitter`]'s held spans and full pixels.
+    fn reference_row(px: &mut [[u8; 4]], spans: &[(u32, u32, u32)], s: [u16; 4], opaque: bool) {
+        let mut runs = vec![0u8; px.len() + 1];
+        for &(x, y, width) in spans {
+            let (start, stop) = (x, x + width);
+            let (mut fb, mut fe) = (start & MASK, stop & MASK);
+            let mut n = (stop as i32 >> SHIFT) - (start as i32 >> SHIFT) - 1;
+            if n < 0 {
+                fb = fe - fb;
+                n = 0;
+                fe = 0;
+            } else if fb == 0 {
+                n += 1;
+            } else {
+                fb = SCALE - fb;
+            }
+            let max_value = (64 - (((y & MASK) + 1) >> SHIFT)) as u16;
+            let mut i = (x >> SHIFT) as usize;
+            let sat = |a: &mut u8, v: u16| {
+                let t = u16::from(*a) + v;
+                *a = (t - (t >> 8)) as u8;
+            };
+            if fb != 0 {
+                sat(&mut runs[i], (fb << 4) as u16);
+                i += 1;
+            }
+            for a in &mut runs[i..i + n as usize] {
+                sat(a, max_value);
+            }
+            i += n as usize;
+            if fe != 0 {
+                runs[i] = runs[i].wrapping_add((fe << 4) as u8);
+            }
+        }
+        for (p, &a) in px.iter_mut().zip(&runs) {
+            if a != 0 {
+                blend(p, s, opaque, a);
+            }
+        }
+    }
+
+    /// [`SuperBlitter`] against [`reference_row`] on random rows: 0 to 3 spans per sub-scanline
+    /// (left to right, some touching, so adds overflow and saturate), sub-scanlines left out,
+    /// spans within one pixel, full rows; translucent and opaque colours.
+    #[test]
+    fn held_spans_match_the_runs() {
+        let mut rng = Rng::new(5.0);
+        let (w, h) = (40u32, 6u32);
+        let (mut rows, mut full_rows) = (0, 0);
+        for case in 0..3000 {
+            let mut bg = background(w, h, &mut rng);
+            let mut want = bg.clone();
+            let a = if case % 3 == 0 {
+                1.0
+            } else {
+                rng.next() as f32
+            };
+            let c = ts::Color::from_rgba(0.9, 0.4, 0.2, a).unwrap();
+            let (s, opaque) = (premultiplied(c), c.is_opaque());
+            let mut spans = Vec::new();
+            for y in 0..(h << SHIFT) {
+                // Mostly one span (the held case), sometimes none or several.
+                let k = match rng.next() {
+                    v if v < 0.6 => 1,
+                    v if v < 0.7 => 0,
+                    v if v < 0.9 => 2,
+                    _ => 3,
+                };
+                let mut x = (rng.next() * 40.0) as u32;
+                for _ in 0..k {
+                    let width =
+                        1 + (rng.next() * if rng.next() < 0.3 { 4.0 } else { 120.0 }) as u32;
+                    if x + width > w << SHIFT {
+                        break;
+                    }
+                    spans.push((x, y, width));
+                    // The next span starts where this one ends, or later.
+                    x += width + (rng.next() * 3.0) as u32 * (rng.next() * 6.0) as u32;
+                }
+            }
+            for iy in 0..h {
+                let row: Vec<_> = spans
+                    .iter()
+                    .copied()
+                    .filter(|s| s.1 >> SHIFT == iy)
+                    .collect();
+                let px = &mut want.data_mut()[(iy * w * 4) as usize..((iy + 1) * w * 4) as usize];
+                reference_row(px.as_chunks_mut::<4>().0, &row, s, opaque);
+                rows += 1;
+                full_rows +=
+                    usize::from(row.len() == 4 && row.windows(2).all(|p| p[0].1 != p[1].1));
+            }
+            let mut pm = bg.as_mut();
+            let mut b = SuperBlitter {
+                pm: &mut pm,
+                src: Src::Solid(s, opaque),
+                curr_iy: -1,
+                width: w,
+                left: 0,
+                super_left: 0,
+                top: 0,
+                runs: &mut [0; MAX_SIDE as usize + 1],
+                held: [(0, 0, 0); SCALE as usize],
+                n_held: 0,
+                direct: false,
+                narrow: false,
+            };
+            for &(x, y, width) in &spans {
+                b.blit_h(x, y, width);
+            }
+            b.flush();
+            assert_eq!(bg.data(), want.data(), "case {case}");
+        }
+        assert!(full_rows > 1000 && rows > 10_000, "{full_rows} {rows}");
     }
 
     /// A centre that is not finite, or axis ends that overflow, give no outline (and no panic):
@@ -1937,7 +2232,11 @@ mod exact_circle {
             left,
             super_left: left << SHIFT,
             top: top as i32,
-            runs: [0; MAX_SIDE as usize + 1],
+            runs: &mut [0; MAX_SIDE as usize + 1],
+            held: [(0, 0, 0); SCALE as usize],
+            n_held: 0,
+            direct: false,
+            narrow: false,
         };
         for y in (top << SHIFT)..((top + height) << SHIFT) {
             let dy = (y as f32 + 0.5) / SCALE as f32 - cy;
