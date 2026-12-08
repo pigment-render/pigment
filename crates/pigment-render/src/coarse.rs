@@ -69,8 +69,8 @@ use crate::fast;
 use crate::layer::{self, Pool};
 use crate::profile::{self, Stage};
 use crate::render::{
-    Bounds, Ctx, Error, External, Quality, Sink, Target, check, child_transform, content_bounds,
-    draw_full, draw_ops, layer_limit, region_bounds,
+    Bounds, Ctx, Draw, Error, External, Quality, Sink, Target, check, child_transform,
+    content_bounds, draw_full, draw_ops, layer_limit, region_bounds,
 };
 use crate::simd::F4;
 
@@ -190,7 +190,7 @@ pub fn describe_for(cmds: &[u8], quality: Quality) -> Result<Option<Plan>, Error
         (-scene.view_x, -scene.view_y),
     );
     let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
-    if ctx.quality != Quality::Fast {
+    if ctx.quality != Draw::Fast {
         return Ok(None);
     }
     Ok(plan(&scene.ops, user, &ctx))
@@ -250,7 +250,7 @@ pub(crate) fn frame(
     let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
     let m = mode();
     let setup = profile::span(Stage::Setup);
-    let plan = (ctx.quality == Quality::Fast && m != Mode::Off)
+    let plan = (ctx.quality == Draw::Fast && m != Mode::Off)
         .then(|| planned(&scene.ops, user, &ctx))
         .flatten();
     drop(setup);

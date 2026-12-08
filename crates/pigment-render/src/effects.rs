@@ -44,8 +44,7 @@ use crate::fast;
 use crate::layer::{self, Pool};
 use crate::profile::{self, Stage};
 use crate::render::{
-    Bounds, Ctx, Error, Quality, Target, composite, draw_ops, fallback_box, layer_limit,
-    region_bounds,
+    Bounds, Ctx, Draw, Error, Target, composite, draw_ops, fallback_box, layer_limit, region_bounds,
 };
 use crate::simd::F4;
 use crate::turb::{ExactParams, ExactTurbulence};
@@ -69,10 +68,9 @@ pub(crate) fn noise_layers(
         return Ok(());
     };
     let max_blur = opts.layers.iter().map(|l| l.blur).fold(0.0f32, f32::max);
-    // Fast runs as Exact on a box too narrow for its grids (see `fast::too_narrow`). (`ctx.quality`
-    // is never Turbo: Turbo draws as Fast, `Ctx::turbo`.)
+    // Fast runs as Exact on a box too narrow for its grids (see `fast::too_narrow`).
     let quality = match ctx.quality {
-        Quality::Fast if fast::too_narrow(opts, b) => Quality::Exact,
+        Draw::Fast if fast::too_narrow(opts, b) => Draw::Exact,
         q => q,
     };
     let need = |b: Bounds| {
@@ -80,11 +78,11 @@ pub(crate) fn noise_layers(
         match quality {
             // The shape, its colour space copy, one turbulence image per source, the layer being
             // built, the merge and the blur's scratch.
-            Quality::Exact => w
+            Draw::Exact => w
                 .saturating_mul(h)
                 .saturating_mul(4 * (4 + opts.sources.len()))
                 .saturating_add(layer::blur_scratch_bytes(w, h, max_blur)),
-            Quality::Fast | Quality::Turbo => fast::noise_layers_bytes(opts, w, h),
+            Draw::Fast => fast::noise_layers_bytes(opts, w, h),
         }
     };
     // Too big for the budget: cut to the canvas plus the blur's reach, as groups are.
@@ -110,15 +108,13 @@ pub(crate) fn noise_layers(
         // resvg: a degenerate scale gives a transparent turbulence image, so nothing shows.
         return Ok(());
     }
-    if tgt.scale > 1 && quality != Quality::Fast {
+    if tgt.scale > 1 && quality != Draw::Fast {
         ctx.bail.set(true);
         return Ok(());
     }
     match quality {
-        Quality::Exact => exact_noise_layers(opts, shape, b, opacity, tgt, user, ctx, pool),
-        Quality::Fast | Quality::Turbo => {
-            fast::noise_layers(opts, shape, b, opacity, tgt, user, ctx, pool)
-        }
+        Draw::Exact => exact_noise_layers(opts, shape, b, opacity, tgt, user, ctx, pool),
+        Draw::Fast => fast::noise_layers(opts, shape, b, opacity, tgt, user, ctx, pool),
     }
 }
 

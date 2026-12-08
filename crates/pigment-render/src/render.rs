@@ -63,6 +63,14 @@ pub enum Quality {
     Turbo,
 }
 
+/// How a frame is drawn inside the engine: Turbo draws as `Fast` (with `Ctx::turbo` set), so
+/// Turbo cannot reach a per-op quality branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Draw {
+    Fast,
+    Exact,
+}
+
 /// Host drawn pixels for one External slot: premultiplied RGBA8, exactly bounds sized.
 /// `bounds` is `(x, y, w, h)` in device pixels and must equal the op's bounds.
 #[derive(Debug, Clone, Copy)]
@@ -246,8 +254,8 @@ pub(crate) fn draw_full(
 
 /// What every op needs besides its target.
 pub(crate) struct Ctx<'a, 'e> {
-    /// `Fast` or `Exact`: Turbo draws as Fast, with `turbo` set.
-    pub(crate) quality: Quality,
+    /// Turbo draws as `Draw::Fast`, with `turbo` set.
+    pub(crate) quality: Draw,
     /// Turbo: noise layers may go to the coarse frame's cells (`crate::coarse`).
     pub(crate) turbo: bool,
     externals: &'a [External<'e>],
@@ -270,9 +278,13 @@ impl<'a, 'e> Ctx<'a, 'e> {
         height: u32,
         anchor: (f32, f32),
     ) -> Self {
-        let turbo = quality == Quality::Turbo;
+        let (quality, turbo) = match quality {
+            Quality::Fast => (Draw::Fast, false),
+            Quality::Turbo => (Draw::Fast, true),
+            Quality::Exact => (Draw::Exact, false),
+        };
         Ctx {
-            quality: if turbo { Quality::Fast } else { quality },
+            quality,
             turbo,
             externals,
             width,
@@ -484,7 +496,7 @@ fn group(
         Some(b) => b,
         None => return Ok(()),
     };
-    let fast_grid = ctx.quality == Quality::Fast && fast::coarse(opts, children);
+    let fast_grid = ctx.quality == Draw::Fast && fast::coarse(opts, children);
     if tgt.scale > 1 && effects && !fast_grid {
         // Effects run on device pixels (`coarse::smooth` keeps these off the grid).
         ctx.bail.set(true);
