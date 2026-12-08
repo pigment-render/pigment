@@ -156,9 +156,6 @@ pub fn box_blur_8bit(
     }
 }
 
-// Until `fast::grid_blur` calls these (fast.rs is another track's file in round 12; the call is
-// in that track's hand-over), only the tests use them.
-#[cfg_attr(not(test), allow(dead_code))]
 /// The masked passes of Fast's grid blur (`fast::grid_blur`) when every kernel has three taps
 /// (every blur of the nebula): each pass a column convolution (rows `y - 1..=y + 1`, zeros past
 /// the plane, times the row's share `wy[y]`), then a row convolution of that (zeros past the row,
@@ -173,7 +170,9 @@ pub fn box_blur_8bit(
 /// When every kernel is the binomial `[1/4, 1/2, 1/4]` (each of resvg's boxes of width 5 on a
 /// step 2 grid: the nebula's filaments), each convolution sums `(a + 2 b) + c` and leaves its
 /// `/ 4` out; the last pass scales its rows back by `4^-2n` at once. Scaling by a power of two
-/// commutes with rounding (the values are never subnormal), so the bits are the same.
+/// commutes with rounding as long as no value is subnormal (nor overflows), so the bits are the
+/// same as the one-pass-at-a-time sums; [`scale_safe`] checks that up front, and otherwise every
+/// pass uses the plain sums `0 + k0 a + k1 b + k2 c` (the reference arithmetic itself).
 pub(crate) fn rows3(
     buf: &mut [f32],
     w: usize,
@@ -185,7 +184,7 @@ pub(crate) fn rows3(
 ) {
     let n = kernels.len();
     debug_assert!(n >= 2 && kernels.iter().all(|k| k.len() == 3));
-    let unit = kernels.iter().all(|k| binomial(k));
+    let unit = kernels.iter().all(|k| binomial(k)) && scale_safe(buf, n, wy, wx);
     // `4^-2n`: two of the binomial's quarters per pass.
     let post = f32::from_bits((127 - 4 * n as u32) << 23);
     let kernels: Vec<[f32; 3]> = kernels
@@ -281,13 +280,53 @@ pub(crate) fn rows3(
     }
 }
 
+/// Whether [`rows3`] may leave the binomial's quarters out and scale back at the end with the
+/// same bits as summing `0 + a / 4 + b / 2 + c / 4` pass by pass. That holds when no product or
+/// sum of the plain arithmetic is subnormal and no scaled value overflows, which follows from:
+/// every input value is zero or in `[t, 2^100]` (no negative values, so sums never cancel, and
+/// nothing infinite or NaN), every weight in `wy` and `wx` is zero or in `[wmin, 1]`, and
+/// `t (wmin^2 / 16)^n >= 2^-126`: each pass multiplies a value by at least a quarter and a weight
+/// on each axis, and a sum of non-negative terms is at least each of them; the scaled values
+/// grow by at most 16 per pass. Zero weights give zero both ways. On the nebula (1080p, 4K,
+/// phone and thumbnail sizes) every binomial plane passes with room to spare: edge shares at
+/// least a half give `t = 2^-96`, and the smallest non-zero input is about `1 / 1020`.
+fn scale_safe(buf: &[f32], n: usize, wy: &[f32], wx: &[(usize, f32)]) -> bool {
+    let weights = wy.iter().chain(wx.iter().map(|(_, f)| f));
+    let mut wmin = 1f64;
+    for &f in weights {
+        if !(0.0..=1.0).contains(&f) {
+            return false;
+        }
+        if f > 0.0 {
+            wmin = wmin.min(f64::from(f));
+        }
+    }
+    // Powers of two from their bits (no `powi`: see docs/rustc-wasm-crash.md).
+    let mut t = f64::from_bits((1023 - 126) << 52);
+    for _ in 0..n {
+        t /= wmin * wmin / 16.0;
+    }
+    if t > 1.0 {
+        return false;
+    }
+    // For non-negative floats the bits order as the values; a negative value, infinity or NaN
+    // has bits above 2^100's. Zero (either sign) passes. `t` rounded up to an f32.
+    let lo = (t as f32).to_bits() + u32::from(f64::from(t as f32) < t);
+    let span = ((127 + 100) << 23) - lo;
+    let fits = |v: &f32| {
+        let b = v.to_bits();
+        (b << 1 == 0) | (b.wrapping_sub(lo) <= span)
+    };
+    let (chunks, rest) = buf.as_chunks::<32>();
+    chunks
+        .iter()
+        .all(|c| c.iter().fold(true, |ok, v| ok & fits(v)))
+        && rest.iter().all(fits)
+}
+
 /// The binomial `[1/4, 1/2, 1/4]` times 4.
-#[cfg_attr(not(test), allow(dead_code))]
 const UNIT: [f32; 3] = [1.0, 2.0, 1.0];
 
-// Until `fast::grid_blur` calls these (fast.rs is another track's file in round 12; the call is
-// in that track's hand-over), only the tests use them.
-#[cfg_attr(not(test), allow(dead_code))]
 /// Each row of `src` (`w` wide) convolved with the odd kernel `k` into `dst`, zeros outside,
 /// then the columns in `wx` scaled by their weight. Each output is `0 + k[0] s[x - r] + ...`
 /// over the taps whose source exists, in tap order.
@@ -316,9 +355,6 @@ pub(crate) fn rows(src: &[f32], dst: &mut [f32], w: usize, k: &[f32], wx: &[(usi
     }
 }
 
-// Until `fast::grid_blur` calls these (fast.rs is another track's file in round 12; the call is
-// in that track's hand-over), only the tests use them.
-#[cfg_attr(not(test), allow(dead_code))]
 /// Each column of `src` (`w` x `h`) convolved with the odd kernel `k` into `dst`, zeros outside,
 /// then each row scaled by its weight in `wy`: `0 + src[y - r] k[0] + ...` over the rows that
 /// exist, in tap order, times the weight where it is not 1.
@@ -782,5 +818,44 @@ mod tests {
             }
         }
         assert_eq!(cases, 8 * 4 * 2 * 3);
+    }
+
+    /// Inputs that could take the plain sums near or below the smallest normal value (tiny and
+    /// subnormal values, negative ones that cancel, tiny edge weights) fail [`scale_safe`], and
+    /// [`rows3`] then still gives the reference's bits; an ordinary plane passes it.
+    #[test]
+    fn rows3_without_scaling_where_values_could_underflow() {
+        let (w, h) = (23, 17);
+        let bin = vec![vec![0.25f32, 0.5, 0.25]; 5];
+        let mut rng = crate::rng::Rng::new(3.0);
+        let ones = |n: usize| vec![1f32; n];
+        let plain: Vec<f32> = (0..w * h).map(|_| rng.next() as f32).collect();
+        assert!(scale_safe(&plain, 5, &ones(h), &[]));
+        let tiny: Vec<f32> = plain.iter().map(|v| v * 1e-30).collect();
+        let sub: Vec<f32> = (0..w * h)
+            .map(|i| f32::from_bits(1 + i as u32 % 50))
+            .collect();
+        let signed: Vec<f32> = plain
+            .iter()
+            .enumerate()
+            .map(|(i, v)| if i % 2 == 0 { *v } else { -v })
+            .collect();
+        let mut edge = ones(h);
+        edge[0] = 1e-6;
+        let cases = [
+            (tiny, ones(h), false),
+            (sub, ones(h), false),
+            (signed, ones(h), false),
+            (plain.clone(), edge, false),
+            (plain, ones(h), true),
+        ];
+        for (plane, wy, safe) in cases {
+            assert_eq!(scale_safe(&plane, 5, &wy, &[]), safe);
+            let mut want = plane.clone();
+            reference(&mut want, w, h, &bin, &wy, &ones(w));
+            let mut got = plane;
+            rows3(&mut got, w, h, &bin, &wy, &[], &mut Vec::new());
+            assert_eq!(bits(&got), bits(&want), "safe {safe}");
+        }
     }
 }
