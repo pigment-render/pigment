@@ -723,7 +723,7 @@ fn normalise_edges(
         let mut q = share.to_vec();
         let mut t = vec![0f32; n];
         for k in &kernels {
-            rows(&q, &mut t, n, k);
+            rows(&q, &mut t, n, k, &[]);
             for ((o, &v), &f) in q.iter_mut().zip(&t).zip(share) {
                 *o = v * f;
             }
@@ -774,21 +774,22 @@ fn grid_blur(buf: &mut [f32], g: &Grid, sigma: f32, inside: &Inside, tmp: &mut V
             .iter()
             .skip(1)
             .fold(kernels[0].clone(), |acc, k| convolve(&acc, k));
-        cols(buf, tmp, w, h, &k);
-        rows(tmp, buf, w, &k);
+        cols(buf, tmp, w, h, &k, None);
+        rows(tmp, buf, w, &k, &[]);
         return;
     }
+    // Multiplying by a share of 1 changes nothing: only the rows and columns cut by the box edge
+    // are scaled.
+    let wx: Vec<(usize, f32)> = inside
+        .x
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, f)| f != 1.0)
+        .collect();
     for k in &kernels {
-        cols(buf, tmp, w, h, k);
-        for (row, &wy) in tmp.chunks_exact_mut(w).zip(&inside.y) {
-            row.iter_mut().for_each(|v| *v *= wy);
-        }
-        rows(tmp, buf, w, k);
-        for row in buf.chunks_exact_mut(w) {
-            for (v, &wx) in row.iter_mut().zip(&inside.x) {
-                *v *= wx;
-            }
-        }
+        cols(buf, tmp, w, h, k, Some(&inside.y));
+        rows(tmp, buf, w, k, &wx);
     }
 }
 
@@ -804,20 +805,77 @@ fn extend_edges(buf: &mut [f32], g: &Grid, inside: &Inside) {
 }
 
 /// [`extend_edges`] with the given weights per column (`wx`) and row (`wy`) in place of the
-/// cells' share of the box.
+/// cells' share of the box. Along y the same steps run a row at a time.
 fn extend_edges_by(buf: &mut [f32], g: &Grid, wx: &[f32], wy: &[f32]) {
-    let (w, h) = (g.gw, g.gh);
-    let fix = |line: &mut [f32], share: &[f32]| {
-        let valid = |f: f32| f >= MIN_SHARE;
-        for (v, &f) in line.iter_mut().zip(share) {
-            if valid(f) && f < 1.0 {
-                *v /= f;
+    let w = g.gw;
+    let fx = EdgeFix::new(wx);
+    for row in buf.chunks_exact_mut(w) {
+        fx.line(row);
+    }
+    let fy = EdgeFix::new(wy);
+    for &(y, f) in &fy.divide {
+        buf[y * w..(y + 1) * w].iter_mut().for_each(|v| *v /= f);
+    }
+    let Some((lo, hi)) = fy.ends else {
+        return;
+    };
+    let mut fill = |y: usize, a: usize, b: usize, d: f32| {
+        let (dst, src) = if y < a {
+            let (head, tail) = buf.split_at_mut(a * w);
+            (&mut head[y * w..(y + 1) * w], &tail[..])
+        } else {
+            let (head, tail) = buf.split_at_mut(y * w);
+            (&mut tail[..w], &head[..])
+        };
+        let off = if y < a { a * w } else { 0 };
+        let va = &src[a * w - off..][..w];
+        if a == b {
+            dst.copy_from_slice(va);
+        } else {
+            let vb = &src[b * w - off..][..w];
+            for ((o, &x), &z) in dst.iter_mut().zip(va).zip(vb) {
+                *o = (x + (x - z) * d).max(0.0);
             }
         }
-        let Some(lo) = share.iter().position(|&f| valid(f)) else {
+    };
+    for y in 0..lo {
+        fill(y, lo, (lo + 1).min(hi), (lo - y) as f32);
+    }
+    for y in hi + 1..g.gh {
+        fill(y, hi, hi.saturating_sub(1).max(lo), (y - hi) as f32);
+    }
+}
+
+/// One axis of [`extend_edges_by`]: the cells to divide by their weight (valid, under 1) and the
+/// first and last valid cell, past which cells are extrapolated.
+struct EdgeFix {
+    divide: Vec<(usize, f32)>,
+    ends: Option<(usize, usize)>,
+}
+
+impl EdgeFix {
+    fn new(share: &[f32]) -> EdgeFix {
+        let valid = |f: f32| f >= MIN_SHARE;
+        let divide = share
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, f)| valid(f) && f < 1.0)
+            .collect();
+        let ends = share.iter().position(|&f| valid(f)).map(|lo| {
+            let hi = share.iter().rposition(|&f| valid(f)).unwrap_or(lo);
+            (lo, hi)
+        });
+        EdgeFix { divide, ends }
+    }
+
+    fn line(&self, line: &mut [f32]) {
+        for &(i, f) in &self.divide {
+            line[i] /= f;
+        }
+        let Some((lo, hi)) = self.ends else {
             return;
         };
-        let hi = share.iter().rposition(|&f| valid(f)).unwrap_or(lo);
         let extrapolate = |line: &[f32], a: usize, b: usize, d: f32| {
             let va = line[a];
             if a == b {
@@ -831,19 +889,6 @@ fn extend_edges_by(buf: &mut [f32], g: &Grid, wx: &[f32], wy: &[f32]) {
         }
         for i in hi + 1..line.len() {
             line[i] = extrapolate(line, hi, hi.saturating_sub(1).max(lo), (i - hi) as f32);
-        }
-    };
-    for row in buf.chunks_exact_mut(w) {
-        fix(row, wx);
-    }
-    let mut col = vec![0f32; h];
-    for x in 0..w {
-        for (y, c) in col.iter_mut().enumerate() {
-            *c = buf[y * w + x];
-        }
-        fix(&mut col, wy);
-        for (y, c) in col.iter().enumerate() {
-            buf[y * w + x] = *c;
         }
     }
 }
@@ -906,48 +951,122 @@ fn convolve(a: &[f32], b: &[f32]) -> Vec<f32> {
     out
 }
 
-/// Each row of `src` (`w` wide) convolved with the odd kernel `k` into `dst`, zeros outside.
-/// Tap by tap over whole rows, which vectorises.
-fn rows(src: &[f32], dst: &mut [f32], w: usize, k: &[f32]) {
+/// Each row of `src` (`w` wide) convolved with the odd kernel `k` into `dst`, zeros outside,
+/// then the columns in `wx` scaled by their weight. Each output is `0 + k[0] src[x - r] + ...`
+/// over the taps whose source exists, in tap order: a three-tap kernel (every pass of the
+/// nebula's blurs) four outputs at a time, others one tap at a time over the whole row.
+fn rows(src: &[f32], dst: &mut [f32], w: usize, k: &[f32], wx: &[(usize, f32)]) {
     let r = k.len() / 2;
     for (s, d) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
-        d.fill(0.0);
         if s.iter().all(|&v| v == 0.0) {
+            d.fill(0.0);
             continue;
         }
-        for (j, &kv) in k.iter().enumerate() {
-            // dst[x] += kv * src[x + j - r], for the x where that source exists.
-            if j >= r {
-                let o = j - r;
-                if o < w {
-                    for (dv, sv) in d[..w - o].iter_mut().zip(&s[o..]) {
-                        *dv += kv * sv;
+        if let ([k0, k1, k2], true) = (k, w >= 2) {
+            let z = F4::splat(0.0);
+            let (k0, k1, k2) = (*k0, *k1, *k2);
+            let (f0, f1, f2) = (F4::splat(k0), F4::splat(k1), F4::splat(k2));
+            let inner = &mut d[1..w - 1];
+            let n = inner.len() / 4 * 4;
+            for (((o, a), b), c) in inner[..n]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(s.as_chunks::<4>().0)
+                .zip(s[1..].as_chunks::<4>().0)
+                .zip(s[2..].as_chunks::<4>().0)
+            {
+                *o = z
+                    .add(f0.mul(F4::load(a)))
+                    .add(f1.mul(F4::load(b)))
+                    .add(f2.mul(F4::load(c)))
+                    .to_array();
+            }
+            for x in 1 + n..w - 1 {
+                d[x] = 0.0 + k0 * s[x - 1] + k1 * s[x] + k2 * s[x + 1];
+            }
+            d[0] = 0.0 + k1 * s[0] + k2 * s[1];
+            d[w - 1] = 0.0 + k0 * s[w - 2] + k1 * s[w - 1];
+        } else {
+            d.fill(0.0);
+            for (j, &kv) in k.iter().enumerate() {
+                // dst[x] += kv * src[x + j - r], for the x where that source exists.
+                if j >= r {
+                    let o = j - r;
+                    if o < w {
+                        for (dv, sv) in d[..w - o].iter_mut().zip(&s[o..]) {
+                            *dv += kv * sv;
+                        }
                     }
-                }
-            } else {
-                let o = r - j;
-                if o < w {
-                    for (dv, sv) in d[o..].iter_mut().zip(&s[..w - o]) {
-                        *dv += kv * sv;
+                } else {
+                    let o = r - j;
+                    if o < w {
+                        for (dv, sv) in d[o..].iter_mut().zip(&s[..w - o]) {
+                            *dv += kv * sv;
+                        }
                     }
                 }
             }
         }
+        for &(i, f) in wx {
+            d[i] *= f;
+        }
     }
 }
 
-/// Each column of `src` (`w` x `h`) convolved with the odd kernel `k` into `dst`, zeros outside.
-fn cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, k: &[f32]) {
+/// Each column of `src` (`w` x `h`) convolved with the odd kernel `k` into `dst`, zeros outside,
+/// then each row scaled by its weight in `wy` (where it is not 1). Each output is
+/// `0 + src[lo] k[..] + ... + src[hi] k[..]` over the rows that exist: three taps four columns at
+/// a time, otherwise one tap at a time over the whole row.
+fn cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, k: &[f32], wy: Option<&[f32]>) {
     let r = k.len() / 2;
-    dst.fill(0.0);
     for y in 0..h {
         let lo = y.saturating_sub(r);
         let hi = (y + r).min(h - 1);
+        let taps = &k[lo + r - y..=hi + r - y];
+        let src = &src[lo * w..(hi + 1) * w];
         let out = &mut dst[y * w..(y + 1) * w];
-        for yi in lo..=hi {
-            let kv = k[yi + r - y];
-            for (o, v) in out.iter_mut().zip(&src[yi * w..(yi + 1) * w]) {
-                *o += v * kv;
+        let f = wy.map_or(1.0, |wy| wy[y]);
+        if let [k0, k1, k2] = taps {
+            let (k0, k1, k2) = (*k0, *k1, *k2);
+            let (f0, f1, f2) = (F4::splat(k0), F4::splat(k1), F4::splat(k2));
+            let (z, fv) = (F4::splat(0.0), F4::splat(f));
+            let (r0, rest) = src.split_at(w);
+            let (r1, r2) = rest.split_at(w);
+            let n = w / 4 * 4;
+            for (((o, a), b), c) in out[..n]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(r0.as_chunks::<4>().0)
+                .zip(r1.as_chunks::<4>().0)
+                .zip(r2.as_chunks::<4>().0)
+            {
+                let mut v = z
+                    .add(F4::load(a).mul(f0))
+                    .add(F4::load(b).mul(f1))
+                    .add(F4::load(c).mul(f2));
+                if f != 1.0 {
+                    v = v.mul(fv);
+                }
+                *o = v.to_array();
+            }
+            for x in n..w {
+                let mut v = 0.0 + r0[x] * k0 + r1[x] * k1 + r2[x] * k2;
+                if f != 1.0 {
+                    v *= f;
+                }
+                out[x] = v;
+            }
+        } else {
+            out.fill(0.0);
+            for (t, &kv) in taps.iter().enumerate() {
+                for (o, v) in out.iter_mut().zip(&src[t * w..(t + 1) * w]) {
+                    *o += v * kv;
+                }
+            }
+            if f != 1.0 {
+                out.iter_mut().for_each(|v| *v *= f);
             }
         }
     }
@@ -2626,6 +2745,246 @@ mod tests {
                 "colour {c8}: mean gap {mean:.4} levels, model {model:.4}"
             );
         }
+    }
+
+    /// The grid blur and edge handling as written before round 9 (whole-buffer sweeps, one tap at
+    /// a time, columns copied out one by one): the reference for the ones in use.
+    mod blur_reference {
+        use super::super::{Grid, Inside, MIN_SHARE, convolve, pass_kernels, reaches_edge};
+
+        pub(super) fn rows(src: &[f32], dst: &mut [f32], w: usize, k: &[f32]) {
+            let r = k.len() / 2;
+            for (s, d) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+                d.fill(0.0);
+                if s.iter().all(|&v| v == 0.0) {
+                    continue;
+                }
+                for (j, &kv) in k.iter().enumerate() {
+                    if j >= r {
+                        let o = j - r;
+                        if o < w {
+                            for (dv, sv) in d[..w - o].iter_mut().zip(&s[o..]) {
+                                *dv += kv * sv;
+                            }
+                        }
+                    } else {
+                        let o = r - j;
+                        if o < w {
+                            for (dv, sv) in d[o..].iter_mut().zip(&s[..w - o]) {
+                                *dv += kv * sv;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, k: &[f32]) {
+            let r = k.len() / 2;
+            dst.fill(0.0);
+            for y in 0..h {
+                let lo = y.saturating_sub(r);
+                let hi = (y + r).min(h - 1);
+                let out = &mut dst[y * w..(y + 1) * w];
+                for yi in lo..=hi {
+                    let kv = k[yi + r - y];
+                    for (o, v) in out.iter_mut().zip(&src[yi * w..(yi + 1) * w]) {
+                        *o += v * kv;
+                    }
+                }
+            }
+        }
+
+        pub(super) fn grid_blur(buf: &mut [f32], g: &Grid, sigma: f32, inside: &Inside) {
+            let kernels = pass_kernels(sigma, g.s);
+            if kernels.is_empty() {
+                return;
+            }
+            let (w, h) = (g.gw, g.gh);
+            let touches = reaches_edge(buf, g, &kernels, inside);
+            let mut tmp = vec![0f32; w * h];
+            if !touches {
+                let k = kernels
+                    .iter()
+                    .skip(1)
+                    .fold(kernels[0].clone(), |acc, k| convolve(&acc, k));
+                cols(buf, &mut tmp, w, h, &k);
+                rows(&tmp, buf, w, &k);
+                return;
+            }
+            for k in &kernels {
+                cols(buf, &mut tmp, w, h, k);
+                for (row, &wy) in tmp.chunks_exact_mut(w).zip(&inside.y) {
+                    row.iter_mut().for_each(|v| *v *= wy);
+                }
+                rows(&tmp, buf, w, k);
+                for row in buf.chunks_exact_mut(w) {
+                    for (v, &wx) in row.iter_mut().zip(&inside.x) {
+                        *v *= wx;
+                    }
+                }
+            }
+        }
+
+        pub(super) fn extend_edges_by(buf: &mut [f32], g: &Grid, wx: &[f32], wy: &[f32]) {
+            let (w, h) = (g.gw, g.gh);
+            let fix = |line: &mut [f32], share: &[f32]| {
+                let valid = |f: f32| f >= MIN_SHARE;
+                for (v, &f) in line.iter_mut().zip(share) {
+                    if valid(f) && f < 1.0 {
+                        *v /= f;
+                    }
+                }
+                let Some(lo) = share.iter().position(|&f| valid(f)) else {
+                    return;
+                };
+                let hi = share.iter().rposition(|&f| valid(f)).unwrap_or(lo);
+                let extrapolate = |line: &[f32], a: usize, b: usize, d: f32| {
+                    let va = line[a];
+                    if a == b {
+                        va
+                    } else {
+                        (va + (va - line[b]) * d).max(0.0)
+                    }
+                };
+                for i in 0..lo {
+                    line[i] = extrapolate(line, lo, (lo + 1).min(hi), (lo - i) as f32);
+                }
+                for i in hi + 1..line.len() {
+                    line[i] = extrapolate(line, hi, hi.saturating_sub(1).max(lo), (i - hi) as f32);
+                }
+            };
+            for row in buf.chunks_exact_mut(w) {
+                fix(row, wx);
+            }
+            let mut col = vec![0f32; h];
+            for x in 0..w {
+                for (y, c) in col.iter_mut().enumerate() {
+                    *c = buf[y * w + x];
+                }
+                fix(&mut col, wy);
+                for (y, c) in col.iter().enumerate() {
+                    buf[y * w + x] = *c;
+                }
+            }
+        }
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// Test planes: smooth values with empty rows, empty columns and empty corners, and a
+    /// plane whose content stays clear of the box edge (the folded kernel's case).
+    fn blur_planes(g: &Grid, inside: &Inside, rng: &mut crate::rng::Rng) -> Vec<Vec<f32>> {
+        let (w, h) = (g.gw, g.gh);
+        let mut a = vec![0f32; w * h];
+        for (k, v) in a.iter_mut().enumerate() {
+            let (x, y) = (k % w, k / w);
+            if y % 9 == 4 || x % 13 == 7 || (x < w / 4 && y < h / 3) {
+                continue;
+            }
+            *v = rng.next() as f32;
+        }
+        let mut c = vec![0f32; w * h];
+        let (cx, cy) = (
+            (inside.x_lo + inside.x_hi) / 2,
+            (inside.y_lo + inside.y_hi) / 2,
+        );
+        c[cy * w + cx] = 1.0;
+        vec![a, c, vec![0.0; w * h]]
+    }
+
+    /// The grid blur, `extend_edges` and `normalise_edges` give the round 8 code's values bit for
+    /// bit: steps 2 to 16, the nebula's sigmas and the small-sigma kernels, boxes on and off the
+    /// cell edges, grids from 1 to hundreds of cells across.
+    #[test]
+    fn grid_blur_matches_the_reference() {
+        let mut rng = crate::rng::Rng::new(9.0);
+        let boxes = [
+            Bounds {
+                x0: 0,
+                y0: 0,
+                x1: 301,
+                y1: 157,
+            },
+            Bounds {
+                x0: -13,
+                y0: 7,
+                x1: 211,
+                y1: 99,
+            },
+            Bounds {
+                x0: 5,
+                y0: -3,
+                x1: 64,
+                y1: 40,
+            },
+            Bounds {
+                x0: 3,
+                y0: 1,
+                x1: 9,
+                y1: 50,
+            },
+        ];
+        let mut cases = 0;
+        for b in boxes {
+            for (s, sigma) in [
+                (2, 2.7f32),
+                (2, 1.2),
+                (3, 4.0),
+                (6, 8.64),
+                (10, 12.96),
+                (16, 194.4),
+                (16, 30.0),
+            ] {
+                for anchor in [(0.0, 0.0), (0.5, -3.25)] {
+                    let g = Grid::covering(b, s, anchor);
+                    let inside = Inside::new(&g, b);
+                    for plane in blur_planes(&g, &inside, &mut rng) {
+                        let mut want = plane.clone();
+                        blur_reference::grid_blur(&mut want, &g, sigma, &inside);
+                        let mut got = plane.clone();
+                        grid_blur(&mut got, &g, sigma, &inside, &mut Vec::new());
+                        assert_eq!(bits(&got), bits(&want), "blur {b:?} {s} {sigma}");
+
+                        blur_reference::extend_edges_by(&mut want, &g, &inside.x, &inside.y);
+                        extend_edges(&mut got, &g, &inside);
+                        assert_eq!(bits(&got), bits(&want), "extend {b:?} {s} {sigma}");
+
+                        let mut want = [plane.clone()];
+                        let mut got = vec![plane];
+                        let edge = normalise_edges(&mut got, &g, sigma, &inside, b);
+                        // The reference: the same profile, then the reference extension.
+                        let kernels = pass_kernels(sigma, g.s);
+                        let profile = |share: &[f32]| {
+                            let n = share.len();
+                            let mut q = share.to_vec();
+                            let mut t = vec![0f32; n];
+                            for k in &kernels {
+                                blur_reference::rows(&q, &mut t, n, k);
+                                for ((o, &v), &f) in q.iter_mut().zip(&t).zip(share) {
+                                    *o = v * f;
+                                }
+                            }
+                            q
+                        };
+                        let (qx, qy) = (profile(&inside.x), profile(&inside.y));
+                        let valid = |q: &[f32]| q.iter().any(|&v| v >= MIN_SHARE);
+                        if valid(&qx) && valid(&qy) {
+                            assert!(edge.is_some());
+                            blur_reference::extend_edges_by(&mut want[0], &g, &qx, &qy);
+                        } else {
+                            assert!(edge.is_none());
+                            blur_reference::extend_edges_by(&mut want[0], &g, &inside.x, &inside.y);
+                        }
+                        assert_eq!(bits(&got[0]), bits(&want[0]), "normalise {b:?} {s} {sigma}");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 4 * 7 * 2 * 3);
     }
 
     /// A box narrower than a cell on one axis: no cell's profile is large enough to divide by,
