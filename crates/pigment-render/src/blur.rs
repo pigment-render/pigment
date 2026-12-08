@@ -9,6 +9,8 @@
 //!
 //! [`gaussian`] is the single entry point and picks the method.
 
+use crate::simd::F4;
+
 const STEPS: usize = 5;
 
 /// Box radii for a sigma, identical to resvg's `create_box_gauss`.
@@ -154,6 +156,366 @@ pub fn box_blur_8bit(
     }
 }
 
+// Until `fast::grid_blur` calls these (fast.rs is another track's file in round 12; the call is
+// in that track's hand-over), only the tests use them.
+#[cfg_attr(not(test), allow(dead_code))]
+/// The masked passes of Fast's grid blur (`fast::grid_blur`) when every kernel has three taps
+/// (every blur of the nebula): each pass a column convolution (rows `y - 1..=y + 1`, zeros past
+/// the plane, times the row's share `wy[y]`), then a row convolution of that (zeros past the row,
+/// the columns of `wx` times their share). Every value is the same sum, in the same order, as
+/// that pass by pass over whole planes, so the result is the same bit for bit.
+///
+/// All the passes run a row at a time, each pass a row behind the one before, so the rows in
+/// flight stay in cache; each pass keeps its last three rows in `ring` and the last pass writes
+/// into `buf`, at least a row behind the rows the first one still reads. Each row is only worked
+/// over the columns where it, or the rows it reads, are not zero, growing by a cell per pass.
+///
+/// When every kernel is the binomial `[1/4, 1/2, 1/4]` (each of resvg's boxes of width 5 on a
+/// step 2 grid: the nebula's filaments), each convolution sums `(a + 2 b) + c` and leaves its
+/// `/ 4` out; the last pass scales its rows back by `4^-2n` at once. Scaling by a power of two
+/// commutes with rounding (the values are never subnormal), so the bits are the same.
+pub(crate) fn rows3(
+    buf: &mut [f32],
+    w: usize,
+    h: usize,
+    kernels: &[Vec<f32>],
+    wy: &[f32],
+    wx: &[(usize, f32)],
+    ring: &mut Vec<f32>,
+) {
+    let n = kernels.len();
+    debug_assert!(n >= 2 && kernels.iter().all(|k| k.len() == 3));
+    let unit = kernels.iter().all(|k| binomial(k));
+    // `4^-2n`: two of the binomial's quarters per pass.
+    let post = f32::from_bits((127 - 4 * n as u32) << 23);
+    let kernels: Vec<[f32; 3]> = kernels
+        .iter()
+        .map(|k| if unit { UNIT } else { [k[0], k[1], k[2]] })
+        .collect();
+    // Pass p's row y lives in ring row `p * 3 + y % 3` (the last pass writes `buf`), zero
+    // outside its span in `spans`.
+    ring.clear();
+    ring.resize((n - 1) * 3 * w, 0.0);
+    let mut spans = vec![(0usize, 0usize); (n - 1) * 3];
+    // The input rows' spans, before the last pass overwrites them: each found just before the
+    // first pass reads its row, so the row is in cache when it does.
+    let mut input = vec![(0usize, 0usize); h];
+    input[0] = nonzero(&buf[..w]);
+    // One column result.
+    let mut v = vec![0f32; w];
+    let union = |a: (usize, usize), b: (usize, usize)| match (a.0 < a.1, b.0 < b.1) {
+        (false, _) => b,
+        (_, false) => a,
+        _ => (a.0.min(b.0), a.1.max(b.1)),
+    };
+    for step in 0..h + n - 1 {
+        for (p, k) in kernels.iter().enumerate() {
+            let Some(y) = step.checked_sub(p).filter(|&y| y < h) else {
+                continue;
+            };
+            let (lo, hi) = (y.saturating_sub(1), (y + 1).min(h - 1));
+            if p == 0 && hi > y {
+                input[hi] = nonzero(&buf[hi * w..(hi + 1) * w]);
+            }
+            let taps = &k[lo + 1 - y..=hi + 1 - y];
+            let span_of = |yi: usize| {
+                if p == 0 {
+                    input[yi]
+                } else {
+                    spans[(p - 1) * 3 + yi % 3]
+                }
+            };
+            let cs = (lo..=hi).map(span_of).fold((0, 0), union);
+            // The row convolution reaches a cell past the column result's span on each side.
+            let rs = if cs.0 < cs.1 {
+                (cs.0.saturating_sub(1), (cs.1 + 1).min(w))
+            } else {
+                cs
+            };
+            {
+                let row = |yi: usize| -> &[f32] {
+                    if p == 0 {
+                        &buf[yi * w..(yi + 1) * w]
+                    } else {
+                        let at = ((p - 1) * 3 + yi % 3) * w;
+                        &ring[at..at + w]
+                    }
+                };
+                let src = [row(lo), row((lo + 1).min(hi)), row(hi)];
+                col_line(&src[..=hi - lo], taps, wy[y], &mut v, cs.0, cs.1);
+                // The row pass reads one cell past `rs`, two past `cs`: zero there.
+                if cs.0 < cs.1 {
+                    v[cs.0.saturating_sub(2)..cs.0].fill(0.0);
+                    v[cs.1..(cs.1 + 2).min(w)].fill(0.0);
+                }
+            }
+            let last = p + 1 == n;
+            let (out, old) = if last {
+                (&mut buf[y * w..(y + 1) * w], input[y])
+            } else {
+                let slot = p * 3 + y % 3;
+                let old = std::mem::replace(&mut spans[slot], rs);
+                (&mut ring[slot * w..(slot + 1) * w], old)
+            };
+            // Whatever the row held outside its new span goes back to zero.
+            if rs.0 >= rs.1 {
+                out[old.0..old.1].fill(0.0);
+                continue;
+            }
+            if old.0 < old.1 {
+                if old.0 < rs.0 {
+                    out[old.0..old.1.min(rs.0)].fill(0.0);
+                }
+                if old.1 > rs.1 {
+                    out[old.0.max(rs.1)..old.1].fill(0.0);
+                }
+            }
+            let post = if unit && last { post } else { 1.0 };
+            row_line(&v, out, k, post, rs.0, rs.1);
+            for &(i, f) in wx {
+                if (rs.0..rs.1).contains(&i) {
+                    out[i] *= f;
+                }
+            }
+        }
+    }
+}
+
+/// The binomial `[1/4, 1/2, 1/4]` times 4.
+#[cfg_attr(not(test), allow(dead_code))]
+const UNIT: [f32; 3] = [1.0, 2.0, 1.0];
+
+// Until `fast::grid_blur` calls these (fast.rs is another track's file in round 12; the call is
+// in that track's hand-over), only the tests use them.
+#[cfg_attr(not(test), allow(dead_code))]
+/// Each row of `src` (`w` wide) convolved with the odd kernel `k` into `dst`, zeros outside,
+/// then the columns in `wx` scaled by their weight. Each output is `0 + k[0] s[x - r] + ...`
+/// over the taps whose source exists, in tap order.
+pub(crate) fn rows(src: &[f32], dst: &mut [f32], w: usize, k: &[f32], wx: &[(usize, f32)]) {
+    let r = k.len() / 2;
+    for (s, d) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+        if k.len() != 3 && s.iter().all(|&v| v == 0.0) {
+            // A long kernel costs far more than a look for an empty row.
+            d.fill(0.0);
+            continue;
+        }
+        d.fill(0.0);
+        for (j, &kv) in k.iter().enumerate() {
+            // d[x] += kv * s[x + j - r], for the x where that source exists.
+            let x0 = r.saturating_sub(j);
+            let x1 = w.min((w + r).saturating_sub(j));
+            if x0 < x1 {
+                for (dv, sv) in d[x0..x1].iter_mut().zip(&s[x0 + j - r..]) {
+                    *dv += kv * sv;
+                }
+            }
+        }
+        for &(i, f) in wx {
+            d[i] *= f;
+        }
+    }
+}
+
+// Until `fast::grid_blur` calls these (fast.rs is another track's file in round 12; the call is
+// in that track's hand-over), only the tests use them.
+#[cfg_attr(not(test), allow(dead_code))]
+/// Each column of `src` (`w` x `h`) convolved with the odd kernel `k` into `dst`, zeros outside,
+/// then each row scaled by its weight in `wy`: `0 + src[y - r] k[0] + ...` over the rows that
+/// exist, in tap order, times the weight where it is not 1.
+pub(crate) fn cols(
+    src: &[f32],
+    dst: &mut [f32],
+    w: usize,
+    h: usize,
+    k: &[f32],
+    wy: Option<&[f32]>,
+) {
+    let r = k.len() / 2;
+    for y in 0..h {
+        let lo = y.saturating_sub(r);
+        let hi = (y + r).min(h - 1);
+        let taps = &k[lo + r - y..=hi + r - y];
+        let f = wy.map_or(1.0, |wy| wy[y]);
+        let out = &mut dst[y * w..(y + 1) * w];
+        out.fill(0.0);
+        for (row, &kv) in src[lo * w..(hi + 1) * w].chunks_exact(w).zip(taps) {
+            for (o, v) in out.iter_mut().zip(row) {
+                *o += v * kv;
+            }
+        }
+        if f != 1.0 {
+            out.iter_mut().for_each(|v| *v *= f);
+        }
+    }
+}
+
+/// Columns `lo..hi` of one output row of [`rows3`]'s column convolution: `0 + src[0] taps[0] +
+/// src[1] taps[1] + ...` (the source rows that exist and their taps, in order), times `f` where
+/// it is not 1. Three taps four columns at a time (taps [`UNIT`] as `(a + 2 b) + c`), the last
+/// few as one more group of four ending at `hi` (the same values again where it overlaps);
+/// otherwise one at a time.
+fn col_line(src: &[&[f32]], taps: &[f32], f: f32, out: &mut [f32], lo: usize, hi: usize) {
+    let out = &mut out[lo..hi];
+    let m = out.len();
+    if let ([k0, k1, k2], [r0, r1, r2], true) = (taps, src, m >= 4) {
+        let (r0, r1, r2) = (&r0[lo..hi], &r1[lo..hi], &r2[lo..hi]);
+        let unit = taps == UNIT;
+        let (z, fv) = (F4::splat(0.0), F4::splat(f));
+        let (f0, f1, f2) = (F4::splat(*k0), F4::splat(*k1), F4::splat(*k2));
+        let quads = |out: &mut [f32], at: usize, n: usize| {
+            let quads = out[at..at + n]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(r0[at..].as_chunks::<4>().0)
+                .zip(r1[at..].as_chunks::<4>().0)
+                .zip(r2[at..].as_chunks::<4>().0);
+            match (unit, f != 1.0) {
+                (true, false) => {
+                    for (((o, a), b), c) in quads {
+                        let b = F4::load(b);
+                        *o = F4::load(a).add(b.add(b)).add(F4::load(c)).to_array();
+                    }
+                }
+                (unit, scale) => {
+                    for (((o, a), b), c) in quads {
+                        let mut v = if unit {
+                            let b = F4::load(b);
+                            F4::load(a).add(b.add(b)).add(F4::load(c))
+                        } else {
+                            z.add(F4::load(a).mul(f0))
+                                .add(F4::load(b).mul(f1))
+                                .add(F4::load(c).mul(f2))
+                        };
+                        if scale {
+                            v = v.mul(fv);
+                        }
+                        *o = v.to_array();
+                    }
+                }
+            }
+        };
+        let n = m / 4 * 4;
+        quads(out, 0, n);
+        if n < m {
+            quads(out, m - 4, 4);
+        }
+    } else {
+        for (x, o) in out.iter_mut().enumerate() {
+            let v = src
+                .iter()
+                .zip(taps)
+                .fold(0.0, |a, (row, &kv)| a + row[lo + x] * kv);
+            *o = if f != 1.0 { v * f } else { v };
+        }
+    }
+}
+
+/// Outputs `lo..hi` of one row `s` convolved with the three-tap kernel `k` into `d`, zeros
+/// outside the row: `0 + k0 s[x - 1] + k1 s[x] + k2 s[x + 1]` (`(l + 2 m) + r` for [`UNIT`]), the
+/// taps past the row left out, times `post` where it is not 1; four outputs at a time inside the
+/// row, the last few as one more group of four ending at the last (the same values again where
+/// it overlaps).
+fn row_line(s: &[f32], d: &mut [f32], k: &[f32; 3], post: f32, lo: usize, hi: usize) {
+    let w = s.len();
+    let [k0, k1, k2] = *k;
+    let scale = |v: f32| if post != 1.0 { v * post } else { v };
+    if w < 2 {
+        d[0] = scale(0.0 + k1 * s[0]);
+        return;
+    }
+    // Outputs with both neighbours inside the row: `a..b`.
+    let (a, b) = (lo.max(1), hi.min(w - 1));
+    if b >= a + 4 {
+        let unit = *k == UNIT;
+        let (z, pv) = (F4::splat(0.0), F4::splat(post));
+        let (f0, f1, f2) = (F4::splat(k0), F4::splat(k1), F4::splat(k2));
+        let quads = |d: &mut [f32], at: usize, n: usize| {
+            let quads = d[at..at + n]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(s[at - 1..].as_chunks::<4>().0)
+                .zip(s[at..].as_chunks::<4>().0)
+                .zip(s[at + 1..].as_chunks::<4>().0);
+            match (unit, post != 1.0) {
+                (true, false) => {
+                    for (((o, l), m), r) in quads {
+                        let m = F4::load(m);
+                        *o = F4::load(l).add(m.add(m)).add(F4::load(r)).to_array();
+                    }
+                }
+                (true, true) => {
+                    for (((o, l), m), r) in quads {
+                        let m = F4::load(m);
+                        *o = pv
+                            .mul(F4::load(l).add(m.add(m)).add(F4::load(r)))
+                            .to_array();
+                    }
+                }
+                (false, _) => {
+                    for (((o, l), m), r) in quads {
+                        *o = z
+                            .add(f0.mul(F4::load(l)))
+                            .add(f1.mul(F4::load(m)))
+                            .add(f2.mul(F4::load(r)))
+                            .to_array();
+                    }
+                }
+            }
+        };
+        let n = (b - a) / 4 * 4;
+        quads(d, a, n);
+        if a + n < b {
+            quads(d, b - 4, 4);
+        }
+    } else {
+        for x in a..b {
+            d[x] = scale(0.0 + k0 * s[x - 1] + k1 * s[x] + k2 * s[x + 1]);
+        }
+    }
+    if lo == 0 {
+        d[0] = scale(0.0 + k1 * s[0] + k2 * s[1]);
+    }
+    if hi == w {
+        d[w - 1] = scale(0.0 + k0 * s[w - 2] + k1 * s[w - 1]);
+    }
+}
+
+/// Whether `k` is `[1/4, 1/2, 1/4]`.
+fn binomial(k: &[f32]) -> bool {
+    k == [0.25, 0.5, 0.25]
+}
+
+/// The columns `lo..hi` of `row` outside of which it is zero (an empty range for a zero row).
+fn nonzero(row: &[f32]) -> (usize, usize) {
+    // Eight cells at a time: any bit but the sign set is a value other than zero.
+    let any = |c: &[f32; 8]| c.iter().fold(0u32, |a, v| a | v.to_bits()) << 1 != 0;
+    let (chunks, _) = row.as_chunks::<8>();
+    let first = chunks
+        .iter()
+        .position(any)
+        .map_or(chunks.len() * 8, |i| i * 8);
+    let Some(a) = row[first..]
+        .iter()
+        .position(|&v| v != 0.0)
+        .map(|i| i + first)
+    else {
+        return (0, 0);
+    };
+    // From the end: whole chunks of eight past the last one with a value, then cell by cell.
+    let n8 = row.len() / 8 * 8;
+    let tail = row[n8..].iter().rposition(|&v| v != 0.0).map(|i| i + n8);
+    let b = tail.unwrap_or_else(|| {
+        let c = chunks.iter().rposition(any).unwrap_or(0);
+        row[..(c + 1) * 8]
+            .iter()
+            .rposition(|&v| v != 0.0)
+            .unwrap_or(a)
+    });
+    (a, b + 1)
+}
+
 // ---------------------------------------------------------------------------------------------
 // IIR blur attribution.
 //
@@ -277,4 +639,148 @@ pub fn iir_8bit(buf: &mut [f64], w: usize, h: usize, sigma: f32) {
     }
     let post_scale = ((dnu * dnu).sqrt() / (lambda * lambda).sqrt()).powi(2 * steps as i32);
     buf.iter_mut().for_each(|v| *v *= post_scale);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One pass at a time over whole planes, one value at a time, in the documented order:
+    /// columns (`0 + s0 t0 + ...` over the rows that exist, times `wy[y]` where not 1), then rows
+    /// (`0 + k0 s[x - 1] + ...` over the cells that exist, then the `wx` weights).
+    fn reference(buf: &mut [f32], w: usize, h: usize, ks: &[Vec<f32>], wy: &[f32], wx: &[f32]) {
+        let mut t = vec![0f32; w * h];
+        for k in ks {
+            let r = k.len() / 2;
+            for y in 0..h {
+                for x in 0..w {
+                    let mut v = 0.0;
+                    for (j, &kv) in k.iter().enumerate() {
+                        if let Some(yi) = (y + j).checked_sub(r).filter(|&yi| yi < h) {
+                            v += buf[yi * w + x] * kv;
+                        }
+                    }
+                    t[y * w + x] = if wy[y] != 1.0 { v * wy[y] } else { v };
+                }
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let mut v = 0.0;
+                    for (j, &kv) in k.iter().enumerate() {
+                        if let Some(xi) = (x + j).checked_sub(r).filter(|&xi| xi < w) {
+                            v += kv * t[y * w + xi];
+                        }
+                    }
+                    buf[y * w + x] = if wx[x] != 1.0 { v * wx[x] } else { v };
+                }
+            }
+        }
+    }
+
+    /// Planes with zero rows, zero runs inside rows, a lone cell and edge cells.
+    fn planes(w: usize, h: usize, rng: &mut crate::rng::Rng) -> Vec<Vec<f32>> {
+        let mut out = Vec::new();
+        let mut a = vec![0f32; w * h];
+        for (i, v) in a.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            if y % 7 != 3 && !(w / 5..w / 2).contains(&x) && (x + 2 * y) % 11 != 0 {
+                *v = rng.next() as f32;
+            }
+        }
+        out.push(a);
+        let mut b = vec![0f32; w * h];
+        b[(h / 2) * w + w / 3] = 1.0;
+        b[w - 1] = 0.5;
+        b[(h - 1) * w] = 0.25;
+        out.push(b);
+        out.push((0..w * h).map(|_| rng.next() as f32).collect());
+        out
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// [`rows3`], [`rows`] and [`cols`] give the reference's values bit for bit: the binomial
+    /// (scaled by 4 inside [`rows3`]), a non-binomial box, the two mixed, with and without edge
+    /// weights, on planes from one cell to many across.
+    #[test]
+    fn grid_passes_match_the_reference() {
+        let mut rng = crate::rng::Rng::new(12.0);
+        let bin = vec![0.25f32, 0.5, 0.25];
+        let boxk = vec![0.1944f32, 0.6111, 0.1944];
+        let long: Vec<f32> = {
+            let mut k = [1f32; 19];
+            k[0] = 0.3;
+            k[18] = 0.3;
+            let t: f32 = k.iter().sum();
+            k.iter().map(|v| v / t).collect()
+        };
+        let mut cases = 0;
+        for (w, h) in [
+            (1, 1),
+            (1, 9),
+            (9, 1),
+            (2, 3),
+            (5, 4),
+            (13, 7),
+            (64, 33),
+            (137, 41),
+        ] {
+            for ks in [
+                vec![bin.clone(); 5],
+                vec![boxk.clone(); 5],
+                vec![bin.clone(), bin.clone(), boxk.clone()],
+                vec![boxk.clone(), bin.clone()],
+            ] {
+                for weighted in [false, true] {
+                    let edge = |n: usize, i: usize| {
+                        if weighted && (i == 0 || i + 1 == n) {
+                            0.375
+                        } else {
+                            1.0
+                        }
+                    };
+                    let wy: Vec<f32> = (0..h).map(|y| edge(h, y)).collect();
+                    let wxf: Vec<f32> = (0..w).map(|x| edge(w, x)).collect();
+                    let wx: Vec<(usize, f32)> = wxf
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|&(_, f)| f != 1.0)
+                        .collect();
+                    for plane in planes(w, h, &mut rng) {
+                        let mut want = plane.clone();
+                        reference(&mut want, w, h, &ks, &wy, &wxf);
+                        let mut got = plane.clone();
+                        rows3(&mut got, w, h, &ks, &wy, &wx, &mut Vec::new());
+                        assert_eq!(bits(&got), bits(&want), "rows3 {w}x{h} {ks:?} {weighted}");
+                        let mut got = plane.clone();
+                        let mut t = vec![0f32; w * h];
+                        for k in &ks {
+                            cols(&got, &mut t, w, h, k, Some(&wy));
+                            rows(&t, &mut got, w, k, &wx);
+                        }
+                        assert_eq!(bits(&got), bits(&want), "rows/cols {w}x{h} {ks:?}");
+                        cases += 1;
+                    }
+                }
+            }
+            // A long kernel through `rows` and `cols`, as the haze's passes run.
+            for plane in planes(w, h, &mut rng) {
+                let ks = vec![long.clone(); 2];
+                let (wy, wxf) = (vec![1f32; h], vec![1f32; w]);
+                let mut want = plane.clone();
+                reference(&mut want, w, h, &ks, &wy, &wxf);
+                let mut got = plane.clone();
+                let mut t = vec![0f32; w * h];
+                for k in &ks {
+                    cols(&got, &mut t, w, h, k, None);
+                    rows(&t, &mut got, w, k, &[]);
+                }
+                assert_eq!(bits(&got), bits(&want), "long {w}x{h}");
+            }
+        }
+        assert_eq!(cases, 8 * 4 * 2 * 3);
+    }
 }
