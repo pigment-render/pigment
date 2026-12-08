@@ -16,6 +16,7 @@ pub mod encode;
 mod fast;
 mod layer;
 pub mod profile;
+mod raster;
 mod render;
 pub mod rng;
 #[doc(hidden)]

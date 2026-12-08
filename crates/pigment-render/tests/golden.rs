@@ -1,9 +1,11 @@
 //! Exact gives the same bytes as HEAD 6e8f9d6 (before the coarse frame), and so does Fast with
 //! the coarse frame off for cases without flat noise layers: the hashes below were made by
 //! rendering `golden/cases.rs` with that commit, except the Fast cases marked with a later round
-//! (they hold flat noise layers, which rounds 5 and 6 changed, see below). Covers opaque and
-//! transparent output, and a fractional view offset. Fast as shipped (coarse frame on) and Exact
-//! are also pinned to HEAD 8a21b19, before Turbo, with the same exceptions.
+//! (they hold noise layers: round 5 changed the colour of flat noise layers, round 6 the noise
+//! values through the polynomial turbulence and the gas's mask through the direct blob mask, see
+//! below). Covers opaque and transparent output, and a fractional view offset. Fast as shipped
+//! (coarse frame on) and Exact are also pinned to HEAD 8a21b19, before Turbo, with the same
+//! exceptions.
 //!
 //! Task 11 round 5 changed Fast's flat noise layers (their colour now loses what resvg's
 //! separate truncation of each colour channel takes off, `fast::trunc_loss`), so every Fast and
@@ -25,6 +27,10 @@
 //! 1920x1080 (the mask's grid unchanged), 92,568 at 3840x2160 (the mask on step 2 instead of 1),
 //! none by more. Against Exact each reads the same to the second decimal (1080p Fast 53.85 dB,
 //! 99.769% within 2, max 4; 4K Fast 54.10 dB, 99.843% to 99.845% within 2).
+//!
+//! Task 11 round 7 draws small solid and simple radial ellipses (the nebula's stars and glows)
+//! with `crate::raster`, a copy of tiny-skia's anti-aliased fill for that case, in every
+//! quality. It writes tiny-skia's bytes, so no pin here moved.
 
 #[allow(dead_code)]
 mod cases {

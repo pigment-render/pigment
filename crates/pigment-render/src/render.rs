@@ -332,7 +332,8 @@ impl Target<'_> {
         // `div255(v) = (v + 255) >> 8`. `d` is the cell rounded to 8 bits (merged layers under
         // this op lose their extra precision here). Four channels at once in f32, where every
         // step is exact: `d (255 - sa) + 255` is a whole number under 2^16, and times 1/256
-        // then floored it is the shift. An opaque pixel replaces the cell (`d (255 - 255) + 255`
+        // then floored it is the shift. A NaN cell counts as 0 (`max_num`), as the scalar
+        // clamp and cast did, on every target. An opaque pixel replaces the cell (`d (255 - 255) + 255`
         // shifts to 0): its levels over 255, from a table. Four pixels with no alpha are skipped
         // at once.
         // The alpha bytes of four RGBA pixels read little-endian.
@@ -351,7 +352,7 @@ impl Target<'_> {
                     255 => *o = p.map(|c| LEVELS[usize::from(c)]),
                     a => {
                         let ia = F4::splat(f32::from(255 - a));
-                        let d = F4::load(o).mul(k255).nearest().max(zero).min(k255);
+                        let d = F4::load(o).mul(k255).nearest().max_num(zero).min(k255);
                         let shifted = d.mul(ia).add(k255).mul(inv256).floor();
                         *o = F4::from_u8(p).add(shifted).min(k255).div(k255).to_array();
                     }
@@ -866,13 +867,26 @@ mod tests {
 
     /// `Target::flush` gives the reference's cells and clears the scratch, over every 8-bit alpha
     /// and colour level on top of cells holding exact levels, half levels (the ties), values
-    /// between them, and values outside 0..1.
+    /// between them, values outside 0..1, and NaN (taken as 0, as the reference's clamp and cast
+    /// do, on every target).
     #[test]
     fn flush_matches_the_per_channel_reference() {
         let mut cells = Vec::new();
         let mut scratch = Vec::new();
         let unders = [
-            -0.3f32, 0.0, 0.5, 1.5, 2.5, 127.5, 128.49, 200.0, 254.5, 255.0, 255.4, 300.0,
+            -0.3f32,
+            0.0,
+            0.5,
+            1.5,
+            2.5,
+            127.5,
+            128.49,
+            200.0,
+            254.5,
+            255.0,
+            255.4,
+            300.0,
+            f32::NAN,
         ];
         for a in 0..=255u8 {
             for c in [0u8, 1, 37, 128, 254, 255] {

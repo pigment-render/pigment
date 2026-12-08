@@ -13,6 +13,7 @@ use crate::cmd::{
     StrokeStyle,
 };
 use crate::profile::{self, Stage};
+use crate::raster;
 
 /// SVG's default `stroke-miterlimit`.
 const MITER_LIMIT: f32 = 4.0;
@@ -33,6 +34,19 @@ pub(crate) fn fill(
     let Some(ts) = full_transform(opts, base) else {
         return;
     };
+    if let &Shape::Ellipse { cx, cy, rx, ry } = shape
+        && rx > 0.0
+        && ry > 0.0
+        && let Some(o) =
+            raster::Outline::ellipse(cx, cy, rx, ry, ts, canvas.width(), canvas.height())
+        && let Some(paint) = raster_paint(paint, opts.opacity, ts)
+    {
+        // A small ellipse with a solid or simple radial paint: tiny-skia's bytes without its
+        // general pipeline (`crate::raster`).
+        let _p = profile::span_top(|| area_stage(o.area));
+        raster::fill(canvas, &o, &paint);
+        return;
+    }
     let Some(path) = path(shape) else {
         return;
     };
@@ -41,6 +55,47 @@ pub(crate) fn fill(
     };
     let _p = profile::span_top(|| path_stage(&path, ts));
     canvas.fill_path(&path, &paint, fill_rule(shape), ts, None);
+}
+
+/// `paint` at `opacity` for `crate::raster`, when it is one it copies: a solid colour, or a
+/// radial gradient with its focus on its centre, pad spread and a few stops, drawn with `ts`.
+/// `None` for any other paint, or one that paints nothing (tiny-skia then draws it, or nothing).
+fn raster_paint(paint: &Paint, opacity: f32, ts: ts::Transform) -> Option<raster::Paint> {
+    let opacity = unit(opacity);
+    if opacity == 0.0 {
+        return None;
+    }
+    match paint {
+        Paint::Solid(c) => Some(raster::Paint::Solid(color(c, opacity)?)),
+        Paint::Radial {
+            cx,
+            cy,
+            r,
+            fx,
+            fy,
+            spread: Spread::Pad,
+            transform: t,
+            stops,
+        } if *r > 0.0 && (2..=raster::MAX_STOPS).contains(&stops.len()) => {
+            // As `ts_stops`: clamped colours with opacity, offsets made non-decreasing.
+            let mut list = [(0f32, ts::Color::TRANSPARENT); raster::MAX_STOPS];
+            let mut prev = 0.0f32;
+            for (slot, s) in list.iter_mut().zip(stops) {
+                prev = unit(s.offset).max(prev);
+                *slot = (prev, color(&s.color, opacity)?);
+            }
+            let g = raster::Radial::new(
+                ts::Point::from_xy(*fx, *fy),
+                ts::Point::from_xy(*cx, *cy),
+                *r,
+                gradient_transform(t)?,
+                &list[..stops.len()],
+                ts,
+            )?;
+            Some(raster::Paint::Radial(g))
+        }
+        _ => None,
+    }
 }
 
 /// Stroke `shape` with `paint`. The fill rule of a path is ignored.
@@ -74,6 +129,11 @@ fn path_stage(path: &ts::Path, ts: ts::Transform) -> Stage {
         .bounds()
         .transform(ts)
         .map_or(0.0, |r| r.width() * r.height());
+    area_stage(area)
+}
+
+/// The profile stage of a top-level path with a device box of `area` pixels.
+fn area_stage(area: f32) -> Stage {
     if area < profile::SMALL_PATH_PX {
         Stage::Stars
     } else {
@@ -169,7 +229,7 @@ fn path(shape: &Shape) -> Option<ts::Path> {
 
 /// Four quarter-ellipse arcs, starting at the rightmost point and going clockwise (on screen),
 /// as usvg converts `<ellipse>`.
-fn ellipse(pb: &mut ts::PathBuilder, cx: f32, cy: f32, rx: f32, ry: f32) {
+pub(crate) fn ellipse(pb: &mut ts::PathBuilder, cx: f32, cy: f32, rx: f32, ry: f32) {
     pb.move_to(cx + rx, cy);
     arc_to(pb, rx, ry, cx, cy + ry);
     arc_to(pb, rx, ry, cx - rx, cy);
