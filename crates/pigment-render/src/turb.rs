@@ -100,6 +100,15 @@ impl Turbulence {
         Turbulence { sel, gx, gy }
     }
 
+    /// Whether channel `c`'s gradients are all finite (a lattice point whose two random
+    /// components are both 0 normalises to NaN).
+    pub fn finite(&self, c: usize) -> bool {
+        self.gx
+            .iter()
+            .zip(&self.gy)
+            .all(|(x, y)| x[c].is_finite() && y[c].is_finite())
+    }
+
     #[inline(always)]
     fn noise4(&self, x: f64, y: f64, stitch: &Option<Stitch>) -> [f32; 4] {
         let t = x + PERLIN_N;
@@ -250,8 +259,8 @@ impl Turbulence {
                 let mut a = Axis {
                     lo: Vec::with_capacity(coords.len()),
                     hi: Vec::with_capacity(coords.len()),
-                    r: Vec::with_capacity(coords.len()),
-                    s: Vec::with_capacity(coords.len()),
+                    r: Vec::with_capacity(coords.len() + 3),
+                    s: Vec::with_capacity(coords.len() + 3),
                     starts: Vec::new(),
                 };
                 for &c in coords {
@@ -269,6 +278,10 @@ impl Turbulence {
                     a.r.push(r);
                     a.s.push(r * r * (3.0 - 2.0 * r));
                 }
+                // Room for whole groups of four samples: `row_lanes` reads `r` and `s` four at a
+                // time.
+                a.r.resize(coords.len() + 3, 0.0);
+                a.s.resize(coords.len() + 3, 0.0);
                 if is_x {
                     for k in 0..a.lo.len() {
                         if k == 0 || (a.lo[k], a.hi[k]) != (a.lo[k - 1], a.hi[k - 1]) {
@@ -397,6 +410,92 @@ impl Turbulence {
                     let n = p0.add(p1.mul(rx)).add(sx.mul(q0.add(q1.mul(rx))));
                     let n = if FRACTAL { n } else { n.abs() };
                     *o = F4::load(o).add(n).to_array();
+                }
+            }
+            inv *= 0.5;
+        }
+    }
+
+    /// [`Self::row_sums`] for the channels `chans` only, with four neighbouring samples of one
+    /// channel in the SIMD lanes instead of the four channels of one sample: into `out[c][range]`
+    /// for each `c` in `chans`, the same bits as `row_sums` (the same coefficients, made the same
+    /// way, and the same products and sums per sample; `tests/turb_rows.rs`). Every other value
+    /// of `out` is left alone. Each `out[c]` of `chans` must hold `range.end` rounded up to a
+    /// multiple of 4 values, and the tables come from [`Self::axis`], which pads them to that.
+    ///
+    /// A run of samples in one lattice cell covers groups of four from the one holding its first
+    /// sample; the groups it covers only in part take its value in those lanes alone.
+    pub fn row_lanes<const FRACTAL: bool>(
+        &self,
+        xa: &[Axis],
+        ya: &[Axis],
+        yj: usize,
+        range: std::ops::Range<usize>,
+        chans: &[usize],
+        out: &mut [Vec<f32>; 4],
+    ) {
+        use crate::simd::lanes::{M4, V4};
+        if range.is_empty() || chans.is_empty() {
+            return;
+        }
+        let chans = &chans[..chans.len().min(4)];
+        for &c in chans {
+            out[c][range.clone()].fill(0.0);
+        }
+        let mut inv = 1.0f64;
+        for (xo, yo) in xa.iter().zip(ya) {
+            // Tables are built for these samples; lattice indices are < 511 < B_LEN.
+            let (by0, by1) = (yo.lo[yj] as usize, yo.hi[yj] as usize);
+            let ry0 = yo.r[yj];
+            let (ry1, ry0, sy) = (f64::from(ry0 - 1.0), f64::from(ry0), f64::from(yo.s[yj]));
+            let starts = &xo.starts;
+            let (rs, ss) = (xo.r.as_chunks::<4>().0, xo.s.as_chunks::<4>().0);
+            let first = starts.partition_point(|&s| s as usize <= range.start) - 1;
+            for (k, &s0) in starts.iter().enumerate().skip(first) {
+                let s0 = (s0 as usize).max(range.start);
+                if s0 >= range.end {
+                    break;
+                }
+                let s1 = starts
+                    .get(k + 1)
+                    .map_or(range.end, |&e| (e as usize).min(range.end));
+                let (i, j) = (xo.lo[s0] as usize, xo.hi[s0] as usize);
+                let sel = |k: usize| self.sel[k] as usize;
+                let (b00, b10, b01, b11) = (sel(i + by0), sel(j + by0), sel(i + by1), sel(j + by1));
+                // `row_sums`' coefficients, channel by channel.
+                let mut coef = [[V4::splat(0.0); 4]; 4];
+                for (cf, &c) in coef.iter_mut().zip(chans) {
+                    let gx = |b: usize| f64::from(self.gx[b][c]);
+                    let gy = |b: usize| f64::from(self.gy[b][c]);
+                    let (gx00, gx10, gx01, gx11) = (gx(b00), gx(b10), gx(b01), gx(b11));
+                    let (gy00, gy10, gy01, gy11) = (gy(b00), gy(b10), gy(b01), gy(b11));
+                    let (d0, d1) = (gx10 - gx00, gx11 - gx01);
+                    let (e0, e1) = (
+                        ry0 * gy10 - gx10 - ry0 * gy00,
+                        ry1 * gy11 - gx11 - ry1 * gy01,
+                    );
+                    let (u0, u1) = (ry0 * gy00, ry1 * gy01);
+                    *cf = [
+                        V4::splat(((u0 + sy * (u1 - u0)) * inv) as f32),
+                        V4::splat(((gx00 + sy * (gx01 - gx00)) * inv) as f32),
+                        V4::splat(((e0 + sy * (e1 - e0)) * inv) as f32),
+                        V4::splat(((d0 + sy * (d1 - d0)) * inv) as f32),
+                    ];
+                }
+                let (g0, g1) = (s0 / 4, s1.div_ceil(4));
+                for g in g0..g1 {
+                    let (rx, sx) = (V4::load(&rs[g]), V4::load(&ss[g]));
+                    // Lanes of this group inside the run (all of them away from its ends).
+                    let whole = g * 4 >= s0 && g * 4 + 4 <= s1;
+                    let m = M4::within(s0 as i32 - (g * 4) as i32, s1 as i32 - (g * 4) as i32);
+                    for (&[p0, p1, q0, q1], &c) in coef.iter().zip(chans) {
+                        let n = p0.add(p1.mul(rx)).add(sx.mul(q0.add(q1.mul(rx))));
+                        let n = if FRACTAL { n } else { n.abs() };
+                        let o = &mut out[c].as_chunks_mut::<4>().0[g];
+                        let old = V4::load(o);
+                        let sum = old.add(n);
+                        if whole { sum } else { sum.select(m, old) }.store(o);
+                    }
                 }
             }
             inv *= 0.5;
