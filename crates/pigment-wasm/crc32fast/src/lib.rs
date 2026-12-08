@@ -94,6 +94,10 @@ fn multiply(a: u32, mut b: u32) -> u32 {
 /// The CRC of `a` followed by `b`, from their CRCs and the length of `b` in bytes: `crc1`
 /// times `x^(8 len2)`, plus `crc2`.
 fn combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
+    // An empty second block adds nothing, whatever its state (as crc32fast 1.5.6 does).
+    if len2 == 0 {
+        return crc1;
+    }
     let mut p = crc1;
     // `x^(8 * 2^i)`, squared per bit of `len2`; it starts at `x^8` (bit 31 - 8).
     let mut sq = 1u32 << 23;
@@ -281,6 +285,16 @@ mod tests {
             assert_eq!(a.total_len(), 3000);
             assert_eq!(a.finalize(), reference(0, &d), "cut {cut}");
         }
+    }
+
+    #[test]
+    fn combine_with_an_empty_block_keeps_the_first() {
+        // An empty `other` covers no bytes, whatever its state: as upstream, `combine` ignores it.
+        let mut a = Hasher::new();
+        a.update(b"123456789");
+        a.combine(&Hasher::new_with_initial(0xDEAD_BEEF));
+        assert_eq!(a.total_len(), 9);
+        assert_eq!(a.finalize(), 0xCBF4_3926);
     }
 
     #[test]
