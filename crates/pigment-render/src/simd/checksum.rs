@@ -34,9 +34,8 @@
 pub(crate) const FOLD: [usize; 4] = [145, 183, 211, 300];
 /// History the fold needs, in vectors: the largest offset.
 pub(crate) const FOLD_SPAN: usize = 300;
-/// Ring of folded vectors: a power of two above `FOLD_SPAN`.
-const RING: usize = 512;
-const MASK: usize = RING - 1;
+/// Vectors folded per segment of the fold's linear buffer (64 KiB).
+const SEG: usize = 4096;
 
 /// Adler-32's modulus.
 pub(crate) const ADLER_BASE: u32 = 65521;
@@ -84,26 +83,40 @@ fn fold_with<V: Copy>(
 ) {
     let lim = data.len() - FOLD_SPAN;
     let (head, last) = data.split_at(lim);
-    let mut ring = [zero; RING];
-    // Slots not yet written are zero, and `i - o` wraps to one of them while `i < o`.
-    let at = |i: usize, o: usize| i.wrapping_sub(o) & MASK;
-    ring[0] = xor(ld(&head[0]), reg);
-    for (i, v) in head.iter().enumerate().skip(1) {
-        let mut w = ld(v);
-        w = xor(w, ring[at(i, FOLD[0])]);
-        w = xor(w, ring[at(i, FOLD[1])]);
-        w = xor(w, ring[at(i, FOLD[2])]);
-        w = xor(w, ring[at(i, FOLD[3])]);
-        ring[i & MASK] = w;
+    // `buf[FOLD_SPAN + k]` holds folded vector `base + k` of the current segment, and
+    // `buf[..FOLD_SPAN]` the `FOLD_SPAN` folded vectors before `base` (zero before the start).
+    // Each vector reads its four earlier ones at fixed distances behind it, with no wrapping.
+    let mut buf = [zero; FOLD_SPAN + SEG];
+    let mut first = true;
+    for seg in head.chunks(SEG) {
+        let n = seg.len().min(SEG);
+        for (k, v) in seg[..n].iter().enumerate() {
+            let p = FOLD_SPAN + k;
+            let mut w = ld(v);
+            if first {
+                w = xor(w, reg);
+                first = false;
+            }
+            // SAFETY: `FOLD_SPAN <= p < FOLD_SPAN + SEG` and every offset is at most `FOLD_SPAN`.
+            unsafe {
+                w = xor(w, *buf.get_unchecked(p - FOLD[0]));
+                w = xor(w, *buf.get_unchecked(p - FOLD[1]));
+                w = xor(w, *buf.get_unchecked(p - FOLD[2]));
+                w = xor(w, *buf.get_unchecked(p - FOLD[3]));
+                *buf.get_unchecked_mut(p) = w;
+            }
+        }
+        // The last `FOLD_SPAN` folded vectors to the front, for the next segment.
+        buf.copy_within(n..n + FOLD_SPAN, 0);
     }
+    // Now `buf[t]` is folded vector `lim - FOLD_SPAN + t` (zero before the start).
     for (k, (out, v)) in tail.iter_mut().zip(last).enumerate() {
-        let i = lim + k;
         let mut w = ld(v);
         for o in FOLD {
-            // Only folded vectors (index 0 to `lim - 1`) carry forward; the ring still holds
-            // them, since `i - o >= lim - FOLD_SPAN > lim - RING`.
-            if let Some(j) = i.checked_sub(o).filter(|&j| j < lim) {
-                w = xor(w, ring[j & MASK]);
+            // Tail vector `lim + k` takes folded vector `lim + k - o` when that is below `lim`:
+            // `buf[k + FOLD_SPAN - o]`.
+            if k < o {
+                w = xor(w, buf[k + FOLD_SPAN - o]);
             }
         }
         *out = store(w);
