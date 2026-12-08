@@ -366,28 +366,32 @@ fn grid_planes(
         if linear {
             layer::convert(pm.data_mut(), &layer::tables().to_linear);
         }
+        // Each cell's sum of its q x q bytes, a whole number under 2^24 (at most 255 x 16), is
+        // exact in f32 whatever the order: summed as integers, a row of cells at a time, then
+        // weighted by the cell's share of the box.
+        let wx = cover(g.x0, g.s, g.gw, b.x0, b.x1);
+        let wy = cover(g.y0, g.s, g.gh, b.y0, b.y1);
+        let norm = 1.0 / (255.0 * (q * q) as f32);
         let data = pm.data();
-        for y in 0..ph {
-            let row = &data[y * pw * 4..(y + 1) * pw * 4];
-            let base = (y / q) * g.gw;
-            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
-                let cell = base + x / q;
-                for (p, &c) in planes.iter_mut().zip(channels) {
-                    p[cell] += f32::from(px[c]);
+        let mut acc = vec![0u32; g.gw];
+        for (p, &c) in planes.iter_mut().zip(channels) {
+            for (j, (prow, &fy)) in p.chunks_exact_mut(g.gw).zip(&wy).enumerate() {
+                acc.fill(0);
+                for row in data[j * q * pw * 4..][..q * pw * 4].chunks_exact(pw * 4) {
+                    for (a, cell) in acc.iter_mut().zip(row.chunks_exact(q * 4)) {
+                        let mut sum = 0;
+                        for px in cell.as_chunks::<4>().0 {
+                            sum += u32::from(px[c]);
+                        }
+                        *a += sum;
+                    }
+                }
+                for ((v, &a), &fx) in prow.iter_mut().zip(&acc).zip(&wx) {
+                    *v = a as f32 * (fx * fy * norm);
                 }
             }
         }
         pool.give(pm.take());
-        let wx = cover(g.x0, g.s, g.gw, b.x0, b.x1);
-        let wy = cover(g.y0, g.s, g.gh, b.y0, b.y1);
-        let norm = 1.0 / (255.0 * (q * q) as f32);
-        for p in planes.iter_mut() {
-            for (row, &fy) in p.chunks_exact_mut(g.gw).zip(&wy) {
-                for (v, &fx) in row.iter_mut().zip(&wx) {
-                    *v *= fx * fy * norm;
-                }
-            }
-        }
         return Ok(planes);
     }
     if full.is_none() {
@@ -3057,6 +3061,139 @@ mod tests {
         out
     }
 
+    /// `grid_planes` as of 920f03e: the reference for the one in use.
+    #[allow(clippy::too_many_arguments)]
+    fn grid_planes_reference(
+        ops: &[Op],
+        g: &Grid,
+        b: Bounds,
+        user: ts::Transform,
+        ctx: &Ctx,
+        pool: &mut Pool,
+        alpha_only: bool,
+        linear: bool,
+        max_q: usize,
+        full: &mut Option<ts::Pixmap>,
+    ) -> Result<Vec<Vec<f32>>, Error> {
+        let n = g.len();
+        let channels: &[usize] = if alpha_only { &[3] } else { &[0, 1, 2, 3] };
+        let mut planes = Vec::with_capacity(channels.len());
+        for _ in channels {
+            planes.push(zeros::<f32>(n)?);
+        }
+        if scalable(ops) && full.is_none() {
+            // Drawn at `q` pixels per cell and averaged down: tiny-skia places antialiased edges to
+            // a quarter of a pixel, which at one pixel per cell would move edges by up to s / 8.
+            let q = g.s.min(max_q).max(1);
+            let (pw, ph) = (g.gw * q, g.gh * q);
+            let mut pm = pool.pixmap(pw as u32, ph as u32)?;
+            let k = q as f32 / g.s as f32;
+            let t = user
+                .post_translate(-g.x0 as f32, -g.y0 as f32)
+                .post_scale(k, k);
+            {
+                let mut tgt = Target {
+                    pm: pm.as_mut(),
+                    ox: 0,
+                    oy: 0,
+                    scale: 1,
+                    float: None,
+                };
+                draw_ops(ops, &mut tgt, t, ctx, pool)?;
+            }
+            if linear {
+                layer::convert(pm.data_mut(), &layer::tables().to_linear);
+            }
+            let data = pm.data();
+            for y in 0..ph {
+                let row = &data[y * pw * 4..(y + 1) * pw * 4];
+                let base = (y / q) * g.gw;
+                for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                    let cell = base + x / q;
+                    for (p, &c) in planes.iter_mut().zip(channels) {
+                        p[cell] += f32::from(px[c]);
+                    }
+                }
+            }
+            pool.give(pm.take());
+            let wx = cover(g.x0, g.s, g.gw, b.x0, b.x1);
+            let wy = cover(g.y0, g.s, g.gh, b.y0, b.y1);
+            let norm = 1.0 / (255.0 * (q * q) as f32);
+            for p in planes.iter_mut() {
+                for (row, &fy) in p.chunks_exact_mut(g.gw).zip(&wy) {
+                    for (v, &fx) in row.iter_mut().zip(&wx) {
+                        *v *= fx * fy * norm;
+                    }
+                }
+            }
+            return Ok(planes);
+        }
+        if full.is_none() {
+            let mut pm = pool.pixmap(b.width(), b.height())?;
+            let mut tgt = Target {
+                pm: pm.as_mut(),
+                ox: b.x0 as i32,
+                oy: b.y0 as i32,
+                scale: 1,
+                float: None,
+            };
+            draw_ops(ops, &mut tgt, user, ctx, pool)?;
+            if linear {
+                layer::convert(pm.data_mut(), &layer::tables().to_linear);
+            }
+            *full = Some(pm);
+        }
+        let Some(pm) = full.as_ref() else {
+            return Ok(planes);
+        };
+        // Average the full resolution pixels into the cells holding their centres.
+        let (w, h) = (b.width() as usize, b.height() as usize);
+        let sf = g.s as f64;
+        let cell = |p: i64, origin: f64, n: usize| {
+            (((p as f64 + 0.5 - origin) / sf).floor().max(0.0) as usize).min(n - 1)
+        };
+        let cx: Vec<usize> = (0..w).map(|x| cell(b.x0 + x as i64, g.x0, g.gw)).collect();
+        let data = pm.data();
+        for y in 0..h {
+            let j = cell(b.y0 + y as i64, g.y0, g.gh);
+            let row = &data[y * w * 4..(y + 1) * w * 4];
+            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                let k = j * g.gw + cx[x];
+                for (p, &c) in planes.iter_mut().zip(channels) {
+                    p[k] += f32::from(px[c]);
+                }
+            }
+        }
+        let norm = 1.0 / (255.0 * (g.s * g.s) as f32);
+        for p in planes.iter_mut() {
+            p.iter_mut().for_each(|v| *v *= norm);
+        }
+        Ok(planes)
+    }
+
+    /// The nebula's haze: its children and box at `w` x `h`.
+    fn haze(w: u32, h: u32) -> (Vec<Op>, Bounds, ts::Transform) {
+        let scene = crate::cmd::decode(&crate::scenes::nebula_violet(w, h).cmds).unwrap();
+        let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
+        for op in scene.ops {
+            if let Op::Group { opts, children, .. } = op
+                && opts.blur > 0.0
+            {
+                let b = opts.region.map_or(
+                    Bounds {
+                        x0: 0,
+                        y0: 0,
+                        x1: i64::from(w),
+                        y1: i64::from(h),
+                    },
+                    |r| crate::render::region_bounds(r, user).unwrap(),
+                );
+                return (children, b, user);
+            }
+        }
+        panic!("no haze");
+    }
+
     /// The device transforms the mask tests draw the gas under: as placed, shifted by a fraction
     /// of a pixel, shrunk to blobs a few pixels wide, rotated and skewed, grown past the grid,
     /// and moved off it.
@@ -3113,6 +3250,40 @@ mod tests {
         assert_eq!(blob_end(&bl, 1.0), None);
         bl.a0 -= 0.01 - 0.5 / 255.0 * 0.5;
         assert_eq!(blob_end(&bl, 1.0), Some(1.0));
+    }
+
+    /// `grid_planes` gives the 920f03e code's planes bit for bit: the haze and the gas, alpha
+    /// only and in colour, in sRGB and linearRGB, at one to four pixels per cell.
+    #[test]
+    fn grid_planes_matches_the_reference() {
+        let ctx = Ctx::new(crate::render::Quality::Fast, &[], 1920, 1080, (0.0, 0.0));
+        let mut pool = Pool::default();
+        let (haze, hb, hu) = haze(1920, 1080);
+        let (gas, gb, gu) = gas_shape(1920, 1080);
+        for (ops, b, user) in [(&haze, hb, hu), (&gas, gb, gu)] {
+            for (step, q) in [(16, 4), (6, 4), (3, 2), (5, 3), (2, 1)] {
+                let g = Grid::covering(b, step, (0.0, 0.0));
+                for (alpha_only, linear) in [(true, false), (false, false), (false, true)] {
+                    let mut f1 = None;
+                    let got = grid_planes(
+                        ops, &g, b, user, &ctx, &mut pool, alpha_only, linear, q, &mut f1,
+                    )
+                    .unwrap();
+                    let mut f2 = None;
+                    let want = grid_planes_reference(
+                        ops, &g, b, user, &ctx, &mut pool, alpha_only, linear, q, &mut f2,
+                    )
+                    .unwrap();
+                    assert_eq!(got.len(), want.len());
+                    for (a, w) in got.iter().zip(&want) {
+                        assert!(
+                            bits(a) == bits(w),
+                            "step {step} q {q} alpha {alpha_only} linear {linear}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// `nest` as first written (a division per fine cell): the reference for the one in use.
