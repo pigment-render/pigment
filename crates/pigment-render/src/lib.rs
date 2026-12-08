@@ -19,9 +19,9 @@ pub mod profile;
 mod raster;
 mod render;
 pub mod rng;
-// Test and bench scenes only; never reachable from the WASM exports. Kept out of wasm32 builds:
-// their constant trig (`sin`, `cos` on fixed angles) makes LLVM's InstCombine crash at random
-// there (`ConstantFoldCall` through `foldOpIntoPhi`), and the module adds nothing to them.
+// Test and bench scenes only; never reachable from the WASM exports, so kept out of wasm32
+// builds. (Their trig did not cause rustc's wasm crash; it only made it more likely. See
+// docs/rustc-wasm-crash.md.)
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod scenes;

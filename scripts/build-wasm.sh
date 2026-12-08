@@ -6,9 +6,10 @@
 set -e
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/.."
-# rustc (1.99 and 1.100) sometimes crashes with SIGSEGV in LLVM's InstCombine (ConstantFoldCall via
-# foldOpIntoPhi) on this crate's wasm LTO build, at random. A build that succeeds is deterministic
-# (the WASM byte pins check it), so retry only that crash, up to 5 times.
+# rustc (1.99 to 1.102, LLVM 23) can crash with SIGSEGV in ConstantFoldCall when LLVM folds
+# `llvm.wasm.dot` (`i32x4_dot_i16x8`) over a poison lane; see docs/rustc-wasm-crash.md. With no
+# dot product left in the crate it does not happen. A build that succeeds is deterministic (the
+# WASM byte pins check it), so as a safety net retry only that crash, up to 5 times.
 build() {
   n=1
   while :; do

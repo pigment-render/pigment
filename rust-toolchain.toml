@@ -1,4 +1,5 @@
-# Pinned: rustc 1.100.1 crashes (SIGSEGV in LLVM InstCombine) on most wasm-release LTO builds.
+# Pinned to 1.99.1. 1.100.1's wasm crashes had the same cause as 1.99.1's (docs/rustc-wasm-crash.md);
+# moving to it is a separate decision, because its WASM must pass the byte pins first.
 [toolchain]
 channel = "1.99.1"
 targets = ["wasm32-unknown-unknown"]
