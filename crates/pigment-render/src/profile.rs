@@ -127,6 +127,16 @@ mod on {
         });
     }
 
+    /// Make the innermost open stage `stage`: the time since it opened or last resumed counts
+    /// there.
+    pub(crate) fn retag(stage: Stage) {
+        STATE.with_borrow_mut(|s| {
+            if let Some(top) = s.stack.last_mut() {
+                *top = stage;
+            }
+        });
+    }
+
     /// The innermost open stage, if any.
     pub(crate) fn current() -> Option<Stage> {
         STATE.with_borrow(|s| s.stack.last().copied())
@@ -194,6 +204,22 @@ pub(crate) fn span_top(pick: impl FnOnce() -> Stage) -> Option<Span> {
     }
 }
 
+/// Move `span` (from [`span_top`], innermost and with no span opened inside it yet) to the
+/// stage `pick` chooses, when it is open: its whole time so far counts there. A draw opens its
+/// span before building its path, so the path counts too, then picks `Stars` or `Fill` from the
+/// path's box. `pick` does not run when the span is not open or the feature is off.
+#[inline(always)]
+pub(crate) fn retag(span: &Option<Span>, pick: impl FnOnce() -> Stage) {
+    #[cfg(feature = "profile")]
+    if span.is_some() {
+        on::retag(pick());
+    }
+    #[cfg(not(feature = "profile"))]
+    {
+        let _ = (span, pick);
+    }
+}
+
 #[cfg(all(test, feature = "profile"))]
 mod tests {
     use super::*;
@@ -256,6 +282,31 @@ mod tests {
         assert_eq!(t[Stage::Stars as usize], 3.0);
         assert_eq!(t[Stage::Group as usize], 5.0);
         assert_eq!(t[Stage::Fill as usize], 0.0);
+    }
+
+    #[test]
+    fn retag_moves_the_open_span() {
+        set_clock(fake);
+        take();
+        {
+            let _o = span(Stage::Other);
+            {
+                let f = span_top(|| Stage::Fill);
+                tick(3.0); // building the path: counts where the draw ends up
+                retag(&f, || Stage::Stars);
+                tick(2.0);
+            }
+            {
+                let _g = span(Stage::Group);
+                let f = span_top(|| Stage::Fill);
+                retag(&f, || panic!("no span is open here"));
+                tick(5.0);
+            }
+        }
+        let t = take();
+        assert_eq!(t[Stage::Stars as usize], 5.0);
+        assert_eq!(t[Stage::Fill as usize], 0.0);
+        assert_eq!(t[Stage::Group as usize], 5.0);
     }
 
     #[test]
