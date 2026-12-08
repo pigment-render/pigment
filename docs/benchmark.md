@@ -29,10 +29,9 @@ Set `SEEDWALL_DIR` to point the nebula scenes at another Seedwall checkout. The 
 - CPU: Apple M4 (10 cores)
 - OS: darwin 27.2.0 arm64
 - Node: v22.20.0
-- Rust: rustc 1.100.1 (20ddd0171 2026-11-25)
+- Rust: unknown
 - Versions: @pigment/render 0.0.0, pigment-render crate 0.1.0, @resvg/resvg-js 2.6.2, @resvg/resvg-wasm 2.6.2
-- Generated: 2026-12-07T21:03:20.000Z
-- Native Rust rows taken separately: 2026-12-07T21:04:46.017Z (repository at 203e606)
+- Generated: 2026-12-08T07:35:56.220Z
 
 ## Scene sources
 
@@ -47,25 +46,25 @@ Set `SEEDWALL_DIR` to point the nebula scenes at another Seedwall checkout. The 
 
 | Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | PSNR dB | Within 2 | Within 4 | Max error | Bar |
 |---|---|---|---|---|---|---|---|---|
-| resvg-js (native) | 507.3 | 43.2 (2.7 MB) | 550.5 | exact | 100.000% | 100.000% | 0 | reference |
-| resvg-wasm | 1626.2 | 64.0 (2.7 MB) | 1690.2 | exact | 100.000% | 100.000% | 0 | context |
-| Pigment WASM Fast | 78.1 | small 18.1 (3.0 MB); speed 9.0 (7.6 MB) | small 96.2; speed 87.1 | 52.85 | 99.173% | 100.000% | 5 | pass |
-| Pigment WASM Exact | 685.9 | small 17.9 (3.0 MB); speed 8.7 (7.6 MB) | small 703.7; speed 694.6 | 61.66 | 99.985% | 100.000% | 4 | pass |
+| resvg-js (native) | 485.0 | 40.8 (2.7 MB) | 525.9 | exact | 100.000% | 100.000% | 0 | reference |
+| resvg-wasm | 1579.4 | 63.2 (2.7 MB) | 1642.6 | exact | 100.000% | 100.000% | 0 | context |
+| Pigment WASM Fast | 42.8 | small 17.7 (3.0 MB); speed 1.3 (5.9 MB) | small 60.6; speed 44.1 | 52.55 | 98.957% | 100.000% | 6 | pass |
+| Pigment WASM Exact | 633.3 | small 17.3 (3.0 MB); speed 1.2 (5.9 MB) | small 650.7; speed 634.6 | 61.66 | 99.985% | 100.000% | 4 | pass |
 
-Pigment Exact is slower than resvg-js here on draw (685.9 vs 507.3 ms).
-Pigment Exact is slower than resvg-js here on draw plus encode (best 694.6 vs 550.5 ms).
+Pigment Exact is slower than resvg-js here on draw (633.3 vs 485.0 ms).
+Pigment Exact is slower than resvg-js here on draw plus encode (best 634.6 vs 525.9 ms).
 
 ### 4K (3840x2160)
 
 | Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | PSNR dB | Within 2 | Within 4 | Max error | Bar |
 |---|---|---|---|---|---|---|---|---|
-| resvg-js (native) | 2136.4 | 164.2 (9.9 MB) | 2300.6 | exact | 100.000% | 100.000% | 0 | reference |
-| resvg-wasm | 6887.7 | 243.2 (9.9 MB) | 7130.9 | exact | 100.000% | 100.000% | 0 | context |
-| Pigment WASM Fast | 336.2 | small 72.8 (11.9 MB); speed 35.2 (30.4 MB) | small 409.0; speed 371.4 | 53.10 | 99.440% | 100.000% | 5 | pass |
-| Pigment WASM Exact | 2802.0 | small 72.7 (11.9 MB); speed 35.1 (30.3 MB) | small 2874.7; speed 2837.1 | 61.75 | 99.986% | 100.000% | 4 | pass |
+| resvg-js (native) | 2100.0 | 163.2 (9.9 MB) | 2263.3 | exact | 100.000% | 100.000% | 0 | reference |
+| resvg-wasm | 6629.2 | 244.5 (9.9 MB) | 6873.6 | exact | 100.000% | 100.000% | 0 | context |
+| Pigment WASM Fast | 199.3 | small 71.5 (11.9 MB); speed 6.2 (23.7 MB) | small 270.8; speed 205.6 | 52.90 | 99.311% | 100.000% | 5 | pass |
+| Pigment WASM Exact | 2668.8 | small 71.5 (11.9 MB); speed 5.5 (23.7 MB) | small 2740.3; speed 2674.3 | 61.75 | 99.986% | 100.000% | 4 | pass |
 
-Pigment Exact is slower than resvg-js here on draw (2802.0 vs 2136.4 ms).
-Pigment Exact is slower than resvg-js here on draw plus encode (best 2837.1 vs 2300.6 ms).
+Pigment Exact is slower than resvg-js here on draw (2668.8 vs 2100.0 ms).
+Pigment Exact is slower than resvg-js here on draw plus encode (best 2674.3 vs 2263.3 ms).
 
 ## Nebula Milky Way
 
@@ -73,25 +72,25 @@ Pigment Exact is slower than resvg-js here on draw plus encode (best 2837.1 vs 2
 
 | Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | PSNR dB | Within 2 | Within 4 | Max error | Bar |
 |---|---|---|---|---|---|---|---|---|
-| resvg-js (native) | 697.6 | 47.5 (3.1 MB) | 745.1 | exact | 100.000% | 100.000% | 0 | reference |
-| resvg-wasm | 2115.7 | 70.1 (3.1 MB) | 2185.7 | exact | 100.000% | 100.000% | 0 | context |
-| Pigment WASM Fast | 108.5 | small 18.1 (3.0 MB); speed 9.0 (8.2 MB) | small 126.6; speed 117.5 | 50.60 | 98.547% | 100.000% | 5 | pass |
-| Pigment WASM Exact | 912.4 | small 17.8 (3.1 MB); speed 9.0 (8.2 MB) | small 930.2; speed 921.4 | 60.18 | 99.987% | 100.000% | 3 | pass |
+| resvg-js (native) | 687.8 | 47.7 (3.1 MB) | 735.5 | exact | 100.000% | 100.000% | 0 | reference |
+| resvg-wasm | 2078.5 | 70.0 (3.1 MB) | 2148.5 | exact | 100.000% | 100.000% | 0 | context |
+| Pigment WASM Fast | 65.8 | small 17.9 (3.0 MB); speed 1.3 (5.9 MB) | small 83.7; speed 67.1 | 50.37 | 98.128% | 99.992% | 10 | pass |
+| Pigment WASM Exact | 898.4 | small 17.6 (3.1 MB); speed 1.3 (5.9 MB) | small 915.9; speed 899.7 | 60.18 | 99.987% | 100.000% | 3 | pass |
 
-Pigment Exact is slower than resvg-js here on draw (912.4 vs 697.6 ms).
-Pigment Exact is slower than resvg-js here on draw plus encode (best 921.4 vs 745.1 ms).
+Pigment Exact is slower than resvg-js here on draw (898.4 vs 687.8 ms).
+Pigment Exact is slower than resvg-js here on draw plus encode (best 899.7 vs 735.5 ms).
 
 ### 4K (3840x2160)
 
 | Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | PSNR dB | Within 2 | Within 4 | Max error | Bar |
 |---|---|---|---|---|---|---|---|---|
-| resvg-js (native) | 3391.6 | 183.3 (11.4 MB) | 3574.9 | exact | 100.000% | 100.000% | 0 | reference |
-| resvg-wasm | 9050.1 | 266.1 (11.4 MB) | 9316.2 | exact | 100.000% | 100.000% | 0 | context |
-| Pigment WASM Fast | 497.2 | small 72.9 (12.0 MB); speed 35.8 (32.9 MB) | small 570.2; speed 533.1 | 50.91 | 99.042% | 100.000% | 6 | pass |
-| Pigment WASM Exact | 3811.3 | small 72.2 (12.0 MB); speed 35.8 (32.9 MB) | small 3883.4; speed 3847.1 | 60.26 | 99.987% | 100.000% | 4 | pass |
+| resvg-js (native) | 3310.6 | 182.7 (11.4 MB) | 3493.4 | exact | 100.000% | 100.000% | 0 | reference |
+| resvg-wasm | 8836.0 | 267.2 (11.4 MB) | 9103.2 | exact | 100.000% | 100.000% | 0 | context |
+| Pigment WASM Fast | 328.0 | small 71.5 (12.0 MB); speed 5.4 (23.7 MB) | small 399.5; speed 333.4 | 50.75 | 98.775% | 99.999% | 6 | pass |
+| Pigment WASM Exact | 3642.4 | small 71.1 (12.0 MB); speed 5.6 (23.7 MB) | small 3713.6; speed 3648.1 | 60.26 | 99.987% | 100.000% | 4 | pass |
 
-Pigment Exact is slower than resvg-js here on draw (3811.3 vs 3391.6 ms).
-Pigment Exact is slower than resvg-js here on draw plus encode (best 3847.1 vs 3574.9 ms).
+Pigment Exact is slower than resvg-js here on draw (3642.4 vs 3310.6 ms).
+Pigment Exact is slower than resvg-js here on draw plus encode (best 3648.1 vs 3493.4 ms).
 
 ## OG card background
 
@@ -99,29 +98,29 @@ Pigment Exact is slower than resvg-js here on draw plus encode (best 3847.1 vs 3
 
 | Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | PSNR dB | Within 2 | Within 4 | Max error | Bar |
 |---|---|---|---|---|---|---|---|---|
-| resvg-js (native) | 81.5 | 26.6 (911 KB) | 108.1 | exact | 100.000% | 100.000% | 0 | reference |
-| resvg-wasm | 302.5 | 39.6 (911 KB) | 342.2 | exact | 100.000% | 100.000% | 0 | context |
-| Pigment WASM Fast | 128.0 | small 15.6 (752 KB); speed 8.8 (8.3 MB) | small 143.6; speed 136.8 | 54.73 | 96.747% | 99.985% | 7 | pass |
-| Pigment WASM Exact | 128.1 | small 15.4 (752 KB); speed 8.7 (8.3 MB) | small 143.5; speed 136.8 | 54.73 | 96.747% | 99.985% | 7 | pass |
+| resvg-js (native) | 79.5 | 26.2 (911 KB) | 105.6 | exact | 100.000% | 100.000% | 0 | reference |
+| resvg-wasm | 298.0 | 39.4 (911 KB) | 337.3 | exact | 100.000% | 100.000% | 0 | context |
+| Pigment WASM Fast | 123.0 | small 15.4 (752 KB); speed 1.7 (5.9 MB) | small 138.3; speed 124.6 | 54.73 | 96.747% | 99.985% | 7 | pass |
+| Pigment WASM Exact | 126.2 | small 15.2 (752 KB); speed 1.3 (5.9 MB) | small 141.4; speed 127.5 | 54.73 | 96.747% | 99.985% | 7 | pass |
 
-Pigment Fast is slower than resvg-js here on draw (128.0 vs 81.5 ms).
-Pigment Fast is slower than resvg-js here on draw plus encode (best 136.8 vs 108.1 ms).
-Pigment Exact is slower than resvg-js here on draw (128.1 vs 81.5 ms).
-Pigment Exact is slower than resvg-js here on draw plus encode (best 136.8 vs 108.1 ms).
+Pigment Fast is slower than resvg-js here on draw (123.0 vs 79.5 ms).
+Pigment Fast is slower than resvg-js here on draw plus encode (best 124.6 vs 105.6 ms).
+Pigment Exact is slower than resvg-js here on draw (126.2 vs 79.5 ms).
+Pigment Exact is slower than resvg-js here on draw plus encode (best 127.5 vs 105.6 ms).
 
 ### 4K (3840x2160)
 
 | Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | PSNR dB | Within 2 | Within 4 | Max error | Bar |
 |---|---|---|---|---|---|---|---|---|
-| resvg-js (native) | 432.3 | 87.0 (2.3 MB) | 519.3 | exact | 100.000% | 100.000% | 0 | reference |
-| resvg-wasm | 1367.5 | 133.2 (2.3 MB) | 1500.7 | exact | 100.000% | 100.000% | 0 | context |
-| Pigment WASM Fast | 541.7 | small 47.8 (1.7 MB); speed 35.0 (33.2 MB) | small 589.5; speed 576.7 | 54.73 | 96.751% | 99.984% | 7 | pass |
-| Pigment WASM Exact | 554.4 | small 47.5 (1.7 MB); speed 34.0 (33.2 MB) | small 601.9; speed 588.4 | 54.73 | 96.751% | 99.984% | 7 | pass |
+| resvg-js (native) | 407.5 | 86.3 (2.3 MB) | 493.8 | exact | 100.000% | 100.000% | 0 | reference |
+| resvg-wasm | 1327.2 | 130.7 (2.3 MB) | 1457.9 | exact | 100.000% | 100.000% | 0 | context |
+| Pigment WASM Fast | 502.4 | small 47.3 (1.7 MB); speed 5.6 (23.7 MB) | small 549.7; speed 508.0 | 54.73 | 96.751% | 99.984% | 7 | pass |
+| Pigment WASM Exact | 511.5 | small 47.2 (1.7 MB); speed 5.3 (23.7 MB) | small 558.8; speed 516.8 | 54.73 | 96.751% | 99.984% | 7 | pass |
 
-Pigment Fast is slower than resvg-js here on draw (541.7 vs 432.3 ms).
-Pigment Fast is slower than resvg-js here on draw plus encode (best 576.7 vs 519.3 ms).
-Pigment Exact is slower than resvg-js here on draw (554.4 vs 432.3 ms).
-Pigment Exact is slower than resvg-js here on draw plus encode (best 588.4 vs 519.3 ms).
+Pigment Fast is slower than resvg-js here on draw (502.4 vs 407.5 ms).
+Pigment Fast is slower than resvg-js here on draw plus encode (best 508.0 vs 493.8 ms).
+Pigment Exact is slower than resvg-js here on draw (511.5 vs 407.5 ms).
+Pigment Exact is slower than resvg-js here on draw plus encode (best 516.8 vs 493.8 ms).
 
 ## Noise texture
 
@@ -129,20 +128,20 @@ Pigment Exact is slower than resvg-js here on draw plus encode (best 588.4 vs 51
 
 | Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | PSNR dB | Within 2 | Within 4 | Max error | Bar |
 |---|---|---|---|---|---|---|---|---|
-| resvg-js (native) | 415.1 | 50.0 (2.5 MB) | 465.1 | exact | 100.000% | 100.000% | 0 | reference |
-| resvg-wasm | 996.4 | 65.8 (2.5 MB) | 1062.2 | exact | 100.000% | 100.000% | 0 | context |
-| Pigment WASM Fast | 197.8 | small 21.2 (1.8 MB); speed 9.4 (8.5 MB) | small 219.0; speed 207.2 | 55.80 | 99.948% | 99.999% | 6 | pass |
-| Pigment WASM Exact | 370.4 | small 20.9 (1.8 MB); speed 9.1 (8.5 MB) | small 391.3; speed 379.6 | exact | 100.000% | 100.000% | 0 | pass |
+| resvg-js (native) | 411.5 | 45.5 (2.5 MB) | 457.1 | exact | 100.000% | 100.000% | 0 | reference |
+| resvg-wasm | 988.9 | 66.1 (2.5 MB) | 1055.1 | exact | 100.000% | 100.000% | 0 | context |
+| Pigment WASM Fast | 188.0 | small 21.0 (1.8 MB); speed 1.3 (5.9 MB) | small 209.0; speed 189.3 | 55.80 | 99.948% | 99.999% | 6 | pass |
+| Pigment WASM Exact | 365.3 | small 20.7 (1.8 MB); speed 1.3 (5.9 MB) | small 386.0; speed 366.6 | exact | 100.000% | 100.000% | 0 | pass |
 
 
 ### 4K (3840x2160)
 
 | Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | PSNR dB | Within 2 | Within 4 | Max error | Bar |
 |---|---|---|---|---|---|---|---|---|
-| resvg-js (native) | 1770.7 | 164.8 (7.9 MB) | 1935.5 | exact | 100.000% | 100.000% | 0 | reference |
-| resvg-wasm | 4132.1 | 233.0 (7.9 MB) | 4365.1 | exact | 100.000% | 100.000% | 0 | context |
-| Pigment WASM Fast | 781.1 | small 81.2 (5.8 MB); speed 37.0 (33.8 MB) | small 862.3; speed 818.1 | 56.34 | 99.899% | 99.989% | 11 | pass |
-| Pigment WASM Exact | 1484.4 | small 81.3 (6.0 MB); speed 35.8 (33.8 MB) | small 1565.7; speed 1520.2 | exact | 100.000% | 100.000% | 0 | pass |
+| resvg-js (native) | 1767.7 | 162.0 (7.9 MB) | 1929.6 | exact | 100.000% | 100.000% | 0 | reference |
+| resvg-wasm | 4111.1 | 240.3 (7.9 MB) | 4351.4 | exact | 100.000% | 100.000% | 0 | context |
+| Pigment WASM Fast | 747.8 | small 81.1 (5.8 MB); speed 6.0 (23.7 MB) | small 828.9; speed 753.9 | 56.34 | 99.899% | 99.989% | 11 | pass |
+| Pigment WASM Exact | 1488.4 | small 82.8 (6.0 MB); speed 5.4 (23.7 MB) | small 1571.2; speed 1493.8 | exact | 100.000% | 100.000% | 0 | pass |
 
 
 ## Plain gradient
@@ -151,34 +150,32 @@ Pigment Exact is slower than resvg-js here on draw plus encode (best 588.4 vs 51
 
 | Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | PSNR dB | Within 2 | Within 4 | Max error | Bar |
 |---|---|---|---|---|---|---|---|---|
-| resvg-js (native) | 7.5 | 17.8 (363 KB) | 25.2 | exact | 100.000% | 100.000% | 0 | reference |
-| resvg-wasm | 20.4 | 27.3 (363 KB) | 47.8 | exact | 100.000% | 100.000% | 0 | context |
-| Pigment WASM Fast | 10.3 | small 10.0 (471 KB); speed 8.5 (8.7 MB) | small 20.4; speed 18.8 | exact | 100.000% | 100.000% | 0 | pass |
-| Pigment WASM Exact | 10.3 | small 10.0 (471 KB); speed 8.4 (8.7 MB) | small 20.2; speed 18.6 | exact | 100.000% | 100.000% | 0 | pass |
+| resvg-js (native) | 7.3 | 17.7 (363 KB) | 25.1 | exact | 100.000% | 100.000% | 0 | reference |
+| resvg-wasm | 20.6 | 27.6 (363 KB) | 48.2 | exact | 100.000% | 100.000% | 0 | context |
+| Pigment WASM Fast | 6.3 | small 11.6 (252 KB); speed 2.0 (5.9 MB) | small 17.9; speed 8.3 | 64.63 | 100.000% | 100.000% | 1 | pass |
+| Pigment WASM Exact | 11.8 | small 10.6 (471 KB); speed 1.5 (5.9 MB) | small 22.4; speed 13.3 | exact | 100.000% | 100.000% | 0 | pass |
 
-Pigment Fast is slower than resvg-js here on draw (10.3 vs 7.5 ms).
-Pigment Exact is slower than resvg-js here on draw (10.3 vs 7.5 ms).
+Pigment Exact is slower than resvg-js here on draw (11.8 vs 7.3 ms).
 
 ### 4K (3840x2160)
 
 | Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | PSNR dB | Within 2 | Within 4 | Max error | Bar |
 |---|---|---|---|---|---|---|---|---|
-| resvg-js (native) | 30.5 | 67.4 (830 KB) | 97.9 | exact | 100.000% | 100.000% | 0 | reference |
-| resvg-wasm | 81.2 | 102.2 (830 KB) | 183.4 | exact | 100.000% | 100.000% | 0 | context |
-| Pigment WASM Fast | 41.2 | small 34.4 (1.0 MB); speed 34.8 (34.9 MB) | small 75.6; speed 76.0 | exact | 100.000% | 100.000% | 0 | pass |
-| Pigment WASM Exact | 41.2 | small 34.4 (1.0 MB); speed 34.0 (34.9 MB) | small 75.6; speed 75.2 | exact | 100.000% | 100.000% | 0 | pass |
+| resvg-js (native) | 32.3 | 68.7 (830 KB) | 100.9 | exact | 100.000% | 100.000% | 0 | reference |
+| resvg-wasm | 80.7 | 102.3 (830 KB) | 183.0 | exact | 100.000% | 100.000% | 0 | context |
+| Pigment WASM Fast | 24.3 | small 24.1 (587 KB); speed 5.4 (23.7 MB) | small 48.3; speed 29.6 | 67.64 | 100.000% | 100.000% | 1 | pass |
+| Pigment WASM Exact | 40.1 | small 34.2 (1.0 MB); speed 5.2 (23.7 MB) | small 74.4; speed 45.4 | exact | 100.000% | 100.000% | 0 | pass |
 
-Pigment Fast is slower than resvg-js here on draw (41.2 vs 30.5 ms).
-Pigment Exact is slower than resvg-js here on draw (41.2 vs 30.5 ms).
+Pigment Exact is slower than resvg-js here on draw (40.1 vs 32.3 ms).
 
 ## Native Rust (a Rust copy of the scene, not comparable to the rows above)
 
-These rows come from one run of `cargo run --release --bin nebula-bench`, which draws its own Rust copy of the nebula violet scene at 1920x1080 (not Seedwall's draw code, not the SvgCanvas SVG) and does its own warm-up and median of 9. These rows were taken in a separate pass at 2026-12-07T21:04:46.017Z, not in the run at 2026-12-07T21:03:20.000Z that produced the other tables. Its fidelity is measured against Pigment native Exact on that Rust scene, not against resvg-js, so there is no bar verdict here.
+These rows come from one run of `cargo run --release --bin nebula-bench`, which draws its own Rust copy of the nebula violet scene at 1920x1080 (not Seedwall's draw code, not the SvgCanvas SVG) and does its own warm-up and median of 9. Its fidelity is measured against Pigment native Exact on that Rust scene, not against resvg-js, so there is no bar verdict here.
 
 | Engine | Draw ms | Encode ms (PNG size) | Draw + encode ms | Fidelity vs Pigment Exact |
 |---|---|---|---|---|
-| Pigment native Fast | 50.7 | small 9.0 (3.0 MB); speed 5.3 (7.6 MB) | small 59.7; speed 56.0 | PSNR 52.69 dB, 99.134% within 2, 100.000% within 4, max error 5 |
-| Pigment native Exact | 533.0 | small 9.0 (3.0 MB); speed 5.4 (7.6 MB) | small 542.0; speed 538.4 | not measured (it is the reference) |
+| Pigment native Fast | 31.7 | small 8.8 (3.0 MB); speed 0.9 (5.9 MB) | small 40.5; speed 32.6 | PSNR 52.38 dB, 98.878% within 2, 99.999% within 4, max error 5 |
+| Pigment native Exact | 519.6 | small 8.9 (3.0 MB); speed 0.9 (5.9 MB) | small 528.5; speed 520.5 | not measured (it is the reference) |
 
 ## Known misses
 
