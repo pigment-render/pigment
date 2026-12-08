@@ -6,7 +6,9 @@
 //! target; `pack4_premul` then takes each pixel's colour bytes to at most its alpha byte, as
 //! premultiplied RGBA8 needs. `nearest` rounds the same way and `floor` down, lane by lane;
 //! `min` and `max` are only used on values that are not NaN. `max_num` and `min_num` are `max` and `min` that take `o`
-//! where `self` is NaN, on every target (`o` must not be NaN).
+//! where `self` is NaN, on every target (`o` must not be NaN). `clamp` is `f32::clamp` lane by
+//! lane, on every target: `lo` where `self < lo`, then `hi` where above `hi`, so a NaN or a
+//! negative zero passes through.
 
 #[cfg(target_arch = "aarch64")]
 mod imp {
@@ -55,6 +57,13 @@ mod imp {
         pub fn min_num(self, o: Self) -> Self {
             // IEEE minNum: a NaN lane takes the other operand's value.
             unsafe { F4(vminnmq_f32(self.0, o.0)) }
+        }
+        #[inline(always)]
+        pub fn clamp(self, lo: Self, hi: Self) -> Self {
+            unsafe {
+                let t = vbslq_f32(vcltq_f32(self.0, lo.0), lo.0, self.0);
+                F4(vbslq_f32(vcgtq_f32(t, hi.0), hi.0, t))
+            }
         }
         #[inline(always)]
         pub fn div(self, o: Self) -> Self {
@@ -159,6 +168,11 @@ mod imp {
         pub fn min_num(self, o: Self) -> Self {
             // `pmin(o, self)` is `self < o ? self : o`: `o` where `self` is NaN.
             F4(f32x4_pmin(o.0, self.0))
+        }
+        #[inline(always)]
+        pub fn clamp(self, lo: Self, hi: Self) -> Self {
+            // `pmax(x, lo)` is `x < lo ? lo : x`, `pmin(t, hi)` is `hi < t ? hi : t`.
+            F4(f32x4_pmin(f32x4_pmax(self.0, lo.0), hi.0))
         }
         #[inline(always)]
         pub fn div(self, o: Self) -> Self {
@@ -269,6 +283,19 @@ mod imp {
         pub fn min_num(self, o: Self) -> Self {
             // `f32::min` already takes the other operand for a NaN.
             F4(std::array::from_fn(|i| self.0[i].min(o.0[i])))
+        }
+        #[inline(always)]
+        pub fn clamp(self, lo: Self, hi: Self) -> Self {
+            F4(std::array::from_fn(|i| {
+                let mut v = self.0[i];
+                if v < lo.0[i] {
+                    v = lo.0[i];
+                }
+                if v > hi.0[i] {
+                    v = hi.0[i];
+                }
+                v
+            }))
         }
         #[inline(always)]
         pub fn div(self, o: Self) -> Self {

@@ -1658,7 +1658,9 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
         .map(|l| vec![vec![0f32; nx]; l.planes.len()])
         .collect();
     let colors: Vec<[f32; 3]> = layers.iter().map(|l| l.color.unwrap_or([0.0; 3])).collect();
-    let mut acc = vec![[0f32; 4]; nx];
+    // The merged row in blocks of four pixels, and one pixel per entry (whole blocks).
+    let mut blocks = vec![[[0f32; 4]; 4]; nx.div_ceil(4)];
+    let mut acc = vec![[0f32; 4]; blocks.len() * 4];
     let stride = tw as usize * 4;
     // On float cells: what the 8-bit writers left goes under this layer first.
     tgt.flush();
@@ -1749,8 +1751,10 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
         if x_min >= x_max {
             continue;
         }
-        // Merge source-over, layer by layer over the row (premultiplied).
-        acc[x_min..x_max].fill([0.0; 4]);
+        // Merge source-over, layer by layer over the row (premultiplied), four pixels at a time
+        // (see `merge_layer`), then one pixel per entry of `acc`.
+        let (b_lo, b_hi) = (x_min / 4, x_max.div_ceil(4));
+        blocks[b_lo..b_hi].fill([[0.0; 4]; 4]);
         for (li, l) in layers.iter().enumerate() {
             let (s0, s1) = span[li];
             if s0 >= s1 {
@@ -1777,82 +1781,22 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 (Some((ex, ey)), Some(_)) => Some((&ex[s0..s1], ey[yy])),
                 _ => None,
             };
-            let acc = &mut acc[s0..s1];
-            if let Some(loss) = l.loss {
-                // A flat noise layer: its colour less resvg's truncation (see `trunc_loss`),
-                // which comes in over the first level of alpha and, where the box cuts the
-                // layer, falls off with the blur's profile there (`reach`) as the alpha does:
-                // `c a - loss min(255 a, reach)`, at least 0, which is the larger of
-                // `c a - loss reach` and `(c - 255 loss) a`. Four channels at once.
-                // `min(255 a, reach)` is a proxy, not the exact condition: resvg's truncation
-                // happens before the blur, where the layer's alpha is a level or more, and `a`
-                // here is the blurred alpha.
-                let c = colors[li];
-                let k = F4::load(&[c[0], c[1], c[2], 1.0]);
-                let loss = F4::load(&loss);
-                let k_low = k.sub(loss.mul(F4::splat(255.0)));
-                let zero = F4::splat(0.0);
-                let merge = |o: &mut [f32; 4], ua: f32, cut: F4| {
-                    let a = ua.clamp(0.0, 1.0);
-                    let ia = 1.0 - a;
-                    let av = F4::splat(a);
-                    *o = k
-                        .mul(av)
-                        .sub(cut)
-                        .max(k_low.mul(av))
-                        .max(zero)
-                        .add(F4::load(o).mul(F4::splat(ia)))
-                        .to_array();
-                };
-                match edge {
-                    Some((ex, fy)) => {
-                        for ((o, &ua), &fx) in acc.iter_mut().zip(ua).zip(ex) {
-                            let f = fx * fy;
-                            merge(o, ua * f, loss.mul(F4::splat(f)));
-                        }
-                    }
-                    None => {
-                        for (o, &ua) in acc.iter_mut().zip(ua) {
-                            merge(o, ua, loss);
-                        }
-                    }
-                }
-            } else if l.color.is_some() {
-                // Four channels at once: the same products and sums as one at a time.
-                let c = colors[li];
-                let k = F4::load(&[c[0], c[1], c[2], 1.0]);
-                let merge = |o: &mut [f32; 4], ua: f32| {
-                    let a = ua.clamp(0.0, 1.0);
-                    let ia = 1.0 - a;
-                    *o = k
-                        .mul(F4::splat(a))
-                        .add(F4::load(o).mul(F4::splat(ia)))
-                        .to_array();
-                };
-                match edge {
-                    Some((ex, fy)) => {
-                        for ((o, &ua), &fx) in acc.iter_mut().zip(ua).zip(ex) {
-                            merge(o, ua * (fx * fy));
-                        }
-                    }
-                    None => {
-                        for (o, &ua) in acc.iter_mut().zip(ua) {
-                            merge(o, ua);
-                        }
-                    }
-                }
-            } else {
-                let (ur, ug, ub) = (&u[0][s0..s1], &u[1][s0..s1], &u[2][s0..s1]);
-                for (i, o) in acc.iter_mut().enumerate() {
-                    let a = ua[i].clamp(0.0, 1.0);
-                    let ia = 1.0 - a;
-                    o[0] = ur[i].clamp(0.0, a) + o[0] * ia;
-                    o[1] = ug[i].clamp(0.0, a) + o[1] * ia;
-                    o[2] = ub[i].clamp(0.0, a) + o[2] * ia;
-                    o[3] = a + o[3] * ia;
-                }
-            }
+            let rgb = l
+                .color
+                .is_none()
+                .then(|| [&u[0][s0..s1], &u[1][s0..s1], &u[2][s0..s1]]);
+            let row = RowLayer {
+                s0,
+                s1,
+                ua,
+                rgb,
+                color: colors[li],
+                loss: l.loss,
+                edge,
+            };
+            merge_layer(&mut blocks, &row);
         }
+        unblock(&blocks[b_lo..b_hi], &mut acc[b_lo * 4..b_hi * 4]);
         if let Some(f) = float.as_deref_mut() {
             // The same source-over, unrounded.
             let start = y as usize * tw as usize + x_lo as usize;
@@ -1895,6 +1839,150 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 px[k] = (c[k] * opacity * 255.0 + f32::from(px[k]) * ia + 0.5) as u8;
             }
             px[3] = (a * 255.0 + f32::from(px[3]) * ia + 0.5) as u8;
+        }
+    }
+}
+
+/// One layer's part of a merged row: its span `s0..s1` of the row and, per pixel from `s0`, its
+/// alpha and (a general layer) its premultiplied colour planes, else its flat colour, with
+/// resvg's truncation loss and edge profile when it has them.
+struct RowLayer<'r> {
+    s0: usize,
+    s1: usize,
+    ua: &'r [f32],
+    rgb: Option<[&'r [f32]; 3]>,
+    color: [f32; 3],
+    loss: Option<[f32; 4]>,
+    /// A flat layer's edge profile along the row, and down it at this row (`fx fy` per pixel).
+    edge: Option<(&'r [f32], f32)>,
+}
+
+/// Merge `l` source-over onto `blocks` over its span. Block `b` holds pixels `4b..4b + 4`, one
+/// `[f32; 4]` per channel (R, G, B, A), so four pixels share each step. Lane by lane these are
+/// the products, sums, clamps and maxima of a pixel at a time with its channels in the lanes
+/// (`merge_layer_matches_the_pixel_merge`); lanes outside the span keep what they hold.
+fn merge_layer(blocks: &mut [[[f32; 4]; 4]], l: &RowLayer) {
+    let (s0, s1) = (l.s0, l.s1);
+    let (zero, one) = (F4::splat(0.0), F4::splat(1.0));
+    let k = [l.color[0], l.color[1], l.color[2], 1.0].map(F4::splat);
+    match (l.rgb, l.loss, l.edge) {
+        (Some([ur, ug, ub]), _, _) => each_block(blocks, s0, s1, [l.ua, ur, ug, ub], |o, v| {
+            let a = v[0].clamp(zero, one);
+            let ia = one.sub(a);
+            let c = |i: usize| v[i + 1].clamp(zero, a).add(o[i].mul(ia));
+            [c(0), c(1), c(2), a.add(o[3].mul(ia))]
+        }),
+        (None, Some(loss), edge) => {
+            // A flat noise layer: its colour less resvg's truncation (see `trunc_loss`),
+            // which comes in over the first level of alpha and, where the box cuts the layer,
+            // falls off with the blur's profile there (`reach`) as the alpha does:
+            // `c a - loss min(255 a, reach)`, at least 0, which is the larger of
+            // `c a - loss reach` and `(c - 255 loss) a`. `min(255 a, reach)` is a proxy, not
+            // the exact condition: resvg's truncation happens before the blur, where the
+            // layer's alpha is a level or more, and `a` here is the blurred alpha.
+            let low = F4::load(&[l.color[0], l.color[1], l.color[2], 1.0])
+                .sub(F4::load(&loss).mul(F4::splat(255.0)))
+                .to_array()
+                .map(F4::splat);
+            let loss = loss.map(F4::splat);
+            let over = |o: [F4; 4], a: F4, cut: [F4; 4]| {
+                let a = a.clamp(zero, one);
+                let ia = one.sub(a);
+                let c = |i: usize| {
+                    k[i].mul(a)
+                        .sub(cut[i])
+                        .max(low[i].mul(a))
+                        .max(zero)
+                        .add(o[i].mul(ia))
+                };
+                [c(0), c(1), c(2), c(3)]
+            };
+            match edge {
+                Some((ex, fy)) => {
+                    let fy = F4::splat(fy);
+                    each_block(blocks, s0, s1, [l.ua, ex], |o, v| {
+                        let f = v[1].mul(fy);
+                        over(o, v[0].mul(f), loss.map(|l| l.mul(f)))
+                    })
+                }
+                None => each_block(blocks, s0, s1, [l.ua], |o, v| over(o, v[0], loss)),
+            }
+        }
+        (None, None, edge) => {
+            let over = |o: [F4; 4], a: F4| {
+                let a = a.clamp(zero, one);
+                let ia = one.sub(a);
+                let c = |i: usize| k[i].mul(a).add(o[i].mul(ia));
+                [c(0), c(1), c(2), c(3)]
+            };
+            match edge {
+                Some((ex, fy)) => {
+                    let fy = F4::splat(fy);
+                    each_block(blocks, s0, s1, [l.ua, ex], |o, v| {
+                        over(o, v[0].mul(v[1].mul(fy)))
+                    })
+                }
+                None => each_block(blocks, s0, s1, [l.ua], |o, v| over(o, v[0])),
+            }
+        }
+    }
+}
+
+/// `kernel` over the blocks that span `s0..s1` touches: a block's channels and its four pixels
+/// of each of `srcs` (indexed from `s0`, 0 outside the span) to its new channels. Lanes outside
+/// the span keep what they hold.
+#[inline(always)]
+fn each_block<const N: usize>(
+    blocks: &mut [[[f32; 4]; 4]],
+    s0: usize,
+    s1: usize,
+    srcs: [&[f32]; N],
+    kernel: impl Fn([F4; 4], [F4; N]) -> [F4; 4],
+) {
+    let load = |blk: &[[f32; 4]; 4]| blk.map(|c| F4::load(&c));
+    // Whole blocks, four pixels of each source at a time.
+    let (f0, f1) = (s0.div_ceil(4), s1 / 4);
+    if f0 < f1 {
+        let n = f1 - f0;
+        let ins = srcs.map(|v| &v[f0 * 4 - s0..][..n * 4].as_chunks::<4>().0[..n]);
+        for (j, blk) in blocks[f0..f1].iter_mut().enumerate() {
+            *blk = kernel(load(blk), ins.map(|v| F4::load(&v[j]))).map(F4::to_array);
+        }
+    }
+    // The blocks the span only partly covers, at its ends (one when it is inside a block).
+    let (b0, b1) = (s0 / 4, (s1 - 1) / 4);
+    let ends = [Some(b0), (b1 != b0).then_some(b1)];
+    for b in ends.into_iter().flatten() {
+        let x0 = b * 4;
+        if x0 >= s0 && x0 + 4 <= s1 {
+            continue;
+        }
+        let ins = srcs.map(|v| {
+            F4::load(&std::array::from_fn(|i| {
+                let x = x0 + i;
+                if (s0..s1).contains(&x) {
+                    v[x - s0]
+                } else {
+                    0.0
+                }
+            }))
+        });
+        let new = kernel(load(&blocks[b]), ins);
+        for (c, v) in blocks[b].iter_mut().zip(new) {
+            for ((c, v), x) in c.iter_mut().zip(v.to_array()).zip(x0..) {
+                if (s0..s1).contains(&x) {
+                    *c = v;
+                }
+            }
+        }
+    }
+}
+
+/// Blocks of four pixels (see [`merge_layer`]) out to one pixel per entry of `acc`.
+fn unblock(blocks: &[[[f32; 4]; 4]], acc: &mut [[f32; 4]]) {
+    for (b, a) in blocks.iter().zip(acc.as_chunks_mut::<4>().0) {
+        for (i, a) in a.iter_mut().enumerate() {
+            *a = [b[0][i], b[1][i], b[2][i], b[3][i]];
         }
     }
 }
@@ -3222,6 +3310,132 @@ mod tests {
             }
         }
         assert_eq!(cases, 4 * 7 * 2 * 4);
+    }
+    /// Round 9's merge of one layer onto a row, a pixel at a time with the channels in the
+    /// lanes: the reference `merge_layer` must match bit for bit.
+    fn merge_layer_round9(acc: &mut [[f32; 4]], l: &RowLayer) {
+        let acc = &mut acc[l.s0..l.s1];
+        let (ua, edge) = (l.ua, l.edge);
+        let k = F4::load(&[l.color[0], l.color[1], l.color[2], 1.0]);
+        if let (None, Some(loss)) = (l.rgb, l.loss) {
+            let loss = F4::load(&loss);
+            let k_low = k.sub(loss.mul(F4::splat(255.0)));
+            let zero = F4::splat(0.0);
+            let merge = |o: &mut [f32; 4], ua: f32, cut: F4| {
+                let a = ua.clamp(0.0, 1.0);
+                let ia = 1.0 - a;
+                let av = F4::splat(a);
+                *o = k
+                    .mul(av)
+                    .sub(cut)
+                    .max(k_low.mul(av))
+                    .max(zero)
+                    .add(F4::load(o).mul(F4::splat(ia)))
+                    .to_array();
+            };
+            match edge {
+                Some((ex, fy)) => {
+                    for ((o, &ua), &fx) in acc.iter_mut().zip(ua).zip(ex) {
+                        let f = fx * fy;
+                        merge(o, ua * f, loss.mul(F4::splat(f)));
+                    }
+                }
+                None => {
+                    for (o, &ua) in acc.iter_mut().zip(ua) {
+                        merge(o, ua, loss);
+                    }
+                }
+            }
+        } else if let Some([ur, ug, ub]) = l.rgb {
+            for (i, o) in acc.iter_mut().enumerate() {
+                let a = ua[i].clamp(0.0, 1.0);
+                let ia = 1.0 - a;
+                o[0] = ur[i].clamp(0.0, a) + o[0] * ia;
+                o[1] = ug[i].clamp(0.0, a) + o[1] * ia;
+                o[2] = ub[i].clamp(0.0, a) + o[2] * ia;
+                o[3] = a + o[3] * ia;
+            }
+        } else {
+            let merge = |o: &mut [f32; 4], ua: f32| {
+                let a = ua.clamp(0.0, 1.0);
+                let ia = 1.0 - a;
+                *o = k
+                    .mul(F4::splat(a))
+                    .add(F4::load(o).mul(F4::splat(ia)))
+                    .to_array();
+            };
+            match edge {
+                Some((ex, fy)) => {
+                    for ((o, &ua), &fx) in acc.iter_mut().zip(ua).zip(ex) {
+                        merge(o, ua * (fx * fy));
+                    }
+                }
+                None => {
+                    for (o, &ua) in acc.iter_mut().zip(ua) {
+                        merge(o, ua);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The merge in blocks of four pixels gives round 9's pixel-at-a-time merge bit for bit:
+    /// general, flat and flat noise layers, with and without an edge profile, over spans that
+    /// start and end anywhere in a block (one block, several, the whole row), alpha below 0,
+    /// above 1 and exactly 0, negative zero, and colours over alpha.
+    #[test]
+    fn merge_layer_matches_the_pixel_merge() {
+        let mut rng = crate::rng::Rng::new(11.0);
+        let mut v = |lo: f32, hi: f32| -> f32 {
+            match (rng.next() * 16.0) as u32 {
+                0 => 0.0,
+                1 => -0.0,
+                2 => 1.0,
+                _ => lo + rng.next() as f32 * (hi - lo),
+            }
+        };
+        for case in 0..300 {
+            let nx = [1usize, 3, 4, 5, 8, 13, 31, 64][case % 8];
+            let mut blocks = vec![[[0f32; 4]; 4]; nx.div_ceil(4)];
+            let mut got = vec![[0f32; 4]; blocks.len() * 4];
+            let mut want = vec![[0f32; 4]; nx];
+            for layer in 0..1 + case % 4 {
+                let a = (v(0.0, 1.0) * nx as f32) as usize % nx;
+                let b = (v(0.0, 1.0) * nx as f32) as usize % nx;
+                let (s0, s1) = if layer == 0 && case % 5 == 0 {
+                    (0, nx)
+                } else {
+                    (a.min(b), a.max(b) + 1)
+                };
+                let n = s1 - s0;
+                let ua: Vec<f32> = (0..n).map(|_| v(-0.2, 1.3)).collect();
+                let planes: Vec<Vec<f32>> = (0..3)
+                    .map(|_| (0..n).map(|_| v(-0.2, 1.3)).collect())
+                    .collect();
+                let ex: Vec<f32> = (0..n).map(|_| v(0.0, 1.0)).collect();
+                let color = [v(0.0, 1.0), v(0.0, 1.0), v(0.0, 1.0)];
+                let kind = (case + layer) % 5;
+                let l = RowLayer {
+                    s0,
+                    s1,
+                    ua: &ua,
+                    rgb: (kind == 0).then(|| [&planes[0][..], &planes[1], &planes[2]]),
+                    color,
+                    loss: (kind >= 3).then(|| trunc_loss(color)),
+                    edge: (kind == 2 || kind == 3).then(|| (&ex[..], v(0.0, 1.0))),
+                };
+                merge_layer(&mut blocks, &l);
+                merge_layer_round9(&mut want, &l);
+            }
+            unblock(&blocks, &mut got);
+            for (x, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.map(f32::to_bits),
+                    w.map(f32::to_bits),
+                    "case {case}, pixel {x} of {nx}"
+                );
+            }
+        }
     }
 
     /// The write of a merged pixel onto a float cell (four channels at once) gives the scalar
