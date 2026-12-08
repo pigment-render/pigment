@@ -6,8 +6,12 @@ import { PigmentCanvas } from "./pigment-canvas.js";
 import { SvgCanvas } from "./svg-canvas.js";
 
 export interface RenderPngOptions {
-  /** "fast" (default) may compute blurred content on a coarser grid, within the fidelity bar; "exact" is the reference. */
-  quality?: "fast" | "exact";
+  /**
+   * "fast" (default) may compute blurred content on a coarser grid, within the fidelity bar; "exact" is the reference.
+   * "turbo" (opt in) is "fast" plus noise layers (gas, clouds) on the coarse grid: faster on noise-heavy scenes, but not
+   * held to "wherever fast meets the bar, turbo does too". Check it against resvg on your own scenes before shipping it.
+   */
+  quality?: "fast" | "exact" | "turbo";
   /** "small" (default) compresses harder; "speed" encodes faster. */
   encode?: "small" | "speed";
   /** Keep the alpha channel (default false: an RGB PNG, right for an opaque image). */
@@ -43,5 +47,5 @@ export async function renderToPng(draw: (c: Canvas) => void, size: { width: numb
     const rgba = bounds.w > 0 && bounds.h > 0 ? await opts.rasterizeExternal(svgMarkup, { ...bounds }) : new Uint8Array(0);
     images.push({ rgba, ...bounds });
   }
-  return api.renderPng(cmds, opts.quality === "exact", images, opts.encode ?? "small", opts.alpha ?? false);
+  return api.renderPng(cmds, opts.quality ?? "fast", images, opts.encode ?? "small", opts.alpha ?? false);
 }

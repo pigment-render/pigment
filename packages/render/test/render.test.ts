@@ -73,7 +73,7 @@ const noise: Draw = (c) => {
 };
 
 /** Pigment's PNG decoded, against resvg of renderToSvg; alpha false, so scenes are opaque. */
-async function parity(name: string, draw: Draw, width: number, height: number, quality: "fast" | "exact") {
+async function parity(name: string, draw: Draw, width: number, height: number, quality: "fast" | "exact" | "turbo") {
   const png = await renderToPng(draw, { width, height }, { quality, rasterizeExternal: resvgExternal() });
   const got = decodePng(png);
   expect([got.width, got.height]).toEqual([width, height]);
@@ -84,7 +84,7 @@ async function parity(name: string, draw: Draw, width: number, height: number, q
 }
 
 describe("renderToPng against resvg of renderToSvg (fidelity bar)", () => {
-  for (const quality of ["fast", "exact"] as const) {
+  for (const quality of ["fast", "exact", "turbo"] as const) {
     it(`shapes, paths with arcs, strokes, gradients (${quality})`, () => parity("shapes", shapes, 160, 120, quality));
     it(`groups: opacity, region, blur and colour matrix, mask (${quality})`, () => parity("groups", groups, 160, 120, quality));
     it(`noise layers and grain (${quality})`, () => parity("noise", noise, 200, 140, quality));
@@ -95,6 +95,17 @@ describe("renderToPng against resvg of renderToSvg (fidelity bar)", () => {
       });
     }
   }
+});
+
+// Turbo (noise layers on the coarse cells) is not held to Fast's no-regression rule; it must meet
+// the bar on the nebula scenes the benchmark draws, at its sizes.
+describe("Turbo on the benchmark's nebula scenes (fidelity bar)", () => {
+  for (const preset of ["violet", "milky-way"] as const)
+    for (const [w, h] of [[1920, 1080], [3840, 2160]] as const)
+      it(`nebula ${preset} ${w}x${h} (turbo)`, { timeout: 60_000 }, () => {
+        const p = resolveParams(nebula, preset) as Parameters<typeof nebulaDraw>[0];
+        return parity(`nebula ${preset} ${w}x${h}`, (c) => nebulaDraw(p, { w, h }, createRng(p.seed), c), w, h, "turbo");
+      });
 });
 
 describe("renderToPng options and externals", () => {

@@ -35,7 +35,7 @@ Suryansh wants his own engine, not a wrapper: built for Seedwall first, open for
 ## How it works (the parts that are decided)
 
 ### Core idea, from the POC
-Anything that is going to be blurred is computed on a coarse grid and only its alpha is blurred, then composited at full size. That, not SIMD alone, is where most of the 27x comes from (an "exact" full-resolution mode was only 2.3x faster than native resvg). The engine keeps both modes: `fast` (default) and `exact` (reference quality, used in tests).
+Anything that is going to be blurred is computed on a coarse grid and only its alpha is blurred, then composited at full size. That, not SIMD alone, is where most of the 27x comes from (an "exact" full-resolution mode was only 2.3x faster than native resvg). The engine keeps both modes: `fast` (default) and `exact` (reference quality, used in tests). A third, `turbo`, is opt in (Task 11 round 4): `fast` plus noise layers on the coarse grid, guarded by the caller's own parity checks against resvg rather than by `fast`'s no-regression rule.
 
 ### Scope of v1, from what Seedwall actually uses
 Across all 37 generators the filter primitives in use are only: `feTurbulence` (4), `feGaussianBlur` (4), `feColorMatrix` (3), `feMerge` (1), `feComposite` (1), plus the shared grain filter used by most generators. Geometry: paths (33 generators), masks (29), linear gradients (13), radial gradients (7), patterns (7), clip paths (3), text (7). v1 covers:

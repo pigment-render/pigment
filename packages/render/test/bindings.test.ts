@@ -18,6 +18,15 @@ describe("loadPigment", () => {
     expect([...png.subarray(1, 4)]).toEqual([0x50, 0x4e, 0x47]);
   });
 
+  it("takes the quality by name (fast, exact, turbo) or as a boolean (true is exact)", async () => {
+    const api = await loadPigment();
+    expect(api.render(smoke(), "exact", [])).toEqual(api.render(smoke(), true, []));
+    expect(api.render(smoke(), "fast", [])).toEqual(api.render(smoke(), false, []));
+    // No noise layers in the smoke scene: Turbo draws Fast's pixels.
+    expect(api.render(smoke(), "turbo", [])).toEqual(api.render(smoke(), "fast", []));
+    expect(() => api.render(smoke(), "bogus" as never, [])).toThrow(/quality must be/);
+  });
+
   it("caches: the same instance every call", async () => {
     expect(await loadPigment()).toBe(await loadPigment());
   });
