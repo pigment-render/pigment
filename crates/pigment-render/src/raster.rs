@@ -2043,6 +2043,101 @@ mod tests {
         assert!(solid(100.0, 3.0, 9000).is_none());
     }
 
+    /// Fixed large and edge cases against tiny-skia, solid colours at alpha 0.5, 1 and 0.013 on
+    /// random backgrounds: an ellipse spanning an 8191-pixel pixmap edge to edge (its box ends
+    /// on the pixmap's right and bottom), a rotated 8180-pixel one, mirrors in x and in y, a
+    /// skewed one on 2000x2000, a 0.3-pixel one, and boxes one pixel inside each edge at
+    /// fractional offsets. A box that rounds out to 2001 on a 2000-wide pixmap is declined, and
+    /// `draw::fill` then draws tiny-skia's bytes.
+    #[test]
+    fn matches_tiny_skia_on_fixed_large_and_edge_ellipses() {
+        let mut rng = Rng::new(23.0);
+        let alphas = [0.5, 1.0, 0.013];
+        let mut check = |cx: f32, cy: f32, rx: f32, ry: f32, ts: ts::Transform, w: u32, h: u32| {
+            let o = Outline::ellipse_within(cx, cy, rx, ry, ts, w, h, MAX_SOLID_SIDE);
+            let o = o.unwrap_or_else(|| panic!("declined {cx} {cy} {rx} {ry} {ts:?} {w}x{h}"));
+            for a in alphas {
+                let color = ts::Color::from_rgba(0.8, 0.3, 0.6, a).unwrap();
+                let bg = background(w, h, &mut rng);
+                let mut want = bg.clone();
+                let paint = ts::Paint {
+                    shader: ts::Shader::SolidColor(color),
+                    anti_alias: true,
+                    ..ts::Paint::default()
+                };
+                let path = ts_path(cx, cy, rx, ry);
+                want.fill_path(&path, &paint, ts::FillRule::Winding, ts, None);
+                let mut got = bg.clone();
+                fill(&mut got.as_mut(), &o, &Paint::Solid(color));
+                assert!(
+                    got.data() == want.data(),
+                    "{cx} {cy} {rx} {ry} {ts:?} {w}x{h} alpha {a}"
+                );
+            }
+            o.ir
+        };
+        let id = ts::Transform::identity();
+        // Edge to edge on 8191 (tiny-skia's largest untiled side): the box is the whole pixmap.
+        let ir = check(4095.5, 20.0, 4095.5, 19.5, id, 8191, 40);
+        assert_eq!((ir.0 + ir.2, ir.1 + ir.3), (8191, 40));
+        // Rotated, about 8180 pixels long and a few dozen tall.
+        let a = 0.003f32;
+        let rot = ts::Transform::from_row(a.cos(), a.sin(), -a.sin(), a.cos(), 4095.5, 32.0);
+        let ir = check(0.0, 0.0, 4090.0, 3.5, rot, 8191, 64);
+        assert!(ir.2 > 8170, "{ir:?}");
+        // Mirrors in one axis.
+        let fx = ts::Transform::from_row(-1.0, 0.0, 0.0, 1.0, 300.0, 0.0);
+        check(120.3, 40.2, 110.0, 30.7, fx, 300, 80);
+        let fy = ts::Transform::from_row(1.0, 0.0, 0.0, -1.0, 0.0, 80.0);
+        check(150.6, 39.9, 140.2, 35.1, fy, 300, 80);
+        // Skewed, on 2000x2000.
+        let skew = ts::Transform::from_row(1.0, 0.3, 0.3, 1.0, 1000.0, 1000.0);
+        let ir = check(0.0, 0.0, 850.0, 850.0, skew, 2000, 2000);
+        assert!(ir.2 > 1700 && ir.3 > 1700, "{ir:?}");
+        // Sub-pixel.
+        check(10.37, 6.61, 0.3, 0.3, id, 20, 12);
+        // One pixel inside each edge, at fractional offsets.
+        let (w, h) = (240u32, 60u32);
+        for f in [0.0f32, 0.25, 0.5, 0.999] {
+            let (rx, ry) = (100.0, 20.0);
+            check(1.0 + f + rx, 30.0, rx, ry, id, w, h); // left
+            check(120.0, 1.0 + f + ry, rx, ry, id, w, h); // top
+            check(w as f32 - 1.0 - f - rx, 30.0, rx, ry, id, w, h); // right
+            check(120.0, h as f32 - 1.0 - f - ry, rx, ry, id, w, h); // bottom
+        }
+        // The box rounds out to 2001 on a 2000-wide pixmap: declined, tiny-skia draws it.
+        let (cx, rx) = (1000.5, 1000.2);
+        assert!(Outline::ellipse_within(cx, 10.0, rx, 8.0, id, 2000, 20, MAX_SOLID_SIDE).is_none());
+        for a in alphas {
+            let color = [0.8, 0.3, 0.6, a];
+            let bg = background(2000, 20, &mut rng);
+            let mut want = bg.clone();
+            let paint = ts::Paint {
+                shader: ts::Shader::SolidColor(ts::Color::from_rgba(0.8, 0.3, 0.6, a).unwrap()),
+                anti_alias: true,
+                ..ts::Paint::default()
+            };
+            want.fill_path(
+                &ts_path(cx, 10.0, rx, 8.0),
+                &paint,
+                ts::FillRule::Winding,
+                id,
+                None,
+            );
+            let mut got = bg.clone();
+            let shape = crate::cmd::Shape::Ellipse {
+                cx,
+                cy: 10.0,
+                rx,
+                ry: 8.0,
+            };
+            let opts = crate::cmd::DrawOpts::default();
+            let solid = crate::cmd::Paint::Solid(color);
+            crate::draw::fill(&mut got.as_mut(), &shape, &solid, &opts, id);
+            assert!(got.data() == want.data(), "fallback alpha {a}");
+        }
+    }
+
     /// One row of spans `(x, y, width)` (quarter pixels from the box's left; `y` the
     /// sub-scanline) accumulated as tiny-skia's `AlphaRuns::add` does, in order, then blended
     /// pixel by pixel: the reference for [`SuperBlitter`]'s held spans and full pixels.
