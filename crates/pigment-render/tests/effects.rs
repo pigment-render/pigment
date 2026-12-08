@@ -721,6 +721,31 @@ fn case_noise_texture(w: u32, h: u32) -> Case {
     }
 }
 
+/// Big blobs (radii 280 to 340, as the nebula's at about 2000 pixels a side) under the gas
+/// layers, whose blurs (6, 2.5 and 9: grid steps 5, 2 and 7) share only a step 1 grid. The
+/// blobs' gradients are gentle enough for the direct mask to be evaluated on a coarser grid
+/// than that (`fast::mask_step`: step 2 or more) and interpolated onto it, the path only the 4K
+/// golden reached before (round 6 review).
+fn case_noise_coarse_mask() -> Case {
+    let mut opts = gas_opts(ColorSpace::Srgb);
+    opts.region = region(0.0, 0.0, 760.0, 620.0);
+    let blobs = vec![
+        (300.0, 300.0, 340.0, 290.0, 20.0),
+        (460.0, 330.0, 320.0, 280.0, 140.0),
+        (390.0, 250.0, 300.0, 285.0, 75.0),
+    ];
+    case_noise_cut("noise_layers_coarse_mask", (760, 620), opts, blobs)
+}
+
+/// The direct blob mask on a grid coarser than the layers' meets the bar against resvg, in Fast
+/// and Turbo.
+#[test]
+fn noise_layers_coarse_mask_matches_resvg() {
+    let case = case_noise_coarse_mask();
+    case.check(Quality::Fast);
+    case.check(Quality::Turbo);
+}
+
 /// The benchmark's noise texture at 4K, where Fast left a 23-level hole (resvg's premultiplied
 /// round trip of the turbulence makes a speck there) and 1080p happened to pass.
 #[test]
