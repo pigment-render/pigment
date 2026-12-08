@@ -1685,6 +1685,8 @@ mod tests {
             1 => ts::Transform::from_translate(tx, ty),
             2 => ts::Transform::from_row(s1, 0.0, 0.0, s1, tx, ty),
             3 => ts::Transform::from_row(s1, 0.0, 0.0, s2, tx, ty),
+            // A mirror (negative determinant).
+            5 => ts::Transform::from_row(-s1, 0.0, 0.0, s2, tx, ty),
             _ => ts::Transform::from_row(
                 s1 * a.cos(),
                 s1 * a.sin(),
@@ -1729,10 +1731,12 @@ mod tests {
         // Room for the largest ellipses, scaled by up to 2.
         let side = (max_r * 5.0).max(96.0) as u32;
         let (w, h) = (side, side - 16);
+        // Radial gradients also meet a mirror (`random_case`'s kind 5).
+        let kinds = if gradient { 6 } else { 5 };
         let mut rng = Rng::new(seed);
         let (mut drawn, mut px, mut ch, mut max) = (0, 0, 0, 0u8);
         for i in 0..count {
-            let c = random_case(&mut rng, w as f32, h as f32, max_r, i as u32 % 5);
+            let c = random_case(&mut rng, w as f32, h as f32, max_r, i as u32 % kinds);
             let bg = background(w, h, &mut rng);
             let (shader, mine) = if gradient {
                 let (shader, g) = random_radial(&mut rng, &c);

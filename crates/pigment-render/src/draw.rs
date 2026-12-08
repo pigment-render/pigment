@@ -81,6 +81,11 @@ pub(crate) fn fill(
     canvas.fill_path(&path, &paint, fill_rule(shape), ts, None);
 }
 
+/// The farthest device coordinate (pixels) of a rect [`fill_pair`] draws: 2^24, far inside where
+/// tiny-skia's fill of a covering rect still covers every pixel (up to about 5.4e8, measured);
+/// `fill_pair_matches_two_fills` checks at and past it.
+const PAIR_EXTENT: f32 = (1 << 24) as f32;
+
 /// Fill `under`, then `over`, in one pass when that gives the same bytes, and say whether it
 /// did (else nothing is drawn): `under` an opaque solid square-cornered rect and `over` a
 /// radial rect that [`fill`] draws with `crate::raster::fill_cover`, both covering the canvas
@@ -109,7 +114,16 @@ pub(crate) fn fill_pair(
         };
         let ts = full_transform(opts, base)?;
         let rect = ts::Rect::from_xywh(x, y, rw, rh)?;
-        (rx.max(0.0) == 0.0 && raster::covers(rect, ts, w, h)).then_some(ts)
+        // Device extents past `PAIR_EXTENT` are declined: tiny-skia's anti-aliased fill drops a
+        // rect reaching about 5.4e8 pixels out, which `fill_cover` would not know.
+        let ends = [
+            rect.left() * ts.sx + ts.tx,
+            rect.right() * ts.sx + ts.tx,
+            rect.top() * ts.sy + ts.ty,
+            rect.bottom() * ts.sy + ts.ty,
+        ];
+        let near = ends.iter().all(|v| v.abs() <= PAIR_EXTENT);
+        (rx.max(0.0) == 0.0 && near && raster::covers(rect, ts, w, h)).then_some(ts)
     };
     let Paint::Solid(c) = under.1 else {
         return false;
@@ -626,5 +640,83 @@ mod tests {
             }
         }
         assert!(paired > 150 && declined > 150, "{paired} {declined}");
+
+        // A background reaching far past the canvas: paired up to `PAIR_EXTENT` device pixels
+        // out (identity, and half scale), declined past it, the bytes of two fills either way
+        // (tiny-skia drops the background itself at 1e9).
+        let over_shape = Shape::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 40.0,
+            h: 30.0,
+            rx: 0.0,
+        };
+        let over_paint = Paint::Radial {
+            cx: 0.4,
+            cy: 0.4,
+            r: 0.8,
+            fx: 0.4,
+            fy: 0.4,
+            spread: Spread::Pad,
+            transform: Some([40.0, 0.0, 0.0, 30.0, 0.0, 0.0]),
+            stops: vec![
+                Stop {
+                    offset: 0.0,
+                    color: [0.1, 0.2, 0.3, 1.0],
+                },
+                Stop {
+                    offset: 1.0,
+                    color: [0.0, 1.0, 0.0, 0.2],
+                },
+            ],
+        };
+        let under_paint = Paint::Solid([1.0, 0.0, 0.0, 1.0]);
+        let o = DrawOpts::default();
+        let half = ts::Transform::from_scale(0.5, 0.5);
+        let id = ts::Transform::identity();
+        let (b, past) = (PAIR_EXTENT, PAIR_EXTENT.next_up());
+        for (m, base, pairs) in [
+            (b, id, true),
+            (b.next_down(), id, true),
+            (2.0 * b, half, true),
+            (past, id, false),
+            (2.0 * past, half, false),
+            (1e9, id, false),
+        ] {
+            let under_shape = Shape::Rect {
+                x: -m,
+                y: -m,
+                w: 2.0 * m,
+                h: 2.0 * m,
+                rx: 0.0,
+            };
+            let (w, h) = (40, 30);
+            let over_shape = if base == half {
+                Shape::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 80.0,
+                    h: 60.0,
+                    rx: 0.0,
+                }
+            } else {
+                over_shape.clone()
+            };
+            let mut bg = ts::Pixmap::new(w, h).unwrap();
+            bg.fill(ts::Color::from_rgba8(10, 200, 30, 255));
+            let mut want = bg.clone();
+            fill(&mut want.as_mut(), &under_shape, &under_paint, &o, base);
+            fill(&mut want.as_mut(), &over_shape, &over_paint, &o, base);
+            let mut got = bg.clone();
+            let under = (&under_shape, &under_paint, &o);
+            let over = (&over_shape, &over_paint, &o);
+            let drew = fill_pair(&mut got.as_mut(), under, over, base);
+            assert_eq!(drew, pairs, "extent {m}");
+            if !drew {
+                fill(&mut got.as_mut(), &under_shape, &under_paint, &o, base);
+                fill(&mut got.as_mut(), &over_shape, &over_paint, &o, base);
+            }
+            assert!(got.data() == want.data(), "extent {m}");
+        }
     }
 }
