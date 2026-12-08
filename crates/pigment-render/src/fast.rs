@@ -490,12 +490,20 @@ impl Blob {
         let Some(end) = self.end else {
             return all;
         };
+        // A gradient this small (in its own units) would put a skipped sample's `u^2 + v^2`
+        // near f32's smallest normal (1.2e-38), where it underflows and `t` reads short. From
+        // 1e-15 on, the larger square is at least 5e-31, and what the smaller loses is under
+        // 3e-8 of the sum, far inside the margin on `reach`.
+        let radius = f64::from(end) / f64::from(self.inv_r);
+        if radius.partial_cmp(&1e-15) != Some(std::cmp::Ordering::Greater) {
+            return all;
+        }
         let (i, y) = (self.inv, f64::from(y));
         let (au, bu) = (f64::from(i.sx), f64::from(i.kx) * y + f64::from(i.tx));
         let (av, bv) = (f64::from(i.ky), f64::from(i.sy) * y + f64::from(i.ty));
         let mu = au.abs() * xmag + (f64::from(i.kx) * y).abs() + f64::from(i.tx).abs();
         let mv = av.abs() * xmag + (f64::from(i.sy) * y).abs() + f64::from(i.ty).abs();
-        let reach = f64::from(end) / f64::from(self.inv_r) * (1.0 + 1e-6) + 1e-6 * (mu + mv);
+        let reach = radius * (1.0 + 1e-6) + 1e-6 * (mu + mv);
         let b2 = bu * bu + bv * bv;
         // The discriminant's rounding (about 1e-16 of `b2` times `a`) must stay far under what
         // the margin on `reach` adds to it (about 2e-6 `reach^2` times `a`).
@@ -3239,6 +3247,113 @@ mod tests {
         assert!(clipped > 0, "the span clipping ran");
     }
 
+    /// Gradients far smaller than f32's squares can hold (`u^2 + v^2` underflows to 0, so `t`
+    /// reads 0 however far the sample is): no lane is skipped, and the mask stays the
+    /// reference's bit for bit. The blobs are the gas's, with the device to gradient transform
+    /// scaled by `k` and the radius with it (the same `t` on paper).
+    #[test]
+    fn blob_alpha_keeps_tiny_gradients() {
+        let (shape, b, user) = gas_shape(640, 360);
+        let (blobs, _) = direct_shape(&shape, user).unwrap();
+        for k in [1e-21f32, 1e-22, 1e-23, 1e-25] {
+            let scaled: Vec<Blob> = blobs
+                .iter()
+                .map(|bl| {
+                    let i = bl.inv;
+                    Blob {
+                        inv: ts::Transform::from_row(
+                            i.sx * k,
+                            i.ky * k,
+                            i.kx * k,
+                            i.sy * k,
+                            i.tx * k,
+                            i.ty * k,
+                        ),
+                        inv_r: bl.inv_r / k,
+                        segs: bl.segs.clone(),
+                        ..*bl
+                    }
+                })
+                .collect();
+            for (step, q) in [(2, 1), (3, 2)] {
+                let g = Grid::covering(b, step, (0.0, 0.0));
+                let got = blob_alpha(&scaled, &g, q, Some(b)).unwrap();
+                let want = blob_alpha_reference(&scaled, &g, q, Some(b));
+                assert!(bits(&got) == bits(&want), "k {k} step {step}");
+            }
+        }
+    }
+
+    /// Random blobs (seeded): rotated and stretched gradients from a few pixels to past the grid,
+    /// last stops short of 1, tails that are 0, a little over 0 or under it but round to level
+    /// 0, or round to level 1 (never clipped). The mask is the reference's bit for bit.
+    #[test]
+    fn blob_alpha_matches_the_reference_on_random_blobs() {
+        let mut rng = crate::rng::Rng::new(17.0);
+        let b = Bounds {
+            x0: 3,
+            y0: -5,
+            x1: 301,
+            y1: 203,
+        };
+        let mut clipped = 0;
+        for case in 0..60 {
+            let mut blobs = Vec::new();
+            for _ in 0..1 + case % 4 {
+                let r = rng.range(0.1, 2.0) as f32;
+                let px = rng.range(2.0, 160.0) as f32;
+                let (s1, s2) = (px / r, px / r * rng.range(0.2, 1.0) as f32);
+                let th = rng.range(0.0, 6.3) as f32;
+                let (cx, cy) = (
+                    rng.range(-40.0, 340.0) as f32,
+                    rng.range(-40.0, 240.0) as f32,
+                );
+                let full = ts::Transform::from_row(
+                    s1 * th.cos(),
+                    s1 * th.sin(),
+                    -s2 * th.sin(),
+                    s2 * th.cos(),
+                    cx,
+                    cy,
+                );
+                let last = rng.range(0.4, 1.0) as f32;
+                let offs = [0.0, last * 0.3, last * 0.7, last];
+                let tail = [0.0f32, 0.0015, -0.001, 0.003][case % 4];
+                let a0 = rng.range(0.3, 1.0) as f32;
+                let alphas = [a0, a0 * 0.7, a0 * 0.3, tail];
+                let segs: Vec<(f32, f32, f32)> = (0..3)
+                    .map(|k| {
+                        let len = offs[k + 1] - offs[k];
+                        (offs[k], len, (alphas[k + 1] - alphas[k]) / len)
+                    })
+                    .collect();
+                let mut bl = Blob {
+                    inv: full.invert().unwrap(),
+                    inv_r: 1.0 / r,
+                    a0,
+                    segs,
+                    x0: cx - 2.5 * px,
+                    y0: cy - 2.5 * px,
+                    x1: cx + 2.5 * px,
+                    y1: cy + 2.5 * px,
+                    end: None,
+                };
+                bl.end = blob_end(&bl, last);
+                clipped += usize::from(bl.end.is_some());
+                blobs.push(bl);
+            }
+            for (step, q) in [(1, 1), (2, 1), (3, 2), (5, 4)] {
+                let g = Grid::covering(b, step, (0.0, 0.0));
+                for cut in [Some(b), None] {
+                    let got = blob_alpha(&blobs, &g, q, cut).unwrap();
+                    let want = blob_alpha_reference(&blobs, &g, q, cut);
+                    assert!(bits(&got) == bits(&want), "case {case} step {step} q {q}");
+                }
+            }
+        }
+        assert!(clipped > 0, "the span clipping ran");
+    }
+
     /// A blob whose alpha past its last stop does not round to level 0 is never clipped.
     #[test]
     fn blob_end_needs_a_clear_last_stop() {
@@ -3383,6 +3498,16 @@ mod tests {
                     y1: 70,
                 },
                 2,
+                8,
+            ),
+            (
+                Bounds {
+                    x0: -4,
+                    y0: 2,
+                    x1: 130,
+                    y1: 45,
+                },
+                1,
                 8,
             ),
             (
