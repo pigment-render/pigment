@@ -422,7 +422,10 @@ impl Dual {
 
 /// SVG's `rotate(deg cx cy)`.
 pub fn rotate_about(deg: f32, cx: f32, cy: f32) -> Matrix {
-    let (s, c) = deg.to_radians().sin_cos();
+    // In f64 and rounded: f32 `sin_cos` lowers to `__sincosf_stret` in release but separate
+    // `sinf`/`cosf` in debug, 1 ulp apart on some angles, so debug and release goldens differed.
+    let r = f64::from(deg.to_radians());
+    let (s, c) = (r.sin() as f32, r.cos() as f32);
     [c, s, -s, c, cx - c * cx + s * cy, cy - s * cx - c * cy]
 }
 

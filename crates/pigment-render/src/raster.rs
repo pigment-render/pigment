@@ -122,6 +122,10 @@ impl Outline {
             Point::from_xy(cx, cy - ry),
         ];
         ts.map_points(&mut ends);
+        // A NaN end would pass the span check (`max` and `min` skip NaN) and make no arcs.
+        if !ends.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+            return None;
+        }
         let span = |f: fn(&Point) -> f32| {
             let v = ends.map(|p| f(&p));
             v.iter().copied().fold(f32::NEG_INFINITY, f32::max)
@@ -1576,8 +1580,7 @@ mod tests {
 
     /// The outlines `Outline::ellipse` and `draw::ellipse` build equal the reference arc code's,
     /// bit for bit: random small and large ellipses under every transform kind, and odd centres
-    /// and radii (zero, subnormal, huge; infinite and NaN for `draw::ellipse` only, as the
-    /// decoder rejects them).
+    /// and radii (zero, subnormal, huge; infinite and NaN, which `Outline::ellipse` declines).
     #[test]
     fn outlines_match_the_reference_arcs() {
         let mut rng = Rng::new(12.0);
@@ -1613,9 +1616,13 @@ mod tests {
                 assert_eq!(got, point_bits(start, &segs), "draw::ellipse {i}");
                 paths += 1;
             }
-            // `draw::fill`'s guard; the decoder lets only finite numbers through.
-            let finite = [c.cx, c.cy, c.rx, c.ry].iter().all(|v| v.is_finite());
-            if !(c.rx > 0.0 && c.ry > 0.0 && finite) {
+            // `draw::fill`'s guard.
+            if !(c.rx > 0.0 && c.ry > 0.0) {
+                continue;
+            }
+            if ![c.cx, c.cy, c.rx, c.ry].iter().all(|v| v.is_finite()) {
+                let o = Outline::ellipse(c.cx, c.cy, c.rx, c.ry, c.ts, 300, 200);
+                assert!(o.is_none(), "Outline::ellipse {i}");
                 continue;
             }
             if let Some(o) = Outline::ellipse(c.cx, c.cy, c.rx, c.ry, c.ts, 300, 200) {
@@ -1857,6 +1864,48 @@ mod tests {
         assert!(Outline::ellipse(100.0, 100.0, 63.0, 3.0, id, 400, 400).is_some());
         assert!(Outline::ellipse(100.0, 100.0, 65.0, 3.0, id, 400, 400).is_none());
         assert!(Outline::ellipse(10.0, 10.0, 3.0, 3.0, id, 9000, 40).is_none());
+    }
+
+    /// A centre that is not finite, or axis ends that overflow, give no outline (and no panic):
+    /// `f32::max` and `min` skip NaN, so the size check alone lets a NaN end through, and its
+    /// arcs make no cubics. The decoder rejects non-finite numbers, so render never gets here.
+    #[test]
+    fn declines_non_finite_ends() {
+        let id = ts::Transform::identity();
+        let skew = ts::Transform::from_row(1.0, 0.0, 0.0, 1.0, 5.0, 5.0);
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        for (cx, cy, rx, ry, t) in [
+            (nan, 10.0, 3.0, 3.0, id),
+            (10.0, nan, 3.0, 3.0, id),
+            (nan, nan, 3.0, 3.0, id),
+            (inf, 10.0, 3.0, 3.0, id),
+            (10.0, -inf, 3.0, 3.0, id),
+            (nan, 10.0, 3.0, 3.0, skew),
+            // Finite, but `cy + ry` overflows: the end is infinite, and `inf * 0` makes its x NaN.
+            (10.0, 3e38, 3.0, 3e38, skew),
+        ] {
+            assert!(
+                Outline::ellipse(cx, cy, rx, ry, t, 40, 40).is_none(),
+                "{cx} {cy} {rx} {ry}"
+            );
+        }
+        // Through the fill: no panic, nothing drawn.
+        let mut pm = ts::Pixmap::new(40, 40).unwrap();
+        let shape = crate::cmd::Shape::Ellipse {
+            cx: nan,
+            cy: 10.0,
+            rx: 3.0,
+            ry: 3.0,
+        };
+        let paint = crate::cmd::Paint::Solid([1.0, 1.0, 1.0, 1.0]);
+        crate::draw::fill(
+            &mut pm.as_mut(),
+            &shape,
+            &paint,
+            &crate::cmd::DrawOpts::default(),
+            id,
+        );
+        assert!(pm.data().iter().all(|&v| v == 0));
     }
 }
 
