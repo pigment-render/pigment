@@ -1796,10 +1796,24 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
             };
             merge_layer(&mut blocks, &row);
         }
+        let start = y as usize * tw as usize + x_lo as usize;
+        if !linear && let Some(f) = float.as_deref_mut() {
+            // The same source-over, unrounded, straight from the blocks (pixels before `x_min`
+            // in the first block hold no alpha).
+            let line = &mut f[start + b_lo * 4..start + x_max];
+            for (px4, b) in line.chunks_mut(4).zip(&blocks[b_lo..b_hi]) {
+                for (i, px) in px4.iter_mut().enumerate() {
+                    let m = [b[0][i], b[1][i], b[2][i], b[3][i]];
+                    if m[3] > 0.0 {
+                        cell_over(px, &m, opacity);
+                    }
+                }
+            }
+            continue;
+        }
         unblock(&blocks[b_lo..b_hi], &mut acc[b_lo * 4..b_hi * 4]);
         if let Some(f) = float.as_deref_mut() {
             // The same source-over, unrounded.
-            let start = y as usize * tw as usize + x_lo as usize;
             let line = &mut f[start + x_min..start + x_max];
             let acc = &acc[x_min..x_max];
             if linear {
