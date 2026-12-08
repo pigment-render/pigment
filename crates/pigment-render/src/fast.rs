@@ -261,7 +261,7 @@ fn taps(origin: f64, s: usize, n: usize, centres: impl Iterator<Item = f64>) -> 
                 (-3.0 * t3 + 4.0 * t2 + t) * 0.5,
                 (t3 - t2) * 0.5,
             ];
-            let at = |k: i64| (i + k).clamp(0, last.max(0)) as u32;
+            let at = |k: i64| (i + k).max(0).min(last.max(0)) as u32;
             Tap {
                 i: [at(-1), at(0), at(1), at(2)],
                 w,
@@ -1630,7 +1630,7 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
         (lo..hi)
             .map(|i| {
                 let d0 = o + i * k - p0;
-                let sum: f32 = (d0..d0 + k).map(|d| p[d.clamp(0, n - 1) as usize]).sum();
+                let sum: f32 = (d0..d0 + k).map(|d| p[d.max(0).min(n - 1) as usize]).sum();
                 sum / k as f32
             })
             .collect()
@@ -2617,7 +2617,7 @@ pub(crate) fn noise_layers(
             (Some((gf, fine)), _) => nest(fine, gf, &g)?,
             (None, Some((blobs, kink))) => {
                 // As many samples per cell as the rule asks for, at most as many as tiny-skia's.
-                let q = s.div_ceil(mask_step(*kink)).clamp(1, s.min(SUPERSAMPLE));
+                let q = s.div_ceil(mask_step(*kink)).max(1).min(s.min(SUPERSAMPLE));
                 blob_alpha(blobs, &g, q, Some(b))?
             }
             (None, None) => {
