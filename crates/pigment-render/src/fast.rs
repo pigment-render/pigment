@@ -1331,6 +1331,9 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 // layer, falls off with the blur's profile there (`reach`) as the alpha does:
                 // `c a - loss min(255 a, reach)`, at least 0, which is the larger of
                 // `c a - loss reach` and `(c - 255 loss) a`. Four channels at once.
+                // `min(255 a, reach)` is a proxy, not the exact condition: resvg's truncation
+                // happens before the blur, where the layer's alpha is a level or more, and `a`
+                // here is the blurred alpha.
                 let c = colors[li];
                 let k = F4::load(&[c[0], c[1], c[2], 1.0]);
                 let loss = F4::load(&loss);

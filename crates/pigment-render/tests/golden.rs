@@ -1,7 +1,9 @@
-//! Fast with the coarse frame off, and Exact, give the same bytes as HEAD 6e8f9d6 (before the
-//! coarse frame): the hashes below were made by rendering `golden/cases.rs` with that commit.
-//! Covers opaque and transparent output, and a fractional view offset. Fast as shipped (coarse
-//! frame on) and Exact are also pinned to HEAD 8a21b19, before Turbo.
+//! Exact gives the same bytes as HEAD 6e8f9d6 (before the coarse frame), and so does Fast with
+//! the coarse frame off for cases without flat noise layers: the hashes below were made by
+//! rendering `golden/cases.rs` with that commit, except the Fast cases marked with a later round
+//! (they hold flat noise layers, which rounds 5 and 6 changed, see below). Covers opaque and
+//! transparent output, and a fractional view offset. Fast as shipped (coarse frame on) and Exact
+//! are also pinned to HEAD 8a21b19, before Turbo, with the same exceptions.
 //!
 //! Task 11 round 5 changed Fast's flat noise layers (their colour now loses what resvg's
 //! separate truncation of each colour channel takes off, `fast::trunc_loss`), so every Fast and
