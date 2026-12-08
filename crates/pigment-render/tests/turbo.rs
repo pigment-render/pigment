@@ -54,8 +54,7 @@ fn turbo_nebula_meets_the_bar() {
     }
 }
 
-/// With nothing for Turbo to add (no noise layers, no group blurred past Fast's largest step),
-/// Turbo draws Fast's bytes.
+/// With nothing for Turbo to add (no noise layers), Turbo draws Fast's bytes.
 #[test]
 fn turbo_without_noise_layers_is_fast() {
     let (w, h) = (320u32, 200u32);
@@ -113,34 +112,5 @@ fn turbo_render_png_equals_encode_of_render() {
             let want = encode_png(&img.rgba, 333, 190, alpha, enc).expect("encodes");
             assert!(png == want, "alpha {alpha} {enc:?}");
         }
-    }
-}
-
-/// Turbo puts a group blurred by more than about 21 px (the nebula's haze: sigma 194 px at
-/// 1080p) on a coarser grid than Fast: step `round(0.75 sigma)` up to 64 instead of 16, so the
-/// samples drawn per cell stay the same share of sigma. Over the sky and haze it changes pixels
-/// by at most one level against Fast, and meets the bar against resvg.
-#[test]
-fn turbo_draws_the_haze_on_a_coarser_grid() {
-    for (w, h) in [(1920u32, 1080u32), (3840, 2160), (1179, 2556)] {
-        let parts = scenes::NebulaParts {
-            haze: true,
-            ..scenes::NebulaParts::SKY
-        };
-        let s = scenes::nebula_violet_parts(w, h, parts);
-        let fast = render(&s.cmds, Quality::Fast, &[]).unwrap().rgba;
-        let turbo = render(&s.cmds, Quality::Turbo, &[]).unwrap().rgba;
-        let (mut changed, mut worst) = (0usize, 0u8);
-        for (a, b) in fast.as_chunks::<4>().0.iter().zip(turbo.as_chunks::<4>().0) {
-            let d = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
-            changed += usize::from(d > 0);
-            worst = worst.max(d);
-        }
-        println!("haze {w}x{h}: {changed} pixels differ from Fast, max {worst}");
-        assert!(changed > 0, "{w}x{h}: Turbo drew the haze on Fast's grid");
-        assert!(worst <= 1, "{w}x{h}: {worst} levels from Fast");
-        let f = fidelity(&turbo, &resvg_render(&s.svg, w, h), w, Region::all(w, h));
-        println!("haze {w}x{h} turbo: {f}");
-        assert_bar(&format!("turbo haze {w}x{h}"), &f);
     }
 }

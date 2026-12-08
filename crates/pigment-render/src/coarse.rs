@@ -909,7 +909,7 @@ fn group_uncut(opts: &GroupOpts, children: &[Op], user: ts::Transform, ctx: &Ctx
             let Some(c) = tight_bounds(children, user, ctx) else {
                 return true;
             };
-            let gap = fast::group_step(opts.blur, ctx.turbo) as f32;
+            let gap = fast::step(opts.blur) as f32;
             let past = 3.0 * opts.blur;
             let (w, h) = (ctx.width as f32, ctx.height as f32);
             (b.x0 as f32 <= -past || c.left() >= b.x0 as f32 + gap)

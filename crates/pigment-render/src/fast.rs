@@ -65,26 +65,6 @@ pub(crate) fn step(sigma: f32) -> usize {
     }
 }
 
-/// Turbo's largest grid step for a blurred group (Fast's is [`MAX_STEP`]).
-const TURBO_GROUP_MAX_STEP: usize = 64;
-
-/// The grid step of a group blurred by `sigma` device pixels. Fast: [`step`]. Turbo: the same
-/// `round(0.75 sigma)` up to [`TURBO_GROUP_MAX_STEP`] instead of [`MAX_STEP`], so a wide blur
-/// (the nebula's haze, sigma 194 px at 1080p: step 64, not 16) keeps its cells, and the samples
-/// drawn into them, the same share of sigma as a blur of 21 px on step 16 (research 3.E: at
-/// step 64 the blur passes nothing the grid cannot hold, `exp(-2 pi^2 194^2 / 128^2)`). On the
-/// nebula's sky and haze its pixels move by at most a level against Fast from 1080p up
-/// (`tests/turbo.rs`), by up to 3 at 480 x 270 (step 36 on a canvas 13 cells wide).
-pub(crate) fn group_step(sigma: f32, turbo: bool) -> usize {
-    let s = step(sigma);
-    if !turbo || s < MAX_STEP {
-        return s;
-    }
-    (0.75 * sigma)
-        .round()
-        .clamp(1.0, TURBO_GROUP_MAX_STEP as f32) as usize
-}
-
 /// Whether a group's blur runs on a coarse grid in Fast. Not when its step is 1, and not for a
 /// linearRGB group whose content is more than one flat colour: resvg rounds to 8 bits after
 /// each of its ten box passes, and in linearRGB a channel that is near black (a few levels)
@@ -1319,7 +1299,7 @@ pub(crate) fn group_layer(
     pool: &mut Pool,
 ) -> Result<Option<ts::Pixmap>, Error> {
     let _p = profile::span(Stage::Group);
-    let s = group_step(opts.blur, ctx.turbo);
+    let s = step(opts.blur);
     let g = Grid::covering(b, s, ctx.anchor);
     let flat = if opts.color_matrix.is_none() {
         flat_color(children)
