@@ -149,7 +149,7 @@ mod imp {
     }
 
     /// Chunks per column-sum run: each byte column's u16 sum stays below 2^15 (128 x 255), so
-    /// the signed i16 dot product weighs it exactly.
+    /// the signed i16 x i16 widening multiply weighs it exactly.
     const RUN: usize = 128;
 
     /// One Adler block of at most 347 chunks. Per chunk: the running total `v1` (u32 lanes)
@@ -179,7 +179,19 @@ mod imp {
                 c_lo = u16x8_add(c_lo, u16x8_extend_low_u8x16(x));
                 c_hi = u16x8_add(c_hi, u16x8_extend_high_u8x16(x));
             }
-            let cols = u32x4_add(i32x4_dot_i16x8(c_lo, w_lo), i32x4_dot_i16x8(c_hi, w_hi));
+            // Widening multiplies, not `i32x4_dot_i16x8`: only the lane total `h(cols)` is used,
+            // and it is the same. LLVM 23 crashes (SIGSEGV) constant-folding `llvm.wasm.dot` on
+            // poison, which InstCombine feeds it here (docs/rustc-wasm-crash.md).
+            let cols = u32x4_add(
+                u32x4_add(
+                    i32x4_extmul_low_i16x8(c_lo, w_lo),
+                    i32x4_extmul_high_i16x8(c_lo, w_lo),
+                ),
+                u32x4_add(
+                    i32x4_extmul_low_i16x8(c_hi, w_hi),
+                    i32x4_extmul_high_i16x8(c_hi, w_hi),
+                ),
+            );
             let n = (run.len() * 16) as u64;
             b += n * a + 16 * h(ps) + h(cols);
             a += h(v1);
