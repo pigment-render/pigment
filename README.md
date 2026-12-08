@@ -29,6 +29,8 @@ Seedwall's nebula wallpaper, drawn and saved as PNG. Each time is the median of 
 
 Fast is about 26x faster than resvg in WebAssembly and about 8.5x faster than native resvg at 1080p. Exact is the careful reference mode and is slower than native resvg today. Pigment's fastest PNG setting writes larger files (5.9 MB against 2.7 MB at 1080p).
 
+An opt-in Turbo mode (`quality: "turbo"`) also puts noise layers (the nebula's gas) on Fast's coarse grid: nebula draws in 46.7 ms instead of 62.9 at 1080p, still within the bar. It is not held to Fast's no-regression rule, so check it against resvg on your own scenes before shipping it; its benchmark rows are reported, not gated.
+
 Every Pigment row meets the quality bar on all five scenes at both sizes. The full results, with every scene and both PNG settings, are in [`docs/benchmark.md`](docs/benchmark.md). To run it yourself: `node bench/run.mjs`. Numbers depend on the machine, so rerun before quoting them.
 
 Stage 1 aims for 5 ms on nebula 1080p in WebAssembly. Progress, round by round, is in [`docs/perf-log.md`](docs/perf-log.md).
