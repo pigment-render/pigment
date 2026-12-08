@@ -171,7 +171,7 @@ pub fn box_blur_8bit(
 /// step 2 grid: the nebula's filaments), each convolution sums `(a + 2 b) + c` and leaves its
 /// `/ 4` out; the last pass scales its rows back by `4^-2n` at once. Scaling by a power of two
 /// commutes with rounding as long as no value is subnormal (nor overflows), so the bits are the
-/// same as the one-pass-at-a-time sums; [`scale_safe`] checks that up front, and otherwise every
+/// same as the one-pass-at-a-time sums; [`scale_limits`] and [`Bits`] check that up front, and otherwise every
 /// pass uses the plain sums `0 + k0 a + k1 b + k2 c` (the reference arithmetic itself).
 pub(crate) fn rows3(
     buf: &mut [f32],
@@ -184,7 +184,29 @@ pub(crate) fn rows3(
 ) {
     let n = kernels.len();
     debug_assert!(n >= 2 && kernels.iter().all(|k| k.len() == 3));
-    let unit = kernels.iter().all(|k| binomial(k)) && scale_safe(buf, n, wy, wx);
+    // The input rows' spans, before the last pass overwrites them. Checking the plane for the
+    // scaled sums reads every row, so it finds them all up front; otherwise each is found just
+    // before the first pass reads its row, so the row is in cache when it does.
+    let mut input = vec![(0usize, 0usize); h];
+    let limits = if kernels.iter().all(|k| binomial(k)) {
+        scale_limits(n, wy, wx)
+    } else {
+        None
+    };
+    let unit = match limits {
+        Some(limits) => {
+            let mut bits = Bits::default();
+            for (span, row) in input.iter_mut().zip(buf.chunks_exact(w)) {
+                bits.add(row);
+                *span = nonzero(row);
+            }
+            bits.within(limits)
+        }
+        None => {
+            input[0] = nonzero(&buf[..w]);
+            false
+        }
+    };
     // `4^-2n`: two of the binomial's quarters per pass.
     let post = f32::from_bits((127 - 4 * n as u32) << 23);
     let kernels: Vec<[f32; 3]> = kernels
@@ -196,10 +218,6 @@ pub(crate) fn rows3(
     ring.clear();
     ring.resize((n - 1) * 3 * w, 0.0);
     let mut spans = vec![(0usize, 0usize); (n - 1) * 3];
-    // The input rows' spans, before the last pass overwrites them: each found just before the
-    // first pass reads its row, so the row is in cache when it does.
-    let mut input = vec![(0usize, 0usize); h];
-    input[0] = nonzero(&buf[..w]);
     // One column result.
     let mut v = vec![0f32; w];
     let union = |a: (usize, usize), b: (usize, usize)| match (a.0 < a.1, b.0 < b.1) {
@@ -213,7 +231,7 @@ pub(crate) fn rows3(
                 continue;
             };
             let (lo, hi) = (y.saturating_sub(1), (y + 1).min(h - 1));
-            if p == 0 && hi > y {
+            if p == 0 && hi > y && limits.is_none() {
                 input[hi] = nonzero(&buf[hi * w..(hi + 1) * w]);
             }
             let taps = &k[lo + 1 - y..=hi + 1 - y];
@@ -280,22 +298,23 @@ pub(crate) fn rows3(
     }
 }
 
-/// Whether [`rows3`] may leave the binomial's quarters out and scale back at the end with the
-/// same bits as summing `0 + a / 4 + b / 2 + c / 4` pass by pass. That holds when no product or
-/// sum of the plain arithmetic is subnormal and no scaled value overflows, which follows from:
-/// every input value is zero or in `[t, 2^100]` (no negative values, so sums never cancel, and
+/// The limits (as magnitude bits, see [`Bits`]) on the input values within which [`rows3`] may
+/// leave the binomial's quarters out and scale back at the end with the same bits as summing
+/// `0 + a / 4 + b / 2 + c / 4` pass by pass; `None` when the weights alone rule it out. That
+/// holds when no product or sum of the plain arithmetic is subnormal and no scaled value
+/// overflows, which follows from: every input value is zero or in `[t, 2^100]` (no negative values, so sums never cancel, and
 /// nothing infinite or NaN), every weight in `wy` and `wx` is zero or in `[wmin, 1]`, and
 /// `t (wmin^2 / 16)^n >= 2^-126`: each pass multiplies a value by at least a quarter and a weight
 /// on each axis, and a sum of non-negative terms is at least each of them; the scaled values
 /// grow by at most 16 per pass. Zero weights give zero both ways. On the nebula (1080p, 4K,
 /// phone and thumbnail sizes) every binomial plane passes with room to spare: edge shares at
 /// least a half give `t = 2^-96`, and the smallest non-zero input is about `1 / 1020`.
-fn scale_safe(buf: &[f32], n: usize, wy: &[f32], wx: &[(usize, f32)]) -> bool {
+fn scale_limits(n: usize, wy: &[f32], wx: &[(usize, f32)]) -> Option<(u32, u32)> {
     let weights = wy.iter().chain(wx.iter().map(|(_, f)| f));
     let mut wmin = 1f64;
     for &f in weights {
         if !(0.0..=1.0).contains(&f) {
-            return false;
+            return None;
         }
         if f > 0.0 {
             wmin = wmin.min(f64::from(f));
@@ -307,21 +326,70 @@ fn scale_safe(buf: &[f32], n: usize, wy: &[f32], wx: &[(usize, f32)]) -> bool {
         t /= wmin * wmin / 16.0;
     }
     if t > 1.0 {
-        return false;
+        return None;
     }
-    // For non-negative floats the bits order as the values; a negative value, infinity or NaN
-    // has bits above 2^100's. Zero (either sign) passes. `t` rounded up to an f32.
+    // `t` rounded up to an f32, and 2^100, as magnitude bits (see [`Bits`]).
     let lo = (t as f32).to_bits() + u32::from(f64::from(t as f32) < t);
-    let span = ((127 + 100) << 23) - lo;
-    let fits = |v: &f32| {
-        let b = v.to_bits();
-        (b << 1 == 0) | (b.wrapping_sub(lo) <= span)
-    };
-    let (chunks, rest) = buf.as_chunks::<32>();
-    chunks
-        .iter()
-        .all(|c| c.iter().fold(true, |ok, v| ok & fits(v)))
-        && rest.iter().all(fits)
+    Some((lo << 1, ((127 + 100) << 23) << 1))
+}
+
+/// [`scale_limits`] and [`Bits`] over a whole plane.
+#[cfg(test)]
+fn scale_safe(buf: &[f32], n: usize, wy: &[f32], wx: &[(usize, f32)]) -> bool {
+    scale_limits(n, wy, wx).is_some_and(|limits| {
+        let mut bits = Bits::default();
+        bits.add(buf);
+        bits.within(limits)
+    })
+}
+
+/// What [`rows3`] needs to know of its input values, gathered on their bits sixteen at a time
+/// with no branch (so it vectorises). A value's magnitude bits `m` (sign dropped) order as its
+/// magnitude, and zero of either sign has `m = 0`. So the largest bits overall must be at most
+/// negative zero's (nothing negative), the largest `m` at most the top limit (nothing larger,
+/// infinite or NaN), and the least `m - 1` (zero wraps to the top) at least the low limit's
+/// minus one (nothing between zero and it).
+struct Bits {
+    sign: [u32; 16],
+    high: [u32; 16],
+    low: [u32; 16],
+}
+
+impl Default for Bits {
+    fn default() -> Bits {
+        Bits {
+            sign: [0; 16],
+            high: [0; 16],
+            low: [u32::MAX; 16],
+        }
+    }
+}
+
+impl Bits {
+    fn add(&mut self, vals: &[f32]) {
+        let (chunks, rest) = vals.as_chunks::<16>();
+        for c in chunks {
+            for (i, v) in c.iter().enumerate() {
+                let b = v.to_bits();
+                let m = b << 1;
+                self.sign[i] = self.sign[i].max(b);
+                self.high[i] = self.high[i].max(m);
+                self.low[i] = self.low[i].min(m.wrapping_sub(1));
+            }
+        }
+        for v in rest {
+            let b = v.to_bits();
+            self.sign[0] = self.sign[0].max(b);
+            self.high[0] = self.high[0].max(b << 1);
+            self.low[0] = self.low[0].min((b << 1).wrapping_sub(1));
+        }
+    }
+
+    fn within(&self, (lo, top): (u32, u32)) -> bool {
+        self.sign.iter().all(|&b| b <= 1 << 31)
+            && self.high.iter().all(|&m| m <= top)
+            && self.low.iter().all(|&m| m >= lo - 1)
+    }
 }
 
 /// The binomial `[1/4, 1/2, 1/4]` times 4.
@@ -831,6 +899,18 @@ mod tests {
         let ones = |n: usize| vec![1f32; n];
         let plain: Vec<f32> = (0..w * h).map(|_| rng.next() as f32).collect();
         assert!(scale_safe(&plain, 5, &ones(h), &[]));
+        // One odd value anywhere (in the groups of four or the last few) is enough to decline.
+        for odd in [f32::NAN, f32::INFINITY, -1.0, 1e-40, 1e-35, 3e38] {
+            for at in [0, 5, w * h - 1] {
+                let mut p = plain.clone();
+                p[at] = odd;
+                assert!(!scale_safe(&p, 5, &ones(h), &[]), "{odd} at {at}");
+            }
+        }
+        let mut p = plain.clone();
+        p[7] = -0.0;
+        p[w * h - 2] = 0.0;
+        assert!(scale_safe(&p, 5, &ones(h), &[]));
         let tiny: Vec<f32> = plain.iter().map(|v| v * 1e-30).collect();
         let sub: Vec<f32> = (0..w * h)
             .map(|i| f32::from_bits(1 + i as u32 % 50))
