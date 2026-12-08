@@ -1183,7 +1183,11 @@ impl SuperBlitter<'_, '_> {
         let mut i = (x >> SHIFT) as usize;
         let start_alpha = (fb << (8 - 2 * SHIFT)) as u8;
         let stop_alpha = (fe << (8 - 2 * SHIFT)) as u8;
+        // Every index below lies in the box (`AlphaRuns` holds its width plus one): the guards
+        // keep a release build from panicking, and debug builds check they never act.
+        let len = self.runs.len();
         if start_alpha != 0 {
+            debug_assert!(i < len, "start {i} past the runs ({len})");
             if let Some(a) = self.runs.get_mut(i) {
                 let tmp = u16::from(*a) + u16::from(start_alpha);
                 *a = (tmp - (tmp >> 8)) as u8;
@@ -1191,12 +1195,13 @@ impl SuperBlitter<'_, '_> {
             i += 1;
         }
         let n = n as usize;
-        let len = self.runs.len();
+        debug_assert!(i + n <= len, "run {i}..{} past the runs ({len})", i + n);
         for a in &mut self.runs[i.min(len)..(i + n).min(len)] {
             let tmp = u16::from(*a) + u16::from(max_value);
             *a = (tmp - (tmp >> 8)) as u8;
         }
         i += n;
+        debug_assert!(stop_alpha == 0 || i < len, "stop {i} past the runs ({len})");
         if stop_alpha != 0
             && let Some(a) = self.runs.get_mut(i)
         {
@@ -1212,6 +1217,7 @@ impl SuperBlitter<'_, '_> {
             let stride = self.pm.width() as usize * 4;
             let start = row * stride + self.left as usize * 4;
             let data = self.pm.data_mut();
+            debug_assert!(start + w * 4 <= data.len(), "row {row} past the pixmap");
             if let Some(px) = data.get_mut(start..start + w * 4) {
                 let px = px.as_chunks_mut::<4>().0.iter_mut();
                 match self.src {
@@ -1471,13 +1477,21 @@ mod tests {
 
     /// A random radial gradient for `c` as tiny-skia's shader and as [`Radial`].
     fn random_radial(rng: &mut Rng, c: &Case) -> (ts::Shader<'static>, Radial) {
-        let n = 2 + (rng.next() * 4.0) as usize;
+        // 2 to `MAX_STOPS` stops, as many as the guard takes.
+        let n = 2 + (rng.next() * (MAX_STOPS - 1) as f64) as usize;
         let mut offsets: Vec<f32> = (0..n).map(|_| rng.next() as f32).collect();
         offsets.sort_by(f32::total_cmp);
         if rng.next() < 0.5 {
             offsets[0] = 0.0;
         }
         if rng.next() < 0.5 {
+            offsets[n - 1] = 1.0;
+        }
+        // The guard counts tiny-skia's dummy end stops too: with more than it holds, the ends
+        // sit on 0 and 1 (no dummies).
+        let dummies = usize::from(offsets[0] != 0.0) + usize::from(offsets[n - 1] != 1.0);
+        if n + dummies > MAX_STOPS {
+            offsets[0] = 0.0;
             offsets[n - 1] = 1.0;
         }
         let mut colors: Vec<ts::Color> = (0..n)
