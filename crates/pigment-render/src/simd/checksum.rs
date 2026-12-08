@@ -26,16 +26,16 @@
 //!
 //! Per 16 bytes, `s1` gains the byte sum and `s2` gains `16 * s1 + sum((16 - j) * b[j])`. Blocks
 //! stay under 5552 bytes so nothing overflows before the modulo, the shape of Chromium zlib's
-//! `adler32_simd.c`.
+//! `adler32_simd.c`. In simd128 the weighted part is kept as the 16 byte columns' sums, weighed
+//! once per 128 chunks rather than per chunk (as Chromium's NEON version does).
 
 /// How far ahead (in 16-byte vectors) each vector is XORed: 300 minus the sparse multiple's
 /// lower exponents 155, 117, 89 and 0 (in units of 128 bits), the largest last.
 pub(crate) const FOLD: [usize; 4] = [145, 183, 211, 300];
 /// History the fold needs, in vectors: the largest offset.
 pub(crate) const FOLD_SPAN: usize = 300;
-/// Ring of folded vectors: a power of two above `FOLD_SPAN`.
-const RING: usize = 512;
-const MASK: usize = RING - 1;
+/// Vectors folded per segment of the fold's linear buffer (64 KiB).
+const SEG: usize = 4096;
 
 /// Adler-32's modulus.
 pub(crate) const ADLER_BASE: u32 = 65521;
@@ -83,26 +83,40 @@ fn fold_with<V: Copy>(
 ) {
     let lim = data.len() - FOLD_SPAN;
     let (head, last) = data.split_at(lim);
-    let mut ring = [zero; RING];
-    // Slots not yet written are zero, and `i - o` wraps to one of them while `i < o`.
-    let at = |i: usize, o: usize| i.wrapping_sub(o) & MASK;
-    ring[0] = xor(ld(&head[0]), reg);
-    for (i, v) in head.iter().enumerate().skip(1) {
-        let mut w = ld(v);
-        w = xor(w, ring[at(i, FOLD[0])]);
-        w = xor(w, ring[at(i, FOLD[1])]);
-        w = xor(w, ring[at(i, FOLD[2])]);
-        w = xor(w, ring[at(i, FOLD[3])]);
-        ring[i & MASK] = w;
+    // `buf[FOLD_SPAN + k]` holds folded vector `base + k` of the current segment, and
+    // `buf[..FOLD_SPAN]` the `FOLD_SPAN` folded vectors before `base` (zero before the start).
+    // Each vector reads its four earlier ones at fixed distances behind it, with no wrapping.
+    let mut buf = [zero; FOLD_SPAN + SEG];
+    let mut first = true;
+    for seg in head.chunks(SEG) {
+        let n = seg.len().min(SEG);
+        for (k, v) in seg[..n].iter().enumerate() {
+            let p = FOLD_SPAN + k;
+            let mut w = ld(v);
+            if first {
+                w = xor(w, reg);
+                first = false;
+            }
+            // SAFETY: `FOLD_SPAN <= p < FOLD_SPAN + SEG` and every offset is at most `FOLD_SPAN`.
+            unsafe {
+                w = xor(w, *buf.get_unchecked(p - FOLD[0]));
+                w = xor(w, *buf.get_unchecked(p - FOLD[1]));
+                w = xor(w, *buf.get_unchecked(p - FOLD[2]));
+                w = xor(w, *buf.get_unchecked(p - FOLD[3]));
+                *buf.get_unchecked_mut(p) = w;
+            }
+        }
+        // The last `FOLD_SPAN` folded vectors to the front, for the next segment.
+        buf.copy_within(n..n + FOLD_SPAN, 0);
     }
+    // Now `buf[t]` is folded vector `lim - FOLD_SPAN + t` (zero before the start).
     for (k, (out, v)) in tail.iter_mut().zip(last).enumerate() {
-        let i = lim + k;
         let mut w = ld(v);
         for o in FOLD {
-            // Only folded vectors (index 0 to `lim - 1`) carry forward; the ring still holds
-            // them, since `i - o >= lim - FOLD_SPAN > lim - RING`.
-            if let Some(j) = i.checked_sub(o).filter(|&j| j < lim) {
-                w = xor(w, ring[j & MASK]);
+            // Tail vector `lim + k` takes folded vector `lim + k - o` when that is below `lim`:
+            // `buf[k + FOLD_SPAN - o]`.
+            if k < o {
+                w = xor(w, buf[k + FOLD_SPAN - o]);
             }
         }
         *out = store(w);
@@ -134,34 +148,45 @@ mod imp {
         );
     }
 
-    /// One Adler block of at most 347 chunks.
+    /// Chunks per column-sum run: each byte column's u16 sum stays below 2^15 (128 x 255), so
+    /// the signed i16 dot product weighs it exactly.
+    const RUN: usize = 128;
+
+    /// One Adler block of at most 347 chunks. Per chunk: the running total `v1` (u32 lanes)
+    /// and the sum of the totals before each chunk (`ps`), and each of the 16 byte columns
+    /// summed in u16 lanes; the columns are weighed (16 - j) once per run of 128 chunks.
     pub(super) fn adler_block(s1: &mut u32, s2: &mut u32, chunks: &[[u8; 16]]) {
         let w_lo = i16x8(16, 15, 14, 13, 12, 11, 10, 9);
         let w_hi = i16x8(8, 7, 6, 5, 4, 3, 2, 1);
-        let (mut v1, mut v2, mut ps) = (u32x4_splat(0), u32x4_splat(0), u32x4_splat(0));
-        for c in chunks {
-            // SAFETY: `c` is 16 readable bytes; wasm loads need no alignment.
-            let b = unsafe { v128_load(c.as_ptr() as *const v128) };
-            ps = u32x4_add(ps, v1);
-            v1 = u32x4_add(
-                v1,
-                u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(b)),
-            );
-            v2 = u32x4_add(v2, i32x4_dot_i16x8(u16x8_extend_low_u8x16(b), w_lo));
-            v2 = u32x4_add(v2, i32x4_dot_i16x8(u16x8_extend_high_u8x16(b), w_hi));
-        }
         let h = |v: v128| -> u64 {
             u64::from(u32x4_extract_lane::<0>(v))
                 + u64::from(u32x4_extract_lane::<1>(v))
                 + u64::from(u32x4_extract_lane::<2>(v))
                 + u64::from(u32x4_extract_lane::<3>(v))
         };
-        let n = (chunks.len() * 16) as u64;
+        let (mut a, mut b) = (u64::from(*s1), u64::from(*s2));
+        for run in chunks.chunks(RUN) {
+            let (mut v1, mut ps) = (u32x4_splat(0), u32x4_splat(0));
+            let (mut c_lo, mut c_hi) = (u16x8_splat(0), u16x8_splat(0));
+            for c in run {
+                // SAFETY: `c` is 16 readable bytes; wasm loads need no alignment.
+                let x = unsafe { v128_load(c.as_ptr() as *const v128) };
+                ps = u32x4_add(ps, v1);
+                v1 = u32x4_add(
+                    v1,
+                    u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(x)),
+                );
+                c_lo = u16x8_add(c_lo, u16x8_extend_low_u8x16(x));
+                c_hi = u16x8_add(c_hi, u16x8_extend_high_u8x16(x));
+            }
+            let cols = u32x4_add(i32x4_dot_i16x8(c_lo, w_lo), i32x4_dot_i16x8(c_hi, w_hi));
+            let n = (run.len() * 16) as u64;
+            b += n * a + 16 * h(ps) + h(cols);
+            a += h(v1);
+        }
         let base = u64::from(super::ADLER_BASE);
-        let b2 = u64::from(*s2) + n * u64::from(*s1) + 16 * h(ps) + h(v2);
-        let a2 = u64::from(*s1) + h(v1);
-        *s1 = (a2 % base) as u32;
-        *s2 = (b2 % base) as u32;
+        *s1 = (a % base) as u32;
+        *s2 = (b % base) as u32;
     }
 }
 

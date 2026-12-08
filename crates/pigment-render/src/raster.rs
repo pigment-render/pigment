@@ -345,6 +345,84 @@ pub(crate) fn fill(pm: &mut ts::PixmapMut, o: &Outline, paint: &Paint) {
     blitter.flush();
 }
 
+/// Whether `rect` drawn with `ts` covers every pixel of a `w` x `h` pixmap (and tiny-skia would
+/// not tile it): `ts` only scales and translates, and the mapped rect, computed as tiny-skia maps
+/// the path's points, reaches every edge. Then its anti-aliased fill covers each pixel fully.
+pub(crate) fn covers(rect: ts::Rect, ts: ts::Transform, w: u32, h: u32) -> bool {
+    if ts.kx != 0.0 || ts.ky != 0.0 || w > MAX_PIXMAP || h > MAX_PIXMAP {
+        return false;
+    }
+    let (ax, bx) = (rect.left() * ts.sx + ts.tx, rect.right() * ts.sx + ts.tx);
+    let (ay, by) = (rect.top() * ts.sy + ts.ty, rect.bottom() * ts.sy + ts.ty);
+    ax.min(bx) <= 0.0 && ay.min(by) <= 0.0 && ax.max(bx) >= w as f32 && ay.max(by) >= h as f32
+}
+
+/// Fill every pixel of `pm` with `g`, source-over at full coverage: the bytes tiny-skia writes
+/// for a rect that [`covers`] the pixmap.
+/// A gradient of two stops (one interval, the sky's) runs four pixels at a time: the radius
+/// and alpha with a lane per pixel, then each pixel's colour, premultiply and source-over with a
+/// lane per channel, in f32 on whole numbers. The same values as [`Radial::color`] and
+/// [`blend`]: `v as u16` of the positive `v` is its floor, and every product and sum of the
+/// integer steps (`(x + 255) >> 8` with `x` at most 255 * 255 + 255) is exact in f32.
+pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Radial) {
+    let w = pm.width() as usize;
+    let m = &g.ts;
+    let (zero, one) = (F4::splat(0.0), F4::splat(1.0));
+    let (k255, half, inv256) = (F4::splat(255.0), F4::splat(0.5), F4::splat(1.0 / 256.0));
+    let (sx, ky) = (F4::splat(m.sx), F4::splat(m.ky));
+    let (f, b) = (F4::load(&g.f[0]), F4::load(&g.b[0]));
+    let (fa, ba) = (F4::splat(g.f[0][3]), F4::splat(g.b[0][3]));
+    // `round_f32_to_u16`, as whole numbers in f32.
+    let level = |v: F4| v.max(zero).min(one).mul(k255).add(half).floor();
+    for (y, row) in pm.data_mut().chunks_exact_mut(w * 4).enumerate() {
+        let fy = y as f32 + 0.5;
+        let (row_x, row_y) = (F4::splat(fy * m.kx + m.tx), F4::splat(fy * m.sy + m.ty));
+        let (quads, rest) = row.as_chunks_mut::<16>();
+        if g.len == 1 {
+            for (i, q) in quads.iter_mut().enumerate() {
+                let x0 = (i * 4) as f32;
+                let xs = F4::load(&[x0 + 0.5, x0 + 1.5, x0 + 2.5, x0 + 3.5]);
+                // `transform`, `xy_to_radius`, `pad_x1`.
+                let nx = xs.mul(sx).add(row_x);
+                let ny = xs.mul(ky).add(row_y);
+                let mut t = nx.mul(nx).add(ny.mul(ny)).sqrt();
+                if g.pad {
+                    t = t.max(zero).min(one);
+                }
+                let alpha = level(t.mul(fa).add(ba)).to_array();
+                let t = t.to_array();
+                let px = q.as_chunks::<4>().0;
+                let out: [F4; 4] = std::array::from_fn(|j| {
+                    let mut c = level(F4::splat(t[j]).mul(f).add(b));
+                    let a = alpha[j];
+                    if g.premul {
+                        // `div255(c a)` on the colour; alpha's own lane `(256 a + 255) >> 8`.
+                        c = c
+                            .mul(F4::load(&[a, a, a, 256.0]))
+                            .add(k255)
+                            .mul(inv256)
+                            .floor();
+                    }
+                    // `source_over_rgba`: `c + div255(d (255 - a))`.
+                    let d = F4::from_u8(&px[j]).mul(F4::splat(255.0 - a));
+                    c.add(d.add(k255).mul(inv256).floor())
+                });
+                *q = F4::pack4(out);
+            }
+        } else {
+            for (i, q) in quads.iter_mut().enumerate() {
+                for (j, p) in q.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    blend(p, g.color((i * 4 + j) as f32 + 0.5, fy), false, 255);
+                }
+            }
+        }
+        let done = quads.len() * 4;
+        for (j, p) in rest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            blend(p, g.color((done + j) as f32 + 0.5, fy), false, 255);
+        }
+    }
+}
+
 // ---- fixed point (tiny-skia `fixed_point.rs`, `math.rs`) ----
 
 fn left_shift(value: i32, shift: i32) -> i32 {
@@ -1534,6 +1612,128 @@ mod tests {
         .unwrap();
         let g = Radial::new(centre, centre, r, gt, &stops, c.ts).unwrap();
         (shader, g)
+    }
+
+    /// A rect that covers the whole pixmap, filled with a simple radial gradient (the nebula's
+    /// sky on the coarse cells): tiny-skia's bytes, for rects exactly on the pixmap's edges and
+    /// past them, scaled and translated (the cells' half scale among them), gradients on the
+    /// rect's box and in user space, on random backgrounds.
+    #[test]
+    fn covering_radial_matches_tiny_skia() {
+        let mut rng = Rng::new(17.0);
+        let mut checked = 0;
+        for i in 0..400 {
+            let w = 1 + (rng.next() * 300.0) as u32;
+            let h = 1 + (rng.next() * 200.0) as u32;
+            let (sx, sy) = match i % 4 {
+                0 => (1.0, 1.0),
+                1 => (0.5, 0.5),
+                2 => (rng.range(0.25, 2.0) as f32, rng.range(0.25, 2.0) as f32),
+                _ => {
+                    let s = rng.range(0.25, 2.0) as f32;
+                    (s, s)
+                }
+            };
+            let (tx, ty) = (rng.range(-20.0, 20.0) as f32, rng.range(-20.0, 20.0) as f32);
+            let ts = ts::Transform::from_row(sx, 0.0, 0.0, sy, tx, ty);
+            // The user rect mapping onto the pixmap, grown by a margin (none half the time).
+            let grow = |r: &mut Rng| {
+                if r.next() < 0.5 {
+                    0.0
+                } else {
+                    r.range(0.0, 30.0) as f32
+                }
+            };
+            let (l, t, r, b) = (
+                grow(&mut rng),
+                grow(&mut rng),
+                grow(&mut rng),
+                grow(&mut rng),
+            );
+            let x0 = (-l - tx) / sx;
+            let y0 = (-t - ty) / sy;
+            let x1 = (w as f32 + r - tx) / sx;
+            let y1 = (h as f32 + b - ty) / sy;
+            let (rw, rh) = (x1 - x0, y1 - y0);
+            let Some(rect) = ts::Rect::from_xywh(x0, y0, rw, rh) else {
+                continue;
+            };
+            if !covers(rect, ts, w, h) {
+                continue;
+            }
+            let c = Case {
+                cx: x0 + rw / 2.0,
+                cy: y0 + rh / 2.0,
+                rx: rw / 2.0,
+                ry: rh / 2.0,
+                ts,
+                color: ts::Color::BLACK,
+            };
+            let (shader, g) = if i % 2 == 0 {
+                // Two stops at 0 and 1 (the sky's case, four pixels at a time).
+                let v = |r: &mut Rng| r.next() as f32;
+                let mut col = || {
+                    let a = if rng.next() < 0.3 { 1.0 } else { v(&mut rng) };
+                    ts::Color::from_rgba(v(&mut rng), v(&mut rng), v(&mut rng), a).unwrap()
+                };
+                let stops = [(0.0, col()), (1.0, col())];
+                let centre = ts::Point::from_xy(c.cx + rw * 0.2, c.cy - rh * 0.1);
+                let r = rw.max(rh) * 0.8;
+                let shader = ts::RadialGradient::new(
+                    centre,
+                    0.0,
+                    centre,
+                    r,
+                    stops
+                        .iter()
+                        .map(|&(o, c)| ts::GradientStop::new(o, c))
+                        .collect(),
+                    ts::SpreadMode::Pad,
+                    ts::Transform::identity(),
+                )
+                .unwrap();
+                let g = Radial::new(centre, centre, r, ts::Transform::identity(), &stops, ts);
+                assert_eq!(g.as_ref().map(|g| g.len), Some(1));
+                (shader, g.unwrap())
+            } else {
+                random_radial(&mut rng, &c)
+            };
+            let bg = background(w, h, &mut rng);
+            let mut want = bg.clone();
+            let paint = ts::Paint {
+                shader,
+                anti_alias: true,
+                ..ts::Paint::default()
+            };
+            want.fill_path(
+                &ts::PathBuilder::from_rect(rect),
+                &paint,
+                ts::FillRule::Winding,
+                ts,
+                None,
+            );
+            let mut got = bg.clone();
+            fill_cover(&mut got.as_mut(), &g);
+            assert!(
+                got.data() == want.data(),
+                "case {i}: {w}x{h} {ts:?} {rect:?}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 300, "{checked}");
+        // Not covering: a rect a pixel short of an edge, or a rotated one.
+        let id = ts::Transform::identity();
+        let rect = |x, y, w, h| ts::Rect::from_xywh(x, y, w, h).unwrap();
+        assert!(covers(rect(0.0, 0.0, 40.0, 30.0), id, 40, 30));
+        assert!(!covers(rect(0.0, 0.0, 39.5, 30.0), id, 40, 30));
+        assert!(!covers(rect(0.25, 0.0, 40.0, 30.0), id, 40, 30));
+        assert!(!covers(
+            rect(-9.0, -9.0, 60.0, 50.0),
+            ts::Transform::from_rotate(1.0),
+            40,
+            30
+        ));
+        assert!(!covers(rect(0.0, 0.0, 9000.0, 30.0), id, 9000, 30));
     }
 
     /// Outside its case it declines: a box past the pixmap edge, past [`MAX_SIDE`], or on a

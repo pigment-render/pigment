@@ -4,8 +4,8 @@
 //! `from_u8` and `pack4` move RGBA8 pixels in and out (one pixel per `F4`): `pack4` rounds to
 //! nearest, ties to even (`f32::round_ties_even`), and saturates to 0..255, the same on every
 //! target. `nearest` rounds the same way and `floor` down, lane by lane; `min` and `max` are only
-//! used on values that are not NaN. `max_num` is `max` that takes `o` where `self` is NaN, on
-//! every target (`o` must not be NaN).
+//! used on values that are not NaN. `max_num` and `min_num` are `max` and `min` that take `o`
+//! where `self` is NaN, on every target (`o` must not be NaN).
 
 #[cfg(target_arch = "aarch64")]
 mod imp {
@@ -49,6 +49,11 @@ mod imp {
         #[inline(always)]
         pub fn min(self, o: Self) -> Self {
             unsafe { F4(vminq_f32(self.0, o.0)) }
+        }
+        #[inline(always)]
+        pub fn min_num(self, o: Self) -> Self {
+            // IEEE minNum: a NaN lane takes the other operand's value.
+            unsafe { F4(vminnmq_f32(self.0, o.0)) }
         }
         #[inline(always)]
         pub fn div(self, o: Self) -> Self {
@@ -135,6 +140,11 @@ mod imp {
         #[inline(always)]
         pub fn min(self, o: Self) -> Self {
             F4(f32x4_min(self.0, o.0))
+        }
+        #[inline(always)]
+        pub fn min_num(self, o: Self) -> Self {
+            // `pmin(o, self)` is `self < o ? self : o`: `o` where `self` is NaN.
+            F4(f32x4_pmin(o.0, self.0))
         }
         #[inline(always)]
         pub fn div(self, o: Self) -> Self {
@@ -224,6 +234,11 @@ mod imp {
         }
         #[inline(always)]
         pub fn min(self, o: Self) -> Self {
+            F4(std::array::from_fn(|i| self.0[i].min(o.0[i])))
+        }
+        #[inline(always)]
+        pub fn min_num(self, o: Self) -> Self {
+            // `f32::min` already takes the other operand for a NaN.
             F4(std::array::from_fn(|i| self.0[i].min(o.0[i])))
         }
         #[inline(always)]

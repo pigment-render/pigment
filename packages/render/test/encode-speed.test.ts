@@ -120,6 +120,24 @@ describe('encodePng "speed" (owned writer)', () => {
     await sweep(cases);
   });
 
+  it("the Adler-32 at its largest sums: every byte 255 (white), RGB and RGBA, 1080p and 4K", async () => {
+    // Node's zlib checks the Adler-32 when it inflates; each stored block is full of 255s, the
+    // most the simd128 sums can hold.
+    const api = await loadPigment();
+    for (const [w, h] of [[1920, 1080], [3840, 2160], [5461, 7]] as const) {
+      for (const alpha of [false, true]) {
+        const png = api.encodePng(new Uint8Array(w * h * 4).fill(255), w, h, alpha, "speed");
+        const raw = inflateSync(Buffer.concat(chunks(png).filter((c) => c.type === "IDAT").map((c) => c.data)));
+        const row = 1 + w * (alpha ? 4 : 3);
+        expect(raw.length).toBe(row * h);
+        for (let y = 0; y < h; y++) {
+          expect(raw[y * row]).toBe(0);
+          expect(raw.subarray(y * row + 1, (y + 1) * row).every((v) => v === 255), `${w}x${h} row ${y}`).toBe(true);
+        }
+      }
+    }
+  });
+
   it("1080p RGB is 6,222,438 bytes (99 blocks of 11 rows)", async () => {
     const api = await loadPigment();
     const png = api.encodePng(pixels(1920, 1080, false, 3), 1920, 1080, false, "speed");
