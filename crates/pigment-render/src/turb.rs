@@ -4,19 +4,24 @@
 
 const RAND_M: i32 = 2147483647;
 const RAND_A: i32 = 16807;
-const RAND_Q: i32 = 127773;
-const RAND_R: i32 = 2836;
 const B_SIZE: usize = 0x100;
 const B_LEN: usize = B_SIZE + B_SIZE + 2;
 const BM: i32 = 0xff;
 const PERLIN_N: f64 = 4096.0;
 
+/// The spec's generator step, `RAND_A seed mod RAND_M`, for `seed` in `1..RAND_M` (the only seeds
+/// `lattice` makes). The spec computes it with Schrage's method (`seed % 127773` and
+/// `seed / 127773`); since `RAND_M` is `2^31 - 1`, folding the 46-bit product's high bits onto its
+/// low 31 gives the same value without a division (the test below checks every seed).
 fn random(seed: i32) -> i32 {
-    let mut r = RAND_A * (seed % RAND_Q) - RAND_R * (seed / RAND_Q);
-    if r <= 0 {
-        r += RAND_M;
-    }
-    r
+    debug_assert!((1..RAND_M).contains(&seed), "seed {seed}");
+    let x = RAND_A as u64 * seed as u64;
+    let r = (x & RAND_M as u64) + (x >> 31);
+    (if r >= RAND_M as u64 {
+        r - RAND_M as u64
+    } else {
+        r
+    }) as i32
 }
 
 #[derive(Clone, Copy)]
@@ -53,6 +58,23 @@ type Slot = ((u16, u16), Vec<Corners>);
 /// One run's corner values in f64, as `row_sums` makes them: `gx00`, `gx01 - gx00`, `gx10`,
 /// `gx11`, `gy00`, `gy01`, `gy10`, `gy11`, `d0 = gx10 - gx00` and `d1 - d0`.
 type Corners = [f64; 10];
+
+/// `row_sums`' coefficients `p0`, `p1`, `q0` and `q1` for one channel and run, from its
+/// [`Corners`] in a row at `ry0`, `ry1 = ry0 - 1` and fade `sy`, with the octave's weight `inv`:
+/// the same operations on the same values. `None` (not met: the corners are made for every run)
+/// gives zeros.
+#[inline(always)]
+fn coefs(c: Option<&Corners>, (ry0, ry1, sy, inv): (f64, f64, f64, f64)) -> [f32; 4] {
+    let [gx00, dgx, gx10, gx11, gy00, gy01, gy10, gy11, d0, dd] = c.copied().unwrap_or_default();
+    let (u0, u1) = (ry0 * gy00, ry1 * gy01);
+    let (e0, e1) = (ry0 * gy10 - gx10 - u0, ry1 * gy11 - gx11 - u1);
+    [
+        ((u0 + sy * (u1 - u0)) * inv) as f32,
+        ((gx00 + sy * dgx) * inv) as f32,
+        ((e0 + sy * (e1 - e0)) * inv) as f32,
+        ((d0 + sy * dd) * inv) as f32,
+    ]
+}
 
 pub struct Turbulence {
     sel: [u16; B_LEN],
@@ -440,10 +462,13 @@ impl Turbulence {
     /// of `out` is left alone. Each `out[c]` of `chans` must hold `range.end` rounded up to a
     /// multiple of 4 values, and the tables come from [`Self::axis`], which pads them to that.
     ///
-    /// A run of samples in one lattice cell covers groups of four from the one holding its first
-    /// sample; the groups it covers only in part take its value in those lanes alone. One copy
-    /// for both kinds of noise (`fractal`): turbulence's `abs` is the sign bit cleared, fractal
-    /// noise keeps every bit.
+    /// Channels are 0 to 3; the first four of `chans` are made. A run of samples in one lattice
+    /// cell covers the whole groups of four inside it with its own coefficients. A group that
+    /// several runs share is evaluated once, each lane with its own run's coefficients (picked
+    /// lane by lane), and only its lanes inside `range` are written. The first octave adds to 0,
+    /// so what `out` held before never enters the arithmetic (a shared group's row is loaded only
+    /// to keep its lanes outside `range`). With no octaves the range is set to 0. One copy for both kinds of noise (`fractal`):
+    /// turbulence's `abs` is the sign bit cleared, fractal noise keeps every bit.
     #[allow(clippy::too_many_arguments)]
     pub fn row_lanes(
         &self,
@@ -456,116 +481,173 @@ impl Turbulence {
         cache: &mut RowCache,
         fractal: bool,
     ) {
-        use crate::simd::lanes::{M4, V4};
+        use crate::simd::lanes::M4;
         let fold = M4::splat(if fractal { !0 } else { 0x7fff_ffff });
         if range.is_empty() || chans.is_empty() {
             return;
         }
-        let chans = &chans[..chans.len().min(4)];
-        for &c in chans {
-            out[c][range.clone()].fill(0.0);
-        }
         let octaves = xa.len().min(ya.len());
+        if octaves == 0 {
+            // No octaves: the sums are 0, as `row_sums` gives.
+            for &c in chans.iter().take(4) {
+                out[c][range.clone()].fill(0.0);
+            }
+            return;
+        }
         if cache.per.len() < 4 * octaves {
             cache.per.resize_with(4 * octaves, || None);
         }
-        for &c in chans {
-            let out = out[c].as_chunks_mut::<4>().0;
-            let mut inv = 1.0f64;
-            for (o, (xo, yo)) in xa.iter().zip(ya).enumerate() {
-                // Tables are built for these samples; lattice indices are < 511 < B_LEN.
-                let key = (yo.lo[yj], yo.hi[yj]);
-                let (by0, by1) = (key.0 as usize, key.1 as usize);
-                let ry0 = yo.r[yj];
-                let (ry1, ry0, sy) = (f64::from(ry0 - 1.0), f64::from(ry0), f64::from(yo.s[yj]));
-                let starts = &xo.starts;
-                let slot = &mut cache.per[c * octaves + o];
-                if slot
-                    .as_ref()
-                    .is_none_or(|(k, v)| *k != key || v.len() != starts.len())
-                {
-                    let sel = |k: usize| self.sel[k] as usize;
-                    let runs = starts
-                        .iter()
-                        .map(|&s0| {
-                            let (i, j) = (xo.lo[s0 as usize] as usize, xo.hi[s0 as usize] as usize);
-                            let (b00, b10, b01, b11) =
-                                (sel(i + by0), sel(j + by0), sel(i + by1), sel(j + by1));
-                            let gx = |b: usize| f64::from(self.gx[b][c]);
-                            let gy = |b: usize| f64::from(self.gy[b][c]);
-                            let (gx00, gx10, gx01, gx11) = (gx(b00), gx(b10), gx(b01), gx(b11));
-                            let (d0, d1) = (gx10 - gx00, gx11 - gx01);
-                            [
-                                gx00,
-                                gx01 - gx00,
-                                gx10,
-                                gx11,
-                                gy(b00),
-                                gy(b01),
-                                gy(b10),
-                                gy(b11),
-                                d0,
-                                d1 - d0,
-                            ]
-                        })
-                        .collect();
-                    *slot = Some((key, runs));
+        for &c in chans.iter().take(4) {
+            debug_assert!(c < 4, "channel {c}");
+            self.lanes(xa, ya, yj, range.clone(), c, &mut out[c], cache, fold);
+        }
+    }
+
+    /// Fills `slot` with channel `c`'s [`Corners`] for every run of `xo` in lattice row `key`,
+    /// unless it holds them already.
+    #[inline(never)]
+    fn corners(&self, xo: &Axis, key: (u16, u16), c: usize, slot: &mut Option<Slot>) {
+        let starts = &xo.starts;
+        if slot
+            .as_ref()
+            .is_some_and(|(k, v)| *k == key && v.len() == starts.len())
+        {
+            return;
+        }
+        let (by0, by1) = (key.0 as usize, key.1 as usize);
+        let sel = |k: usize| self.sel[k] as usize;
+        let runs = starts
+            .iter()
+            .map(|&s0| {
+                let (i, j) = (xo.lo[s0 as usize] as usize, xo.hi[s0 as usize] as usize);
+                let (b00, b10, b01, b11) = (sel(i + by0), sel(j + by0), sel(i + by1), sel(j + by1));
+                let gx = |b: usize| f64::from(self.gx[b][c]);
+                let gy = |b: usize| f64::from(self.gy[b][c]);
+                let (gx00, gx10, gx01, gx11) = (gx(b00), gx(b10), gx(b01), gx(b11));
+                let (d0, d1) = (gx10 - gx00, gx11 - gx01);
+                [
+                    gx00,
+                    gx01 - gx00,
+                    gx10,
+                    gx11,
+                    gy(b00),
+                    gy(b01),
+                    gy(b10),
+                    gy(b11),
+                    d0,
+                    d1 - d0,
+                ]
+            })
+            .collect();
+        *slot = Some((key, runs));
+    }
+
+    /// [`Self::row_lanes`] for channel `c`, into its row `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn lanes(
+        &self,
+        xa: &[Axis],
+        ya: &[Axis],
+        yj: usize,
+        range: std::ops::Range<usize>,
+        c: usize,
+        out: &mut [f32],
+        cache: &mut RowCache,
+        fold: crate::simd::lanes::M4,
+    ) {
+        use crate::simd::lanes::{M4, V4};
+        let octaves = xa.len().min(ya.len());
+        let out = out.as_chunks_mut::<4>().0;
+        let zero = V4::splat(0.0);
+        let mut inv = 1.0f64;
+        for (o, (xo, yo)) in xa.iter().zip(ya).enumerate() {
+            // Tables are built for these samples; lattice indices are < 511 < B_LEN.
+            let key = (yo.lo[yj], yo.hi[yj]);
+            let ry0 = yo.r[yj];
+            let (ry1, ry0, sy) = (f64::from(ry0 - 1.0), f64::from(ry0), f64::from(yo.s[yj]));
+            let starts = &xo.starts;
+            let slot = &mut cache.per[c * octaves + o];
+            self.corners(xo, key, c, slot);
+            let corners = slot.as_ref().map_or(&[][..], |(_, v)| &v[..]);
+            // The first octave adds to 0 instead of to what the row held.
+            let first = o == 0;
+            let (rs, ss) = (xo.r.as_chunks::<4>().0, xo.s.as_chunks::<4>().0);
+            let n = |c: &[V4; 4], rx: V4, sx: V4| {
+                c[0].add(c[1].mul(rx))
+                    .add(sx.mul(c[2].add(c[3].mul(rx))))
+                    .keep(fold)
+            };
+            // Group `g` with each lane's coefficients `cf`, into the lanes of `range` only.
+            let flush = |out: &mut [[f32; 4]], g: usize, cf: &[V4; 4]| {
+                let m = M4::within(
+                    range.start as i32 - (g * 4) as i32,
+                    range.end as i32 - (g * 4) as i32,
+                );
+                let (rx, sx) = (V4::load(&rs[g]), V4::load(&ss[g]));
+                let old = V4::load(&out[g]);
+                let base = if first { zero } else { old };
+                base.add(n(cf, rx, sx)).select(m, old).store(&mut out[g]);
+            };
+            // A group that runs share, while one is open: each lane's coefficients so far.
+            let mut pend = [zero; 4];
+            let mut open = false;
+            let k0 = starts.partition_point(|&s| s as usize <= range.start) - 1;
+            for (k, &s0) in starts.iter().enumerate().skip(k0) {
+                let s0 = (s0 as usize).max(range.start);
+                if s0 >= range.end {
+                    break;
                 }
-                let corners = slot.as_ref().map_or(&[][..], |(_, v)| &v[..]);
-                let (rs, ss) = (xo.r.as_chunks::<4>().0, xo.s.as_chunks::<4>().0);
-                let first = starts.partition_point(|&s| s as usize <= range.start) - 1;
-                for (k, &s0) in starts.iter().enumerate().skip(first) {
-                    let s0 = (s0 as usize).max(range.start);
-                    if s0 >= range.end {
-                        break;
-                    }
-                    let s1 = starts
-                        .get(k + 1)
-                        .map_or(range.end, |&e| (e as usize).min(range.end));
-                    // `row_sums`' coefficients for channel `c`, the same operations on the same
-                    // values.
-                    let [gx00, dgx, gx10, gx11, gy00, gy01, gy10, gy11, d0, dd] = corners[k];
-                    let (u0, u1) = (ry0 * gy00, ry1 * gy01);
-                    let (e0, e1) = (ry0 * gy10 - gx10 - u0, ry1 * gy11 - gx11 - u1);
-                    let p0 = V4::splat(((u0 + sy * (u1 - u0)) * inv) as f32);
-                    let p1 = V4::splat(((gx00 + sy * dgx) * inv) as f32);
-                    let q0 = V4::splat(((e0 + sy * (e1 - e0)) * inv) as f32);
-                    let q1 = V4::splat(((d0 + sy * dd) * inv) as f32);
-                    let n = |g: usize| {
-                        let (rx, sx) = (V4::load(&rs[g]), V4::load(&ss[g]));
-                        let n = p0.add(p1.mul(rx)).add(sx.mul(q0.add(q1.mul(rx))));
-                        n.keep(fold)
-                    };
-                    // A group the run covers in part: its lanes only.
-                    let mut part = |g: usize| {
-                        let m = M4::within(s0 as i32 - (g * 4) as i32, s1 as i32 - (g * 4) as i32);
-                        let old = V4::load(&out[g]);
-                        old.add(n(g)).select(m, old).store(&mut out[g]);
-                    };
-                    // Whole groups `a..z`.
-                    let (a, z) = (s0.div_ceil(4), s1 / 4);
-                    let ends = if a > z {
-                        [Some(z), None]
+                let s1 = starts
+                    .get(k + 1)
+                    .map_or(range.end, |&e| (e as usize).min(range.end));
+                // The run's coefficients. Made through `array::from_fn`: with rustc 1.99.1, the
+                // same values made in place measured about 0.3 ms slower per nebula frame in WASM
+                // (V8), with the same group loop, so this form stays. Re-measure after a
+                // toolchain change.
+                let cf: [[V4; 4]; 1] = std::array::from_fn(|_| {
+                    coefs(corners.get(k), (ry0, ry1, sy, inv)).map(V4::splat)
+                });
+                let cf = cf[0];
+                let mut a = s0 / 4;
+                if !s0.is_multiple_of(4) {
+                    // The run starts inside group `a`: the group's lanes from `s0` on are the
+                    // run's. It is written once the run that ends it is in.
+                    if open {
+                        let m = M4::within(s0 as i32 - (a * 4) as i32, 4);
+                        for (p, &c) in pend.iter_mut().zip(&cf) {
+                            *p = c.select(m, *p);
+                        }
                     } else {
-                        [
-                            (!s0.is_multiple_of(4)).then(|| a - 1),
-                            (!s1.is_multiple_of(4)).then_some(z),
-                        ]
-                    };
-                    for g in ends.into_iter().flatten() {
-                        part(g);
+                        pend = cf;
+                        open = true;
                     }
-                    // Whole groups `a..z` (none when the run is inside one group).
-                    let a = a.min(z);
-                    for (o, (r, s)) in out[a..z].iter_mut().zip(rs[a..z].iter().zip(&ss[a..z])) {
-                        let (rx, sx) = (V4::load(r), V4::load(s));
-                        let n = p0.add(p1.mul(rx)).add(sx.mul(q0.add(q1.mul(rx))));
-                        let n = n.keep(fold);
-                        V4::load(o).add(n).store(o);
+                    if s1 < (a + 1) * 4 {
+                        continue;
                     }
+                    flush(out, a, &pend);
+                    open = false;
+                    a += 1;
                 }
-                inv *= 0.5;
+                // Whole groups `a..z`.
+                let z = s1 / 4;
+                let (rz, sz) = (&rs[a.min(z)..z], &ss[a.min(z)..z]);
+                let os = &mut out[a.min(z)..z];
+                for g in 0..rz.len().min(sz.len()) {
+                    let (rx, sx) = (V4::load(&rz[g]), V4::load(&sz[g]));
+                    let Some(o) = os.get_mut(g) else { continue };
+                    let base = if first { zero } else { V4::load(o) };
+                    base.add(n(&cf, rx, sx)).store(o);
+                }
+                // The run ends inside group `z`: it starts the next shared group.
+                if !s1.is_multiple_of(4) {
+                    pend = cf;
+                    open = true;
+                }
             }
+            if open {
+                flush(out, (range.end - 1) / 4, &pend);
+            }
+            inv *= 0.5;
         }
     }
 
@@ -828,5 +910,39 @@ impl ExactTurbulence {
             *o = lerp(sy, a, b);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RAND_M, random};
+
+    /// The spec's `random`, as resvg writes it (Schrage's method).
+    fn schrage(seed: i32) -> i32 {
+        let mut r = 16807 * (seed % 127773) - 2836 * (seed / 127773);
+        if r <= 0 {
+            r += RAND_M;
+        }
+        r
+    }
+
+    /// `random` is the spec's step for seeds spread over `1..RAND_M`, both ends included.
+    #[test]
+    fn random_is_the_spec_step() {
+        let seeds = (1..RAND_M)
+            .step_by(9_973)
+            .chain((1..=1000).flat_map(|k| [k, RAND_M - k]));
+        for seed in seeds {
+            assert_eq!(random(seed), schrage(seed), "seed {seed}");
+        }
+    }
+
+    /// The same for every seed (a few seconds in release: `cargo test --release -- --ignored`).
+    #[test]
+    #[ignore]
+    fn random_is_the_spec_step_for_every_seed() {
+        for seed in 1..RAND_M {
+            assert_eq!(random(seed), schrage(seed), "seed {seed}");
+        }
     }
 }

@@ -44,7 +44,7 @@ use std::fmt;
 
 use tiny_skia as ts;
 
-use crate::cmd::{DecodeError, GroupOpts, Op, Region};
+use crate::cmd::{DecodeError, DrawOpts, GroupOpts, Op, Paint, Region, Shape};
 use crate::encode::{EncodeError, EncodeMode, SpeedPng, encode_png};
 use crate::layer::{self, Pool};
 use crate::profile::{self, Stage};
@@ -469,17 +469,44 @@ pub(crate) fn draw_ops(
     pool: &mut Pool,
 ) -> Result<(), Error> {
     let local = tgt.local(user);
-    for op in ops {
+    let mut rest = ops;
+    while let Some((op, tail)) = rest.split_first() {
+        rest = tail;
         if ctx.bail.get() {
             // The cell grid met content it cannot hold: the frame is drawn again as today.
             return Ok(());
         }
         match op {
             Op::Fill { shape, paint, opts } => {
-                match coarse::grow_fill(shape, opts.transform.as_ref(), user, tgt, ctx) {
-                    Some(grown) => draw::fill(&mut tgt.pm, &grown, paint, opts, local),
-                    None => draw::fill(&mut tgt.pm, shape, paint, opts, local),
+                let grow = |s: &Shape, o: &DrawOpts| {
+                    coarse::grow_fill(s, o.transform.as_ref(), user, tgt, ctx)
+                };
+                let grown = grow(shape, opts);
+                let shape = grown.as_ref().unwrap_or(shape);
+                // A solid rect under a radial rect, the next op (a background and a sky):
+                // one pass when both cover the canvas (`draw::fill_pair`).
+                if let (
+                    Shape::Rect { .. },
+                    Paint::Solid(_),
+                    Some((
+                        Op::Fill {
+                            shape: next @ Shape::Rect { .. },
+                            paint: next_paint @ Paint::Radial { .. },
+                            opts: next_opts,
+                        },
+                        after,
+                    )),
+                ) = (shape, paint, rest.split_first())
+                {
+                    let grown = grow(next, next_opts);
+                    let next = grown.as_ref().unwrap_or(next);
+                    let under = (shape, paint, opts);
+                    if draw::fill_pair(&mut tgt.pm, under, (next, next_paint, next_opts), local) {
+                        rest = after;
+                        continue;
+                    }
                 }
+                draw::fill(&mut tgt.pm, shape, paint, opts, local);
             }
             Op::Stroke {
                 shape,
