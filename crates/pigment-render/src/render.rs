@@ -369,6 +369,10 @@ pub(crate) fn draw_ops(
 ) -> Result<(), Error> {
     let local = tgt.local(user);
     for op in ops {
+        if ctx.bail.get() {
+            // The cell grid met content it cannot hold: the frame is drawn again as today.
+            return Ok(());
+        }
         match op {
             Op::Fill { shape, paint, opts } => {
                 match coarse::grow_fill(shape, opts.transform.as_ref(), user, tgt, ctx) {

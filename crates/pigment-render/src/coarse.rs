@@ -8,8 +8,11 @@
 //! - the **prefix**, the longest run of leading ops that are smooth at the 2 pixel scale
 //!   ([`smooth`]): fills of the whole canvas (solid, or a gradient whose stops bend gently),
 //!   gradient fills that fade to transparent before the shape's edge, blurred groups that Fast
-//!   already computes on a grid, noise layers whose blurs are all at least 2 pixels, and groups
-//!   (masks included) made only of those. A blurred group or noise layers whose region cuts
+//!   already computes on a grid with a blur of at least [`MIN_SIGMA`], noise layers whose blurs
+//!   are all at least [`MIN_SIGMA`] ([`MIN_SIGMA_STEEP`] for a layer whose colour matrix
+//!   thresholds the noise more steeply than [`STEEP_GAIN`]), and groups (masks included) made
+//!   only of those. The blur limits come from a measured sweep (`tests/coarse_rule.rs`): below
+//!   them the cells lose up to 20 levels against today's full-resolution merge. A blurred group or noise layers whose region cuts
 //!   visible content is not smooth: resvg's falloff at the cut is a hard edge (round 2 measured
 //!   three effects cases below the bar when it went to the grid), so it keeps today's
 //!   full-resolution strips by staying off the grid.
@@ -19,8 +22,9 @@
 //!   Anything else (externals, masks, layers, effects) is drawn as today on a whole canvas made by
 //!   the final pass (`Suffix::Whole`).
 //!
-//! No smooth prefix: the frame is today's (every op on a full-resolution canvas). Exact never uses
-//! this module's grid.
+//! No smooth prefix, or one with nothing blurred in it (fills alone gain little and lose
+//! exactness): the frame is today's (every op on a full-resolution canvas). Exact never uses this
+//! module's grid.
 //!
 //! # The cell grid
 //!
@@ -73,6 +77,20 @@ pub(crate) const MAX_LEAF_ROWS: i64 = 96;
 
 /// The sharpen applied per axis before bilinear upsampling (round 2, research section 3.A).
 const SHARPEN: f32 = 0.115;
+
+/// The least blur (device pixels) for a blurred group or a noise layer on the cells. A matrix's
+/// threshold, or a group's content, makes hard edges before the blur, so the blur alone sets how
+/// sharp the layer is. Measured by `tests/coarse_rule.rs` (noise of 4 frequencies and 4 matrices,
+/// bars 1 to 17 px wide, with and without a background, against resvg): from 4 up the cells cost
+/// at most 4 levels of max error and 1.4 dB over today's path; at 2 to 3.5, 5 to 20 levels.
+pub const MIN_SIGMA: f32 = 4.0;
+
+/// The least blur for a noise layer whose matrix is steeper than [`STEEP_GAIN`]: a gain of 8 at
+/// blurs 4 to 5 lost 1.4% within 4 levels (same sweep).
+pub const MIN_SIGMA_STEEP: f32 = 6.0;
+
+/// The steepest colour matrix gain (see `noise_gain`) held by [`MIN_SIGMA`].
+pub const STEEP_GAIN: f32 = 4.0;
 
 /// How a gradient may bend and still live on the cell grid: the largest change of slope at a
 /// stop, in 8-bit levels per pixel, times the step over 8 (the interpolation error at a kink)
@@ -147,7 +165,9 @@ fn planned<'a>(
     ctx: &Ctx,
 ) -> Option<(Plan, Option<Vec<Leaf<'a>>>)> {
     let prefix = ops.iter().take_while(|op| smooth(op, user, ctx)).count();
-    if prefix == 0 {
+    if !ops[..prefix].iter().any(blurred) {
+        // Nothing blurred to save work on: fills alone draw about as fast at full resolution,
+        // and exactly.
         return None;
     }
     let l = leaves(&ops[prefix..], user, ctx);
@@ -218,7 +238,10 @@ pub(crate) fn frame(
 }
 
 /// The cell grid of a canvas (see the module docs): `gw` x `gh` cells, cell (0, 0) from device
-/// pixel (`ox`, `oy`).
+/// pixel (`ox`, `oy`). The anchor is rounded, so a crop whose view offset is a whole number of
+/// pixels computes the same cells as the full scene; with a fractional offset the cells sit half
+/// a pixel or less off the full render's, and the crop does not line up with it exactly (it is
+/// still a coarse frame of its own view, held to the same bar).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Cells {
     pub(crate) ox: i32,
@@ -367,6 +390,18 @@ fn leaves<'a>(ops: &'a [Op], user: ts::Transform, ctx: &Ctx) -> Option<Vec<Leaf<
     }
     let mut out = Vec::new();
     walk(ops, user, i64::from(ctx.height), &mut out).then_some(out)
+}
+
+/// Whether `op` holds a blurred layer (noise layers, or a group with effects), the work the cells
+/// save.
+fn blurred(op: &Op) -> bool {
+    match op {
+        Op::NoiseLayers { .. } => true,
+        Op::Group { opts, children, .. } => {
+            layer::has_effects(opts) || children.iter().any(blurred)
+        }
+        _ => false,
+    }
 }
 
 /// `draw::bounds`, without building the path for a rect or an ellipse (their control points
@@ -593,6 +628,19 @@ impl<'a> Upsampler<'a> {
             let p = F4::pack4([px(done + i); 4]);
             o.copy_from_slice(&p[..4]);
         }
+        premultiplied(out);
+    }
+}
+
+/// Keep each pixel's colour at most its alpha. The sharpen overshoots at soft edges, and on a
+/// transparent canvas that can lift a colour above its alpha: not premultiplied RGBA, which the
+/// output image promises and the ops drawn after it assume.
+fn premultiplied(rgba: &mut [u8]) {
+    for p in rgba.as_chunks_mut::<4>().0 {
+        let a = p[3];
+        p[0] = p[0].min(a);
+        p[1] = p[1].min(a);
+        p[2] = p[2].min(a);
     }
 }
 
@@ -729,6 +777,7 @@ pub(crate) fn smooth(op: &Op, user: ts::Transform, ctx: &Ctx) -> bool {
             if layer::has_effects(opts) {
                 // On Fast's own grid; the children are drawn there, whatever they are.
                 return mask_ok
+                    && opts.blur >= MIN_SIGMA
                     && fast::coarse(opts, children)
                     && group_uncut(opts, children, user, ctx);
             }
@@ -750,10 +799,14 @@ pub(crate) fn smooth(op: &Op, user: ts::Transform, ctx: &Ctx) -> bool {
             if opts.color_space != ColorSpace::Srgb {
                 return false;
             }
-            let all_grid = opts
-                .layers
-                .iter()
-                .all(|l| l.blur >= crate::blur::MIN_SIGMA && fast::step(l.blur) > 1);
+            let all_grid = opts.layers.iter().all(|l| {
+                let min = if noise_gain(&l.matrix) <= STEEP_GAIN {
+                    MIN_SIGMA
+                } else {
+                    MIN_SIGMA_STEEP
+                };
+                l.blur >= min && fast::step(l.blur) > 1
+            });
             let Some(b) =
                 region_bounds(opts.region, user).and_then(|b| b.intersect(layer_limit(ctx)))
             else {
@@ -765,6 +818,17 @@ pub(crate) fn smooth(op: &Op, user: ts::Transform, ctx: &Ctx) -> bool {
                 && region_holds(opts.region, shape, blur, user, ctx)
         }
     }
+}
+
+/// The steepest dependence of a colour matrix's output on the noise (its coefficients on the
+/// noise's four channels; the fifth column is the constant). A thresholding matrix (gain g, cut c)
+/// turns noise into edges about 1/g of the noise's range wide, before the layer's blur.
+fn noise_gain(m: &[f32; 20]) -> f32 {
+    m.as_chunks::<5>()
+        .0
+        .iter()
+        .flat_map(|row| row[..4].iter().map(|v| v.abs()))
+        .fold(0.0, f32::max)
 }
 
 /// A blurred group's region cuts nothing the grid cannot place. Fast cuts strips at full
@@ -1038,6 +1102,12 @@ mod tests {
                     let v = f64::from(va) * col(ia) + f64::from(vb) * col(ib);
                     out[(y * w + x) * 4 + c] = v.round_ties_even().clamp(0.0, 255.0) as u8;
                 }
+            }
+        }
+        // Colour at most alpha (premultiplied output).
+        for p in out.as_chunks_mut::<4>().0 {
+            for c in 0..3 {
+                p[c] = p[c].min(p[3]);
             }
         }
         out

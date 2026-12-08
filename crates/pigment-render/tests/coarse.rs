@@ -149,7 +149,7 @@ fn smooth_scene(b: &mut SceneBuilder, w: f32, h: f32) {
     );
 }
 
-/// Two noise sources and three layers (blurs 6, 3 and 9) over a region that holds the shapes
+/// Two noise sources and three layers (blurs 6, 4 and 9, all on the cells) over a region that holds the shapes
 /// plus three sigma: nothing is cut.
 fn gas(w: f32, h: f32) -> NoiseLayersOpts {
     NoiseLayersOpts {
@@ -180,7 +180,7 @@ fn gas(w: f32, h: f32) -> NoiseLayersOpts {
                 source: 1,
                 matrix: tint_matrix(0xe0459b, -3.2, -1.1, 0),
                 opacity: 0.7,
-                blur: 3.0,
+                blur: 4.0,
             },
             NoiseLayer {
                 source: 0,
@@ -268,6 +268,7 @@ fn coarse_prefix_matches_todays_fast_on_smooth_scenes() {
         (301, 187, (0.0, 0.0)),
         (240, 160, (37.0, 23.0)),
         (240, 160, (12.0, 7.0)),
+        (240, 160, (12.5, 7.25)),
     ] {
         let (sw, sh) = (320.0, 200.0);
         let cmds = build(w, h, view, |b| smooth_scene(b, sw, sh));
@@ -285,17 +286,25 @@ fn coarse_prefix_matches_todays_fast_on_smooth_scenes() {
     }
 }
 
-/// The full nebula (stars and grain drawn per band) meets the bar against resvg. (Below 800
-/// pixels the filaments' blur is under 2 pixels and the gas stays at full resolution.)
+/// The full nebula meets the bar against resvg. Its filament layers blur by a quarter of a
+/// hundredth of the shorter side: under `coarse::MIN_SIGMA` (4 px) below 1600 px, so there the gas
+/// and everything after it stay at full resolution (prefix: sky, background, haze); from 1600 px
+/// the gas and core go to the cells too (the brightest stars' glows and sparkles are then taller
+/// than a band leaf, so the rest is drawn on the whole canvas).
 #[test]
 fn coarse_nebula_meets_the_bar() {
-    for (w, h) in [(1280u32, 800u32), (800, 1280)] {
+    for (w, h, want_plan) in [
+        (1280u32, 800u32, (3, Suffix::Whole)),
+        (800, 1280, (3, Suffix::Whole)),
+        (2560, 1600, (5, Suffix::Whole)),
+    ] {
         let s = scenes::nebula_violet(w, h);
         let plan = coarse::describe(&s.cmds).expect("decodes").expect("coarse");
-        assert_eq!((plan.prefix, plan.suffix), (5, Suffix::Bands), "{w}x{h}");
+        assert_eq!((plan.prefix, plan.suffix), want_plan, "{w}x{h}");
         let got = fast(&s.cmds, Mode::Auto);
         let want = resvg_render(&s.svg, w, h);
         let f = fidelity(&got.rgba, &want, w, Region::all(w, h));
+        println!("coarse nebula {w}x{h}: {f}");
         assert_bar(&format!("coarse nebula {w}x{h}"), &f);
     }
 }
@@ -309,7 +318,16 @@ fn bands_draw_like_the_whole_canvas() {
         smooth_scene(b, w as f32, h as f32);
         stars(b, w as f32, h as f32);
     });
-    let s = scenes::nebula_violet(1000, 800);
+    // The nebula's stars and grain over its sky, haze and core (its gas, blurred under
+    // `coarse::MIN_SIGMA` at this size, would send everything after it to the whole canvas).
+    let parts = scenes::NebulaParts {
+        haze: true,
+        gas: false,
+        core: true,
+        stars: true,
+        grain: true,
+    };
+    let s = scenes::nebula_violet_parts(1000, 800, parts);
     for cmds in [cmds, s.cmds] {
         let plan = coarse::describe(&cmds).expect("decodes").expect("coarse");
         assert_eq!(plan.suffix, Suffix::Bands);
@@ -345,13 +363,25 @@ fn bands_draw_like_the_whole_canvas() {
 }
 
 /// What the coarse frame cannot represent goes to today's path: a scene that does not start
-/// with a smooth op runs as today (same bytes); unsmooth ops end the prefix and, when they cannot
-/// be drawn per band, run on the whole canvas.
+/// with a smooth op, or whose smooth start has nothing blurred, runs as today (same bytes);
+/// unsmooth ops end the prefix and, when they cannot be drawn per band, run on the whole canvas.
 #[test]
 fn fallback_rule() {
     let (w, h) = (200u32, 140u32);
     let (wf, hf) = (w as f32, h as f32);
-    let bg = move |b: &mut SceneBuilder| b.fill(rect(0.0, 0.0, wf, hf), solid(BG, 1.0), plain());
+    // A smooth prefix with something blurred in it: the background and a wide haze.
+    let bg = move |b: &mut SceneBuilder| {
+        b.fill(rect(0.0, 0.0, wf, hf), solid(BG, 1.0), plain());
+        b.group(
+            GroupOpts {
+                opacity: 0.4,
+                blur: 20.0,
+                ..GroupOpts::default()
+            },
+            None,
+            |b| b.fill(circle(90.0, 70.0, 40.0), solid(0x6a2bd9, 1.0), plain()),
+        );
+    };
     let noise = move |b: &mut SceneBuilder, opts: NoiseLayersOpts| {
         b.noise_layers(opts, |b| {
             b.fill(circle(100.0, 70.0, 45.0), solid(0xffffff, 1.0), plain())
@@ -383,6 +413,50 @@ fn fallback_rule() {
             None,
         ),
         (
+            "fills only (nothing blurred to save)",
+            Box::new(move |b| {
+                b.fill(rect(0.0, 0.0, wf, hf), solid(BG, 1.0), plain());
+                b.fill(circle(100.0, 70.0, 40.0), solid(0x6a2bd9, 1.0), plain());
+            }),
+            None,
+        ),
+        (
+            "noise layer blurred under coarse::MIN_SIGMA",
+            Box::new(move |b| {
+                bg(b);
+                let mut g = gas(wf, hf);
+                g.layers[1].blur = 3.5;
+                noise(b, g);
+            }),
+            Some((2, Suffix::Whole)),
+        ),
+        (
+            "steep noise layer blurred under coarse::MIN_SIGMA_STEEP",
+            Box::new(move |b| {
+                bg(b);
+                let mut g = gas(wf, hf);
+                g.layers[1].matrix = tint_matrix(0xffffff, -8.0, -3.5, 0);
+                g.layers[1].blur = 5.0;
+                noise(b, g);
+            }),
+            Some((2, Suffix::Whole)),
+        ),
+        (
+            "blurred group under coarse::MIN_SIGMA",
+            Box::new(move |b| {
+                bg(b);
+                b.group(
+                    GroupOpts {
+                        blur: 3.0,
+                        ..GroupOpts::default()
+                    },
+                    None,
+                    |b| b.fill(circle(100.0, 70.0, 30.0), solid(0xe0459b, 1.0), plain()),
+                );
+            }),
+            Some((2, Suffix::Whole)),
+        ),
+        (
             "noise layer blurred under 2",
             Box::new(move |b| {
                 bg(b);
@@ -390,7 +464,7 @@ fn fallback_rule() {
                 g.layers[1].blur = 1.0;
                 noise(b, g);
             }),
-            Some((1, Suffix::Whole)),
+            Some((2, Suffix::Whole)),
         ),
         (
             "noise region cutting content inside the canvas",
@@ -400,7 +474,7 @@ fn fallback_rule() {
                 g.region = region(70.0, 20.0, 100.0, 100.0);
                 noise(b, g);
             }),
-            Some((1, Suffix::Whole)),
+            Some((2, Suffix::Whole)),
         ),
         (
             "linearRGB noise",
@@ -408,7 +482,7 @@ fn fallback_rule() {
                 bg(b);
                 noise(b, gas(wf, hf).tap(|g| g.color_space = ColorSpace::Linear));
             }),
-            Some((1, Suffix::Whole)),
+            Some((2, Suffix::Whole)),
         ),
         (
             "small sharp glow",
@@ -427,7 +501,7 @@ fn fallback_rule() {
                     0.7,
                 );
             }),
-            Some((1, Suffix::Bands)),
+            Some((2, Suffix::Bands)),
         ),
         (
             "solid circle",
@@ -435,7 +509,7 @@ fn fallback_rule() {
                 bg(b);
                 b.fill(circle(100.0, 70.0, 40.0), solid(0x6a2bd9, 1.0), plain());
             }),
-            Some((1, Suffix::Bands)),
+            Some((2, Suffix::Bands)),
         ),
         (
             "external after the prefix",
@@ -443,7 +517,7 @@ fn fallback_rule() {
                 bg(b);
                 b.external(region(10.0, 10.0, 4.0, 4.0));
             }),
-            Some((1, Suffix::Whole)),
+            Some((2, Suffix::Whole)),
         ),
         (
             "masked group with a hard mask after the prefix",
@@ -458,7 +532,7 @@ fn fallback_rule() {
                     |b| b.fill(circle(100.0, 70.0, 2.0), solid(0xffffff, 1.0), plain()),
                 );
             }),
-            Some((1, Suffix::Whole)),
+            Some((2, Suffix::Whole)),
         ),
         (
             "blurred group cut at the canvas edge (cut strips)",
@@ -474,7 +548,7 @@ fn fallback_rule() {
                     |b| b.fill(circle(0.0, 70.0, 40.0), solid(0xe0459b, 1.0), plain()),
                 );
             }),
-            Some((1, Suffix::Whole)),
+            Some((2, Suffix::Whole)),
         ),
     ];
     let ext = vec![200u8; 4 * 4 * 4];
@@ -486,13 +560,17 @@ fn fallback_rule() {
         let cmds = build(w, h, (0.0, 0.0), |b| f(b));
         let plan = coarse::describe(&cmds).expect("decodes");
         assert_eq!(plan.map(|p| (p.prefix, p.suffix)), want, "{name}");
-        // A background-only prefix upsamples to itself, so these give today's bytes exactly.
         coarse::set_mode(Mode::Auto);
         let got = render(&cmds, Quality::Fast, &externals).expect("renders");
         coarse::set_mode(Mode::Off);
         let today = render(&cmds, Quality::Fast, &externals).expect("renders");
         coarse::set_mode(Mode::Auto);
-        assert!(got.rgba == today.rgba, "{name}: differs from today's Fast");
+        if want.is_none() {
+            assert!(got.rgba == today.rgba, "{name}: differs from today's Fast");
+        } else {
+            let f = fidelity(&got.rgba, &today.rgba, w, Region::all(w, h));
+            assert!(f.psnr >= 50.0 && f.max_err <= 6, "{name}: {f}");
+        }
     }
 }
 
@@ -560,3 +638,54 @@ trait Tap: Sized {
     }
 }
 impl Tap for NoiseLayersOpts {}
+
+/// Pixels whose colour exceeds their alpha (not valid premultiplied RGBA).
+fn over_alpha(rgba: &[u8]) -> usize {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3])
+        .count()
+}
+
+/// On a transparent canvas the sharpen overshoots at soft edges; the output must stay valid
+/// premultiplied RGBA (colour at most alpha), as `Image` promises and the suffix ops assume.
+#[test]
+fn coarse_output_on_a_transparent_canvas_is_premultiplied() {
+    let (w, h) = (300u32, 200u32);
+    let cmds = build(w, h, (0.0, 0.0), |b| {
+        b.group(
+            GroupOpts {
+                blur: 4.0,
+                color_space: ColorSpace::Srgb,
+                ..GroupOpts::default()
+            },
+            None,
+            |b| {
+                for i in 0..10 {
+                    let x = 20.0 + 26.0 * i as f32;
+                    b.fill(
+                        rect(x, 30.0, 2.0 + i as f32, 140.0),
+                        solid(0xffe6cc, 1.0),
+                        plain(),
+                    );
+                }
+            },
+        );
+        let mut g = gas(w as f32, h as f32);
+        g.layers = vec![NoiseLayer {
+            source: 1,
+            matrix: tint_matrix(0xffffff, -8.0, -3.5, 0),
+            opacity: 0.9,
+            blur: 6.0,
+        }];
+        b.noise_layers(g, |b| {
+            b.fill(circle(150.0, 100.0, 70.0), solid(0xffffff, 1.0), plain())
+        });
+    });
+    let plan = coarse::describe(&cmds).expect("decodes");
+    assert_eq!(plan.map(|p| p.prefix), Some(2), "both ops on the cells");
+    let img = fast(&cmds, Mode::Auto);
+    assert_eq!(over_alpha(&img.rgba), 0, "colour above alpha");
+    assert_eq!(over_alpha(&fast(&cmds, Mode::Off).rgba), 0);
+}
