@@ -714,3 +714,59 @@ fn coarse_output_on_a_transparent_canvas_is_premultiplied() {
     }
     assert_eq!(over_alpha(&fast(&cmds, Mode::Off).rgba), 0);
 }
+
+/// FNV-1a over the bytes.
+fn fnv(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| {
+        (h ^ u64::from(v)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Noise layers on the cells whose step-2 layers sit on the cells along x but half a cell off
+/// along y (a view offset whole in x and fractional in y), so a target row interpolates two
+/// grid rows while its columns copy grid columns. Fast (`Mode::Every`) and Turbo give round 7's
+/// bytes (pinned at e160b50), as at whole and doubly fractional offsets.
+#[test]
+fn cells_with_rows_off_the_grid_match_round_7() {
+    let scene = |b: &mut SceneBuilder| {
+        let (w, h) = (200.0, 150.0);
+        b.fill(
+            rect(-50.0, -50.0, w + 100.0, h + 100.0),
+            solid(BG, 1.0),
+            plain(),
+        );
+        let mut opts = gas(w, h);
+        opts.layers[1].blur = 2.5;
+        opts.region = region(-100.0, -100.0, w + 200.0, h + 200.0);
+        b.noise_layers(opts, |b| {
+            b.fill(
+                circle(0.45 * w, 0.5 * h, 0.3 * h),
+                solid(0xffffff, 1.0),
+                plain(),
+            );
+        });
+    };
+    let pins: [((f32, f32), u64, u64); 3] = [
+        ((12.0, 7.25), 0x4184f33c4b874d5a, 0x4184f33c4b874d5a),
+        ((12.0, 7.0), 0x127a25e4912f3a88, 0x127a25e4912f3a88),
+        ((12.5, 7.25), 0x04ac4ae6a35b42fb, 0x04ac4ae6a35b42fb),
+    ];
+    let mut bad = Vec::new();
+    for (view, fast_pin, turbo_pin) in pins {
+        let cmds = build(200, 150, view, scene);
+        assert_eq!(
+            coarse::describe_for(&cmds, Quality::Turbo)
+                .unwrap()
+                .map(|p| p.prefix),
+            Some(2),
+            "{view:?}: the noise layers on the cells in Turbo"
+        );
+        let f = fnv(&fast(&cmds, Mode::Every).rgba);
+        let t = fnv(&render(&cmds, Quality::Turbo, &[]).expect("renders").rgba);
+        println!("{view:?}: fast {f:#018x} turbo {t:#018x}");
+        if (f, t) != (fast_pin, turbo_pin) {
+            bad.push(format!("{view:?}: fast {f:#018x} turbo {t:#018x}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
