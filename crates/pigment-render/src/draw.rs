@@ -104,7 +104,7 @@ pub(crate) fn bounds(
 }
 
 /// `base * opts.transform`, or `None` when it is singular or not finite (nothing would show).
-fn full_transform(opts: &DrawOpts, base: ts::Transform) -> Option<ts::Transform> {
+pub(crate) fn full_transform(opts: &DrawOpts, base: ts::Transform) -> Option<ts::Transform> {
     let ts = match &opts.transform {
         Some(m) => base.pre_concat(transform(m)),
         None => base,
@@ -114,7 +114,7 @@ fn full_transform(opts: &DrawOpts, base: ts::Transform) -> Option<ts::Transform>
 
 /// Finite with a finite inverse. tiny-skia's `invert` alone is not enough: for a scale-translate
 /// matrix with a zero scale it returns an infinite inverse instead of `None`.
-fn invertible(ts: ts::Transform) -> bool {
+pub(crate) fn invertible(ts: ts::Transform) -> bool {
     ts.is_finite() && ts.invert().is_some_and(|inv| inv.is_finite())
 }
 

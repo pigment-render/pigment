@@ -1,13 +1,30 @@
-//! Fast with the coarse frame off, and Exact, give the same bytes as HEAD 6e8f9d6 (before the
-//! coarse frame): the hashes below were made by rendering `golden/cases.rs` with that commit.
-//! Covers opaque and transparent output, and a fractional view offset. Fast as shipped (coarse
-//! frame on) and Exact are also pinned to HEAD 8a21b19, before Turbo.
+//! Exact gives the same bytes as HEAD 6e8f9d6 (before the coarse frame), and so does Fast with
+//! the coarse frame off for cases without flat noise layers: the hashes below were made by
+//! rendering `golden/cases.rs` with that commit, except the Fast cases marked with a later round
+//! (they hold flat noise layers, which rounds 5 and 6 changed, see below). Covers opaque and
+//! transparent output, and a fractional view offset. Fast as shipped (coarse frame on) and Exact
+//! are also pinned to HEAD 8a21b19, before Turbo, with the same exceptions.
 //!
 //! Task 11 round 5 changed Fast's flat noise layers (their colour now loses what resvg's
 //! separate truncation of each colour channel takes off, `fast::trunc_loss`), so every Fast and
 //! Turbo case below holding noise layers is pinned to round 5's output instead, marked so; the
 //! Exact hashes are still the commits' own. Every re-pinned case measured moved closer to Exact
 //! (nebula 1080p Fast 52.61 to 53.85 dB, 99.118% to 99.769% within 2).
+//!
+//! Task 11 round 6 evaluates the noise grid's turbulence row by row as a polynomial
+//! (`Turbulence::row_sums`), the same function as before to f32 rounding (within 3e-7 of
+//! `sum_at`). That moves a handful of noise values across an 8-bit rounding: of the cases here
+//! only the nebula at 3840x2160 in Fast changes, 17 of its 8,294,400 pixels by one level in one
+//! channel, and it is pinned to round 6's output, marked so.
+//!
+//! Round 6 also evaluates a shape of radial-gradient blobs (the nebula's gas mask) directly
+//! instead of drawing it with tiny-skia (`fast::blob_alpha`, which copies tiny-skia's 8-bit
+//! source-over and agrees with its drawing to a level on a few cells), and on its own coarser
+//! grid where the gradients allow (`fast::mask_step`). Every nebula Fast case here holds that
+//! shape and is pinned to round 6's output: 2 to 140 channels move by one level at 333x190 to
+//! 1920x1080 (the mask's grid unchanged), 92,568 at 3840x2160 (the mask on step 2 instead of 1),
+//! none by more. Against Exact each reads the same to the second decimal (1080p Fast 53.85 dB,
+//! 99.769% within 2, max 4; 4K Fast 54.10 dB, 99.843% to 99.845% within 2).
 
 #[allow(dead_code)]
 mod cases {
@@ -18,11 +35,11 @@ use pigment_render::coarse::{self, Mode};
 use pigment_render::render;
 
 const HEAD_6E8F9D6: &[(&str, u64)] = &[
-    ("nebula 480x270 fast", 0x8d0b116ee53f57e3), // round 5
+    ("nebula 480x270 fast", 0x919d5b70c770cc7d), // round 6
     ("nebula 480x270 exact", 0x3aa5c3ba9619f047),
-    ("nebula 333x190 fast", 0x730245c1061f0f0d), // round 5
+    ("nebula 333x190 fast", 0x7dbce96df568c85d), // round 6
     ("nebula 333x190 exact", 0x198ee31e970bbfb2),
-    ("nebula 1920x1080 fast", 0x2d067e4c8d47acb1), // round 5
+    ("nebula 1920x1080 fast", 0x74710117d4593715), // round 6
     ("clear fast", 0x3da5fdfdcb04c898),            // round 5
     ("clear exact", 0xa186f4fb7092eafc),
     ("clear view 12.5,7.25 fast", 0x337ce6f541eeed63), // round 5
@@ -67,16 +84,16 @@ fn golden_clear_case_is_not_opaque() {
 /// Turbo: adding Turbo must leave both byte for byte as they were (Fast's noise cases since
 /// re-pinned to round 5, see the module docs).
 const HEAD_8A21B19: &[(&str, u64)] = &[
-    ("nebula 480x270 fast", 0xb11d68725c2434cd), // round 5
+    ("nebula 480x270 fast", 0x95591b0699487ccc), // round 6
     ("nebula 480x270 exact", 0x3aa5c3ba9619f047),
-    ("nebula 333x190 fast", 0x730245c1061f0f0d), // round 5
+    ("nebula 333x190 fast", 0x7dbce96df568c85d), // round 6
     ("nebula 333x190 exact", 0x198ee31e970bbfb2),
-    ("nebula 1920x1080 fast", 0xbab8c2ccbba66d7a), // round 5
+    ("nebula 1920x1080 fast", 0x574753f009541d9d), // round 6
     ("clear fast", 0x3da5fdfdcb04c898),            // round 5
     ("clear exact", 0xa186f4fb7092eafc),
     ("clear view 12.5,7.25 fast", 0x337ce6f541eeed63), // round 5
     ("clear view 12.5,7.25 exact", 0x00474fd60e13bd8b),
-    ("nebula 3840x2160 fast", 0x84f1c9a7a672463f), // round 5
+    ("nebula 3840x2160 fast", 0x893a0c21debb6760), // round 6
 ];
 
 #[test]
@@ -104,8 +121,10 @@ fn fast_and_exact_match_their_pins() {
 /// Turbo on the nebula violet at 1080p (the mode Seedwall ships for nebula), pinned so a later
 /// change to Turbo's plan or cells shows up here: round 4's output (HEAD cf1dbee) was
 /// 0x5d2e760009443964; round 5's truncation loss on flat noise layers moved it closer to Exact
-/// (52.55 to 53.75 dB, 99.071% to 99.788% within 2).
-const TURBO_NEBULA_1080P: u64 = 0x5233b24c1f64e3d8;
+/// (52.55 to 53.75 dB, 99.071% to 99.788% within 2). Round 6 (polynomial noise rows, the
+/// shape mask evaluated directly) moved 198 channels by one level; against Exact it reads the
+/// same to the third decimal (53.75 dB, 99.788% within 2, max 4).
+const TURBO_NEBULA_1080P: u64 = 0x7e1d2c082d61e6b4;
 
 #[test]
 fn turbo_nebula_matches_its_pin_and_is_deterministic() {
