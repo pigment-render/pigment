@@ -1,8 +1,15 @@
 #!/bin/sh
 # Fails unless the built WASM exists and its gzip -9 size is at most 256000 bytes.
 # Build it first with scripts/build-wasm.sh.
+# Also fails if Cargo.lock resolves crc32fast from crates.io instead of the stand-in in
+# crates/pigment-wasm/crc32fast (a `cargo update` past its version would make the
+# `[patch.crates-io]` unused and bring back crc32fast's 16 KiB table, about 15.8 KB of gzip).
 set -e
 cd "$(dirname "$0")/.."
+if awk '/^\[\[package\]\]/{n=""} /^name = /{n=$3} /^source = /{if (n=="\"crc32fast\"") bad=1} END{exit !bad}' Cargo.lock; then
+  echo "FAIL: Cargo.lock takes crc32fast from crates.io, not the stand-in (see [patch.crates-io] in Cargo.toml)" >&2
+  exit 1
+fi
 LIMIT=256000
 WASM=packages/render/wasm/web/pigment_wasm_bg.wasm
 if [ ! -f "$WASM" ]; then
