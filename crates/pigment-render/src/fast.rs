@@ -261,7 +261,7 @@ fn taps(origin: f64, s: usize, n: usize, centres: impl Iterator<Item = f64>) -> 
                 (-3.0 * t3 + 4.0 * t2 + t) * 0.5,
                 (t3 - t2) * 0.5,
             ];
-            let at = |k: i64| (i + k).clamp(0, last.max(0)) as u32;
+            let at = |k: i64| (i + k).max(0).min(last.max(0)) as u32;
             Tap {
                 i: [at(-1), at(0), at(1), at(2)],
                 w,
@@ -366,28 +366,32 @@ fn grid_planes(
         if linear {
             layer::convert(pm.data_mut(), &layer::tables().to_linear);
         }
+        // Each cell's sum of its q x q bytes, a whole number under 2^24 (at most 255 x 16), is
+        // exact in f32 whatever the order: summed as integers, a row of cells at a time, then
+        // weighted by the cell's share of the box.
+        let wx = cover(g.x0, g.s, g.gw, b.x0, b.x1);
+        let wy = cover(g.y0, g.s, g.gh, b.y0, b.y1);
+        let norm = 1.0 / (255.0 * (q * q) as f32);
         let data = pm.data();
-        for y in 0..ph {
-            let row = &data[y * pw * 4..(y + 1) * pw * 4];
-            let base = (y / q) * g.gw;
-            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
-                let cell = base + x / q;
-                for (p, &c) in planes.iter_mut().zip(channels) {
-                    p[cell] += f32::from(px[c]);
+        let mut acc = vec![0u32; g.gw];
+        for (p, &c) in planes.iter_mut().zip(channels) {
+            for (j, (prow, &fy)) in p.chunks_exact_mut(g.gw).zip(&wy).enumerate() {
+                acc.fill(0);
+                for row in data[j * q * pw * 4..][..q * pw * 4].chunks_exact(pw * 4) {
+                    for (a, cell) in acc.iter_mut().zip(row.chunks_exact(q * 4)) {
+                        let mut sum = 0;
+                        for px in cell.as_chunks::<4>().0 {
+                            sum += u32::from(px[c]);
+                        }
+                        *a += sum;
+                    }
+                }
+                for ((v, &a), &fx) in prow.iter_mut().zip(&acc).zip(&wx) {
+                    *v = a as f32 * (fx * fy * norm);
                 }
             }
         }
         pool.give(pm.take());
-        let wx = cover(g.x0, g.s, g.gw, b.x0, b.x1);
-        let wy = cover(g.y0, g.s, g.gh, b.y0, b.y1);
-        let norm = 1.0 / (255.0 * (q * q) as f32);
-        for p in planes.iter_mut() {
-            for (row, &fy) in p.chunks_exact_mut(g.gw).zip(&wy) {
-                for (v, &fx) in row.iter_mut().zip(&wx) {
-                    *v *= fx * fy * norm;
-                }
-            }
-        }
         return Ok(planes);
     }
     if full.is_none() {
@@ -455,6 +459,9 @@ struct Blob {
     y0: f32,
     x1: f32,
     y1: f32,
+    /// The last stop's offset, when the alpha from there on rounds to level 0 ([`blob_end`]):
+    /// samples whose `t` reaches it leave the mask as it was, so [`Blob::lanes`] may skip them.
+    end: Option<f32>,
 }
 
 impl Blob {
@@ -469,6 +476,70 @@ impl Blob {
         }
         a
     }
+
+    /// The lanes `k0..k1` (whole lanes of four) of a row of samples at device `y`, sample `k` at
+    /// `x0 + (k + 0.5) d` (`n4` of them, none further than `xmag` from 0), outside which the
+    /// blob leaves the mask as it was; `None` when it leaves the whole row. Outside, the exact
+    /// `|(u, v)|` is past a `reach` that puts `t` as [`blob_alpha`] computes it (in f32: each of
+    /// its operations off by at most 2^-24 of the sum of its operands' sizes, about 1.8e-7 of
+    /// `mu + mv` for `u` and `v`, under 2.4e-7 of `t` after) at or past [`Blob::end`]: then the
+    /// alpha is the last stop's, level 0. The solve runs in f64 and the span is a sample wider
+    /// on each side; when its error could reach the margin it gives up and returns every lane.
+    fn lanes(&self, y: f32, x0: f64, d: f64, n4: usize, xmag: f64) -> Option<(usize, usize)> {
+        let all = Some((0, n4));
+        let Some(end) = self.end else {
+            return all;
+        };
+        // A gradient this small (in its own units) would put a skipped sample's `u^2 + v^2`
+        // near f32's smallest normal (1.2e-38), where it underflows and `t` reads short. From
+        // 1e-15 on, the larger square is at least 5e-31, and what the smaller loses is under
+        // 3e-8 of the sum, far inside the margin on `reach`.
+        let radius = f64::from(end) / f64::from(self.inv_r);
+        if radius.partial_cmp(&1e-15) != Some(std::cmp::Ordering::Greater) {
+            return all;
+        }
+        let (i, y) = (self.inv, f64::from(y));
+        let (au, bu) = (f64::from(i.sx), f64::from(i.kx) * y + f64::from(i.tx));
+        let (av, bv) = (f64::from(i.ky), f64::from(i.sy) * y + f64::from(i.ty));
+        let mu = au.abs() * xmag + (f64::from(i.kx) * y).abs() + f64::from(i.tx).abs();
+        let mv = av.abs() * xmag + (f64::from(i.sy) * y).abs() + f64::from(i.ty).abs();
+        let reach = radius * (1.0 + 1e-6) + 1e-6 * (mu + mv);
+        let b2 = bu * bu + bv * bv;
+        // The discriminant's rounding (about 1e-16 of `b2` times `a`) must stay far under what
+        // the margin on `reach` adds to it (about 2e-6 `reach^2` times `a`).
+        if b2.partial_cmp(&(1e8 * reach * reach)) != Some(std::cmp::Ordering::Less) {
+            return all;
+        }
+        // |(u, v)|^2 = a x^2 + 2 h x + c0 along the row: at most `reach^2` between the roots.
+        let a = au * au + av * av;
+        let h = au * bu + av * bv;
+        let disc = h * h - a * (b2 - reach * reach);
+        if disc < 0.0 {
+            return None;
+        }
+        let r = disc.sqrt();
+        let (xa, xb) = ((-h - r) / a, (-h + r) / a);
+        if !(xa.is_finite() && xb.is_finite()) {
+            return all;
+        }
+        let lane = |k: f64| k.max(0.0).min(n4 as f64) as usize;
+        let k0 = lane(((xa - x0) / d - 1.5).floor()) / 4 * 4;
+        let k1 = lane(((xb - x0) / d + 0.5).floor() + 1.0).div_ceil(4) * 4;
+        Some((k0, k1.min(n4)))
+    }
+}
+
+/// `end`, the last stop's offset (at or past every segment's end), when `bl`'s alpha there
+/// rounds to level 0 as [`blob_alpha`] rounds it. Past it the alpha is the same: each segment's
+/// `t - o` is at least its length (`o' - o` rounded, and f32 subtraction keeps order). Then a
+/// sample whose `t` reaches `end` adds nothing: source-over of level 0 keeps every level.
+fn blob_end(bl: &Blob, end: f32) -> Option<f32> {
+    let a = bl
+        .alpha(F4::splat(end))
+        .max(F4::splat(0.0))
+        .min(F4::splat(1.0));
+    let s8 = a.mul(F4::splat(255.0)).nearest().to_array()[0];
+    (s8 == 0.0).then_some(end)
 }
 
 /// The shape of noise layers as [`Blob`]s, and the largest change of slope of their alpha (levels
@@ -537,6 +608,7 @@ fn direct_shape(shape: &[Op], user: ts::Transform) -> Option<(Vec<Blob>, f32)> {
             }
             prev = (o, a);
         }
+        let last = prev.0;
         let mut corners = [
             ts::Point::from_xy(cx - rx, cy - ry),
             ts::Point::from_xy(cx + rx, cy - ry),
@@ -549,7 +621,7 @@ fn direct_shape(shape: &[Op], user: ts::Transform) -> Option<(Vec<Blob>, f32)> {
         let lo = |v: [f32; 4]| v.into_iter().fold(f32::INFINITY, f32::min) - 1.0;
         let hi = |v: [f32; 4]| v.into_iter().fold(f32::NEG_INFINITY, f32::max) + 1.0;
         kink = kink.max(k);
-        blobs.push(Blob {
+        let mut bl = Blob {
             inv,
             inv_r: 1.0 / r,
             a0: alpha(&stops[0]),
@@ -558,7 +630,10 @@ fn direct_shape(shape: &[Op], user: ts::Transform) -> Option<(Vec<Blob>, f32)> {
             y0: lo(ys),
             x1: hi(xs),
             y1: hi(ys),
-        });
+            end: None,
+        };
+        bl.end = blob_end(&bl, last);
+        blobs.push(bl);
     }
     Some((blobs, kink))
 }
@@ -591,6 +666,16 @@ fn blob_alpha(blobs: &[Blob], g: &Grid, q: usize, b: Option<Bounds>) -> Result<V
     let xs: Vec<f32> = (0..n4)
         .map(|k| (g.x0 + (k as f64 + 0.5) * d) as f32)
         .collect();
+    let xmag = xs.iter().fold(0f64, |m, &x| m.max(f64::from(x).abs()));
+    // The box's share per cell, applied to a row of cells once its last sample row is in (the
+    // same product `apply_cover` makes afterwards).
+    let (wx, wy) = match b {
+        Some(b) => (
+            cover(g.x0, g.s, g.gw, b.x0, b.x1),
+            cover(g.y0, g.s, g.gh, b.y0, b.y1),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
     let mut row = vec![0f32; n4];
     let norm = 1.0 / (q * q) as f32;
     let (one, zero, k255) = (F4::splat(1.0), F4::splat(0.0), F4::splat(255.0));
@@ -602,16 +687,21 @@ fn blob_alpha(blobs: &[Blob], g: &Grid, q: usize, b: Option<Bounds>) -> Result<V
             if y < bl.y0 || y > bl.y1 {
                 continue;
             }
-            // The lanes holding samples inside the blob's box.
+            // The lanes holding samples inside the blob's box, and of those the ones its
+            // gradient reaches.
             let at = |x: f32| {
                 ((f64::from(x) - g.x0) / d - 0.5)
                     .floor()
                     .clamp(0.0, n4 as f64) as usize
             };
-            let (k0, k1) = (
-                at(bl.x0) / 4 * 4,
-                at(bl.x1).saturating_add(1).min(n4).div_ceil(4) * 4,
-            );
+            let Some((s0, s1)) = bl.lanes(y, g.x0, d, n4, xmag) else {
+                continue;
+            };
+            let k0 = (at(bl.x0) / 4 * 4).max(s0);
+            let k1 = (at(bl.x1).saturating_add(1).min(n4).div_ceil(4) * 4).min(s1);
+            if k0 >= k1 {
+                continue;
+            }
             let i = bl.inv;
             let (ua, ub) = (F4::splat(i.sx), F4::splat(i.kx * y + i.tx));
             let (va, vb) = (F4::splat(i.ky), F4::splat(i.sy * y + i.ty));
@@ -635,12 +725,30 @@ fn blob_alpha(blobs: &[Blob], g: &Grid, q: usize, b: Option<Bounds>) -> Result<V
             }
         }
         let cells = &mut out[(r / q) * g.gw..][..g.gw];
-        for (c, v) in cells.iter_mut().zip(row[..n].chunks_exact(q)) {
-            *c += v.iter().sum::<f32>() * norm / 255.0;
+        if q == 1 {
+            // One sample per cell: its level (the sum of one level, which is never -0) over 255,
+            // four cells at a time.
+            let (cv, ct) = cells.as_chunks_mut::<4>();
+            let (rv, rt) = row[..n].as_chunks::<4>();
+            let nv = F4::splat(norm);
+            for (c, v) in cv.iter_mut().zip(rv) {
+                *c = F4::load(c).add(F4::load(v).mul(nv).div(k255)).to_array();
+            }
+            for (c, &v) in ct.iter_mut().zip(rt) {
+                *c += v * norm / 255.0;
+            }
+        } else {
+            for (c, v) in cells.iter_mut().zip(row[..n].chunks_exact(q)) {
+                *c += v.iter().sum::<f32>() * norm / 255.0;
+            }
         }
-    }
-    if let Some(b) = b {
-        apply_cover(&mut out, g, b);
+        if r % q == q - 1
+            && let Some(&fy) = wy.get(r / q)
+        {
+            for (v, &fx) in cells.iter_mut().zip(&wx) {
+                *v *= fx * fy;
+            }
+        }
     }
     Ok(out)
 }
@@ -1630,7 +1738,7 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
         (lo..hi)
             .map(|i| {
                 let d0 = o + i * k - p0;
-                let sum: f32 = (d0..d0 + k).map(|d| p[d.clamp(0, n - 1) as usize]).sum();
+                let sum: f32 = (d0..d0 + k).map(|d| p[d.max(0).min(n - 1) as usize]).sum();
                 sum / k as f32
             })
             .collect()
@@ -2414,6 +2522,20 @@ fn nest(fine: &[f32], gf: &Grid, g: &Grid) -> Result<Vec<f32>, Error> {
         let head = ((r - i0 % r) % r).min(row.len());
         let (first, rest) = row.split_at(head);
         let mut c = i0 / r;
+        if r == 1 {
+            // One fine cell to a coarse one: four at a time.
+            let ov = orow[c..].as_chunks_mut::<4>().0;
+            let rv = rest.as_chunks::<4>().0;
+            let nv = F4::splat(norm);
+            for (o, v) in ov.iter_mut().zip(rv) {
+                *o = F4::load(o).add(F4::load(v).mul(nv)).to_array();
+            }
+            let done = ov.len().min(rv.len()) * 4;
+            for (o, &v) in orow[c + done..].iter_mut().zip(&rest[done..]) {
+                *o += v * norm;
+            }
+            continue;
+        }
         if !first.is_empty() {
             let mut a = orow[c];
             for &v in first {
@@ -2617,7 +2739,7 @@ pub(crate) fn noise_layers(
             (Some((gf, fine)), _) => nest(fine, gf, &g)?,
             (None, Some((blobs, kink))) => {
                 // As many samples per cell as the rule asks for, at most as many as tiny-skia's.
-                let q = s.div_ceil(mask_step(*kink)).clamp(1, s.min(SUPERSAMPLE));
+                let q = s.div_ceil(mask_step(*kink)).max(1).min(s.min(SUPERSAMPLE));
                 blob_alpha(blobs, &g, q, Some(b))?
             }
             (None, None) => {
@@ -2881,6 +3003,404 @@ mod tests {
         );
     }
 
+    /// `blob_alpha` as of 920f03e: the reference for the one in use.
+    fn blob_alpha_reference(blobs: &[Blob], g: &Grid, q: usize, b: Option<Bounds>) -> Vec<f32> {
+        let mut out = vec![0f32; g.len()];
+        let q = q.max(1);
+        let d = g.s as f64 / q as f64;
+        // Sample x positions, padded to whole lanes (the padding lies past the grid: those samples
+        // are computed and not used). Each row holds 8-bit levels.
+        let n = g.gw * q;
+        let n4 = n.div_ceil(4) * 4;
+        let xs: Vec<f32> = (0..n4)
+            .map(|k| (g.x0 + (k as f64 + 0.5) * d) as f32)
+            .collect();
+        let mut row = vec![0f32; n4];
+        let norm = 1.0 / (q * q) as f32;
+        let (one, zero, k255) = (F4::splat(1.0), F4::splat(0.0), F4::splat(255.0));
+        let inv256 = F4::splat(1.0 / 256.0);
+        for r in 0..g.gh * q {
+            let y = (g.y0 + (r as f64 + 0.5) * d) as f32;
+            row.fill(0.0);
+            for bl in blobs {
+                if y < bl.y0 || y > bl.y1 {
+                    continue;
+                }
+                // The lanes holding samples inside the blob's box.
+                let at = |x: f32| {
+                    ((f64::from(x) - g.x0) / d - 0.5)
+                        .floor()
+                        .clamp(0.0, n4 as f64) as usize
+                };
+                let (k0, k1) = (
+                    at(bl.x0) / 4 * 4,
+                    at(bl.x1).saturating_add(1).min(n4).div_ceil(4) * 4,
+                );
+                let i = bl.inv;
+                let (ua, ub) = (F4::splat(i.sx), F4::splat(i.kx * y + i.tx));
+                let (va, vb) = (F4::splat(i.ky), F4::splat(i.sy * y + i.ty));
+                let inv_r = F4::splat(bl.inv_r);
+                for (m, x) in row[k0..k1]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(xs[k0..k1].as_chunks::<4>().0)
+                {
+                    let x = F4::load(x);
+                    let u = ua.mul(x).add(ub);
+                    let v = va.mul(x).add(vb);
+                    let t = u.mul(u).add(v.mul(v)).sqrt().mul(inv_r);
+                    let a = bl.alpha(t).max(zero).min(one);
+                    // Source-over in tiny-skia's lowp arithmetic, on levels: `s + div255(m (255 -
+                    // s))`, `div255(v) = (v + 255) >> 8`.
+                    let s8 = a.mul(k255).nearest();
+                    let kept = F4::load(m).mul(k255.sub(s8)).add(k255).mul(inv256).floor();
+                    *m = s8.add(kept).to_array();
+                }
+            }
+            let cells = &mut out[(r / q) * g.gw..][..g.gw];
+            for (c, v) in cells.iter_mut().zip(row[..n].chunks_exact(q)) {
+                *c += v.iter().sum::<f32>() * norm / 255.0;
+            }
+        }
+        if let Some(b) = b {
+            apply_cover(&mut out, g, b);
+        }
+        out
+    }
+
+    /// `grid_planes` as of 920f03e: the reference for the one in use.
+    #[allow(clippy::too_many_arguments)]
+    fn grid_planes_reference(
+        ops: &[Op],
+        g: &Grid,
+        b: Bounds,
+        user: ts::Transform,
+        ctx: &Ctx,
+        pool: &mut Pool,
+        alpha_only: bool,
+        linear: bool,
+        max_q: usize,
+        full: &mut Option<ts::Pixmap>,
+    ) -> Result<Vec<Vec<f32>>, Error> {
+        let n = g.len();
+        let channels: &[usize] = if alpha_only { &[3] } else { &[0, 1, 2, 3] };
+        let mut planes = Vec::with_capacity(channels.len());
+        for _ in channels {
+            planes.push(zeros::<f32>(n)?);
+        }
+        if scalable(ops) && full.is_none() {
+            // Drawn at `q` pixels per cell and averaged down: tiny-skia places antialiased edges to
+            // a quarter of a pixel, which at one pixel per cell would move edges by up to s / 8.
+            let q = g.s.min(max_q).max(1);
+            let (pw, ph) = (g.gw * q, g.gh * q);
+            let mut pm = pool.pixmap(pw as u32, ph as u32)?;
+            let k = q as f32 / g.s as f32;
+            let t = user
+                .post_translate(-g.x0 as f32, -g.y0 as f32)
+                .post_scale(k, k);
+            {
+                let mut tgt = Target {
+                    pm: pm.as_mut(),
+                    ox: 0,
+                    oy: 0,
+                    scale: 1,
+                    float: None,
+                };
+                draw_ops(ops, &mut tgt, t, ctx, pool)?;
+            }
+            if linear {
+                layer::convert(pm.data_mut(), &layer::tables().to_linear);
+            }
+            let data = pm.data();
+            for y in 0..ph {
+                let row = &data[y * pw * 4..(y + 1) * pw * 4];
+                let base = (y / q) * g.gw;
+                for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                    let cell = base + x / q;
+                    for (p, &c) in planes.iter_mut().zip(channels) {
+                        p[cell] += f32::from(px[c]);
+                    }
+                }
+            }
+            pool.give(pm.take());
+            let wx = cover(g.x0, g.s, g.gw, b.x0, b.x1);
+            let wy = cover(g.y0, g.s, g.gh, b.y0, b.y1);
+            let norm = 1.0 / (255.0 * (q * q) as f32);
+            for p in planes.iter_mut() {
+                for (row, &fy) in p.chunks_exact_mut(g.gw).zip(&wy) {
+                    for (v, &fx) in row.iter_mut().zip(&wx) {
+                        *v *= fx * fy * norm;
+                    }
+                }
+            }
+            return Ok(planes);
+        }
+        if full.is_none() {
+            let mut pm = pool.pixmap(b.width(), b.height())?;
+            let mut tgt = Target {
+                pm: pm.as_mut(),
+                ox: b.x0 as i32,
+                oy: b.y0 as i32,
+                scale: 1,
+                float: None,
+            };
+            draw_ops(ops, &mut tgt, user, ctx, pool)?;
+            if linear {
+                layer::convert(pm.data_mut(), &layer::tables().to_linear);
+            }
+            *full = Some(pm);
+        }
+        let Some(pm) = full.as_ref() else {
+            return Ok(planes);
+        };
+        // Average the full resolution pixels into the cells holding their centres.
+        let (w, h) = (b.width() as usize, b.height() as usize);
+        let sf = g.s as f64;
+        let cell = |p: i64, origin: f64, n: usize| {
+            (((p as f64 + 0.5 - origin) / sf).floor().max(0.0) as usize).min(n - 1)
+        };
+        let cx: Vec<usize> = (0..w).map(|x| cell(b.x0 + x as i64, g.x0, g.gw)).collect();
+        let data = pm.data();
+        for y in 0..h {
+            let j = cell(b.y0 + y as i64, g.y0, g.gh);
+            let row = &data[y * w * 4..(y + 1) * w * 4];
+            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                let k = j * g.gw + cx[x];
+                for (p, &c) in planes.iter_mut().zip(channels) {
+                    p[k] += f32::from(px[c]);
+                }
+            }
+        }
+        let norm = 1.0 / (255.0 * (g.s * g.s) as f32);
+        for p in planes.iter_mut() {
+            p.iter_mut().for_each(|v| *v *= norm);
+        }
+        Ok(planes)
+    }
+
+    /// The nebula's haze: its children and box at `w` x `h`.
+    fn haze(w: u32, h: u32) -> (Vec<Op>, Bounds, ts::Transform) {
+        let scene = crate::cmd::decode(&crate::scenes::nebula_violet(w, h).cmds).unwrap();
+        let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
+        for op in scene.ops {
+            if let Op::Group { opts, children, .. } = op
+                && opts.blur > 0.0
+            {
+                let b = opts.region.map_or(
+                    Bounds {
+                        x0: 0,
+                        y0: 0,
+                        x1: i64::from(w),
+                        y1: i64::from(h),
+                    },
+                    |r| crate::render::region_bounds(r, user).unwrap(),
+                );
+                return (children, b, user);
+            }
+        }
+        panic!("no haze");
+    }
+
+    /// The device transforms the mask tests draw the gas under: as placed, shifted by a fraction
+    /// of a pixel, shrunk to blobs a few pixels wide, rotated and skewed, grown past the grid,
+    /// and moved off it.
+    fn mask_users(user: ts::Transform) -> Vec<ts::Transform> {
+        vec![
+            user,
+            user.post_translate(0.37, 0.185),
+            user.post_scale(0.01, 0.013),
+            user.post_concat(ts::Transform::from_row(0.8, 0.6, -0.6, 0.8, 300.0, -200.0)),
+            user.post_concat(ts::Transform::from_row(1.0, 0.0, 0.9, 0.4, -100.0, 30.0)),
+            user.post_scale(3.0, 2.5).post_translate(-900.0, -700.0),
+            user.post_translate(5000.0, -3000.0),
+        ]
+    }
+
+    /// `blob_alpha` gives the 920f03e code's cells bit for bit: the nebula's gas at three sizes
+    /// under the transforms of [`mask_users`], steps 1 to 16 at one to four samples per cell,
+    /// with and without the box's cover.
+    #[test]
+    fn blob_alpha_matches_the_reference() {
+        let mut clipped = 0;
+        for (w, h) in [(1920, 1080), (1179, 2556), (640, 360)] {
+            let (shape, b, user) = gas_shape(w, h);
+            for (ui, u) in mask_users(user).into_iter().enumerate() {
+                let Some((blobs, _)) = direct_shape(&shape, u) else {
+                    panic!("{w}x{h} user {ui}: blobs");
+                };
+                clipped += blobs.iter().filter(|bl| bl.end.is_some()).count();
+                for (step, q) in [(1, 1), (2, 1), (3, 2), (6, 2), (7, 4), (10, 3), (16, 4)] {
+                    let g = Grid::covering(b, step, (0.0, 0.0));
+                    for cut in [Some(b), None] {
+                        let got = blob_alpha(&blobs, &g, q, cut).unwrap();
+                        let want = blob_alpha_reference(&blobs, &g, q, cut);
+                        assert!(
+                            bits(&got) == bits(&want),
+                            "{w}x{h} user {ui} step {step} q {q} cut {}",
+                            cut.is_some()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(clipped > 0, "the span clipping ran");
+    }
+
+    /// Gradients far smaller than f32's squares can hold (`u^2 + v^2` underflows to 0, so `t`
+    /// reads 0 however far the sample is): no lane is skipped, and the mask stays the
+    /// reference's bit for bit. The blobs are the gas's, with the device to gradient transform
+    /// scaled by `k` and the radius with it (the same `t` on paper).
+    #[test]
+    fn blob_alpha_keeps_tiny_gradients() {
+        let (shape, b, user) = gas_shape(640, 360);
+        let (blobs, _) = direct_shape(&shape, user).unwrap();
+        for k in [1e-21f32, 1e-22, 1e-23, 1e-25] {
+            let scaled: Vec<Blob> = blobs
+                .iter()
+                .map(|bl| {
+                    let i = bl.inv;
+                    Blob {
+                        inv: ts::Transform::from_row(
+                            i.sx * k,
+                            i.ky * k,
+                            i.kx * k,
+                            i.sy * k,
+                            i.tx * k,
+                            i.ty * k,
+                        ),
+                        inv_r: bl.inv_r / k,
+                        segs: bl.segs.clone(),
+                        ..*bl
+                    }
+                })
+                .collect();
+            for (step, q) in [(2, 1), (3, 2)] {
+                let g = Grid::covering(b, step, (0.0, 0.0));
+                let got = blob_alpha(&scaled, &g, q, Some(b)).unwrap();
+                let want = blob_alpha_reference(&scaled, &g, q, Some(b));
+                assert!(bits(&got) == bits(&want), "k {k} step {step}");
+            }
+        }
+    }
+
+    /// Random blobs (seeded): rotated and stretched gradients from a few pixels to past the grid,
+    /// last stops short of 1, tails that are 0, a little over 0 or under it but round to level
+    /// 0, or round to level 1 (never clipped). The mask is the reference's bit for bit.
+    #[test]
+    fn blob_alpha_matches_the_reference_on_random_blobs() {
+        let mut rng = crate::rng::Rng::new(17.0);
+        let b = Bounds {
+            x0: 3,
+            y0: -5,
+            x1: 301,
+            y1: 203,
+        };
+        let mut clipped = 0;
+        for case in 0..60 {
+            let mut blobs = Vec::new();
+            for _ in 0..1 + case % 4 {
+                let r = rng.range(0.1, 2.0) as f32;
+                let px = rng.range(2.0, 160.0) as f32;
+                let (s1, s2) = (px / r, px / r * rng.range(0.2, 1.0) as f32);
+                let th = rng.range(0.0, 6.3) as f32;
+                let (cx, cy) = (
+                    rng.range(-40.0, 340.0) as f32,
+                    rng.range(-40.0, 240.0) as f32,
+                );
+                let full = ts::Transform::from_row(
+                    s1 * th.cos(),
+                    s1 * th.sin(),
+                    -s2 * th.sin(),
+                    s2 * th.cos(),
+                    cx,
+                    cy,
+                );
+                let last = rng.range(0.4, 1.0) as f32;
+                let offs = [0.0, last * 0.3, last * 0.7, last];
+                let tail = [0.0f32, 0.0015, -0.001, 0.003][case % 4];
+                let a0 = rng.range(0.3, 1.0) as f32;
+                let alphas = [a0, a0 * 0.7, a0 * 0.3, tail];
+                let segs: Vec<(f32, f32, f32)> = (0..3)
+                    .map(|k| {
+                        let len = offs[k + 1] - offs[k];
+                        (offs[k], len, (alphas[k + 1] - alphas[k]) / len)
+                    })
+                    .collect();
+                let mut bl = Blob {
+                    inv: full.invert().unwrap(),
+                    inv_r: 1.0 / r,
+                    a0,
+                    segs,
+                    x0: cx - 2.5 * px,
+                    y0: cy - 2.5 * px,
+                    x1: cx + 2.5 * px,
+                    y1: cy + 2.5 * px,
+                    end: None,
+                };
+                bl.end = blob_end(&bl, last);
+                clipped += usize::from(bl.end.is_some());
+                blobs.push(bl);
+            }
+            for (step, q) in [(1, 1), (2, 1), (3, 2), (5, 4)] {
+                let g = Grid::covering(b, step, (0.0, 0.0));
+                for cut in [Some(b), None] {
+                    let got = blob_alpha(&blobs, &g, q, cut).unwrap();
+                    let want = blob_alpha_reference(&blobs, &g, q, cut);
+                    assert!(bits(&got) == bits(&want), "case {case} step {step} q {q}");
+                }
+            }
+        }
+        assert!(clipped > 0, "the span clipping ran");
+    }
+
+    /// A blob whose alpha past its last stop does not round to level 0 is never clipped.
+    #[test]
+    fn blob_end_needs_a_clear_last_stop() {
+        let (shape, _, user) = gas_shape(1920, 1080);
+        let (blobs, _) = direct_shape(&shape, user).unwrap();
+        assert!(blobs.iter().all(|bl| bl.end == Some(1.0)));
+        let mut bl = direct_shape(&shape[..1], user).unwrap().0.remove(0);
+        bl.a0 += 0.01;
+        assert_eq!(blob_end(&bl, 1.0), None);
+        bl.a0 -= 0.01 - 0.5 / 255.0 * 0.5;
+        assert_eq!(blob_end(&bl, 1.0), Some(1.0));
+    }
+
+    /// `grid_planes` gives the 920f03e code's planes bit for bit: the haze and the gas, alpha
+    /// only and in colour, in sRGB and linearRGB, at one to four pixels per cell.
+    #[test]
+    fn grid_planes_matches_the_reference() {
+        let ctx = Ctx::new(crate::render::Quality::Fast, &[], 1920, 1080, (0.0, 0.0));
+        let mut pool = Pool::default();
+        let (haze, hb, hu) = haze(1920, 1080);
+        let (gas, gb, gu) = gas_shape(1920, 1080);
+        for (ops, b, user) in [(&haze, hb, hu), (&gas, gb, gu)] {
+            for (step, q) in [(16, 4), (6, 4), (3, 2), (5, 3), (2, 1)] {
+                let g = Grid::covering(b, step, (0.0, 0.0));
+                for (alpha_only, linear) in [(true, false), (false, false), (false, true)] {
+                    let mut f1 = None;
+                    let got = grid_planes(
+                        ops, &g, b, user, &ctx, &mut pool, alpha_only, linear, q, &mut f1,
+                    )
+                    .unwrap();
+                    let mut f2 = None;
+                    let want = grid_planes_reference(
+                        ops, &g, b, user, &ctx, &mut pool, alpha_only, linear, q, &mut f2,
+                    )
+                    .unwrap();
+                    assert_eq!(got.len(), want.len());
+                    for (a, w) in got.iter().zip(&want) {
+                        assert!(
+                            bits(a) == bits(w),
+                            "step {step} q {q} alpha {alpha_only} linear {linear}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// `nest` as first written (a division per fine cell): the reference for the one in use.
     fn nest_reference(fine: &[f32], gf: &Grid, g: &Grid) -> Vec<f32> {
         let r = g.s / gf.s;
@@ -2949,6 +3469,66 @@ mod tests {
                 },
                 1,
                 7,
+            ),
+            (
+                Bounds {
+                    x0: 62,
+                    y0: 0,
+                    x1: 1559,
+                    y1: 1080,
+                },
+                2,
+                2,
+            ),
+            (
+                Bounds {
+                    x0: -7,
+                    y0: 3,
+                    x1: 90,
+                    y1: 50,
+                },
+                1,
+                2,
+            ),
+            (
+                Bounds {
+                    x0: 3,
+                    y0: 3,
+                    x1: 190,
+                    y1: 70,
+                },
+                2,
+                8,
+            ),
+            (
+                Bounds {
+                    x0: -4,
+                    y0: 2,
+                    x1: 130,
+                    y1: 45,
+                },
+                1,
+                8,
+            ),
+            (
+                Bounds {
+                    x0: 0,
+                    y0: -9,
+                    x1: 301,
+                    y1: 60,
+                },
+                1,
+                16,
+            ),
+            (
+                Bounds {
+                    x0: 5,
+                    y0: 0,
+                    x1: 77,
+                    y1: 31,
+                },
+                3,
+                12,
             ),
         ] {
             for anchor in [(0.0, 0.0), (3.0, -5.0)] {

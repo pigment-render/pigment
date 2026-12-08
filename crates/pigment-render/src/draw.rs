@@ -39,12 +39,23 @@ pub(crate) fn fill(
     if let &Shape::Ellipse { cx, cy, rx, ry } = shape
         && rx > 0.0
         && ry > 0.0
-        && let Some(o) =
-            raster::Outline::ellipse(cx, cy, rx, ry, ts, canvas.width(), canvas.height())
         && let Some(paint) = raster_paint(paint, opts.opacity, ts)
+        && let Some(o) = raster::Outline::ellipse_within(
+            cx,
+            cy,
+            rx,
+            ry,
+            ts,
+            canvas.width(),
+            canvas.height(),
+            match paint {
+                raster::Paint::Solid(_) => raster::MAX_SOLID_SIDE,
+                raster::Paint::Radial(_) => raster::MAX_SIDE,
+            },
+        )
     {
-        // A small ellipse with a solid or simple radial paint: tiny-skia's bytes without its
-        // general pipeline (`crate::raster`).
+        // An ellipse inside the pixmap with a solid paint, or a small one with a simple radial
+        // paint: tiny-skia's bytes without its general pipeline (`crate::raster`).
         profile::retag(&p, || area_stage(o.area));
         raster::fill(canvas, &o, &paint);
         return;

@@ -19,10 +19,7 @@ pub mod profile;
 mod raster;
 mod render;
 pub mod rng;
-// Test and bench scenes only; never reachable from the WASM exports. Kept out of wasm32 builds:
-// their constant trig (`sin`, `cos` on fixed angles) makes LLVM's InstCombine crash at random
-// there (`ConstantFoldCall` through `foldOpIntoPhi`), and the module adds nothing to them.
-#[cfg(not(target_arch = "wasm32"))]
+// Test and bench scenes only; never reachable from the WASM exports, so LTO drops them there.
 #[doc(hidden)]
 pub mod scenes;
 #[allow(unsafe_code)]
