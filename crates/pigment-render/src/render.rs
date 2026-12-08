@@ -48,6 +48,7 @@ use crate::cmd::{DecodeError, GroupOpts, Op, Region};
 use crate::encode::{EncodeError, EncodeMode, SpeedPng, encode_png};
 use crate::layer::{self, Pool};
 use crate::profile::{self, Stage};
+use crate::simd::F4;
 use crate::{coarse, draw, effects, fast};
 
 /// How hard to work. `Exact` is the reference; `Fast` may compute blurred content on a coarser
@@ -327,20 +328,36 @@ impl Target<'_> {
         let Some(f) = self.float.as_deref_mut() else {
             return;
         };
-        for (o, p) in f.iter_mut().zip(self.pm.data_mut().as_chunks_mut::<4>().0) {
-            if p[3] == 0 {
+        // tiny-skia's lowp source-over, which resvg's canvas uses: `s + div255(d * (255 - sa))`,
+        // `div255(v) = (v + 255) >> 8`. `d` is the cell rounded to 8 bits (merged layers under
+        // this op lose their extra precision here). Four channels at once in f32, where every
+        // step is exact: `d (255 - sa) + 255` is a whole number under 2^16, and times 1/256
+        // then floored it is the shift. An opaque pixel replaces the cell (`d (255 - 255) + 255`
+        // shifts to 0): its levels over 255, from a table. Four pixels with no alpha are skipped
+        // at once.
+        // The alpha bytes of four RGBA pixels read little-endian.
+        const ALPHAS: u128 = 0xff00_0000_ff00_0000_ff00_0000_ff00_0000;
+        let (k255, inv256, zero) = (F4::splat(255.0), F4::splat(1.0 / 256.0), F4::splat(0.0));
+        let data = self.pm.data_mut();
+        for (os, ps) in f.chunks_mut(4).zip(data.chunks_mut(16)) {
+            if let Ok(four) = <[u8; 16]>::try_from(&*ps)
+                && u128::from_le_bytes(four) & ALPHAS == 0
+            {
                 continue;
             }
-            // tiny-skia's lowp source-over, which resvg's canvas uses: `s + div255(d * (255 -
-            // sa))`, `div255(v) = (v + 255) >> 8`. `d` is the cell rounded to 8 bits (merged
-            // layers under this op lose their extra precision here).
-            let ia = 255 - u32::from(p[3]);
-            for k in 0..4 {
-                let d = (o[k] * 255.0).round_ties_even().clamp(0.0, 255.0) as u32;
-                let v = u32::from(p[k]) + ((d * ia + 255) >> 8);
-                o[k] = v.min(255) as f32 / 255.0;
+            for (o, p) in os.iter_mut().zip(ps.as_chunks_mut::<4>().0) {
+                match p[3] {
+                    0 => continue,
+                    255 => *o = p.map(|c| LEVELS[usize::from(c)]),
+                    a => {
+                        let ia = F4::splat(f32::from(255 - a));
+                        let d = F4::load(o).mul(k255).nearest().max(zero).min(k255);
+                        let shifted = d.mul(ia).add(k255).mul(inv256).floor();
+                        *o = F4::from_u8(p).add(shifted).min(k255).div(k255).to_array();
+                    }
+                }
+                *p = [0; 4];
             }
-            *p = [0; 4];
         }
     }
 
@@ -376,6 +393,17 @@ impl Target<'_> {
         pool.pixmap(b.width() / s, b.height() / s)
     }
 }
+
+/// Each 8-bit level over 255, as `v as f32 / 255.0` gives it.
+const LEVELS: [f32; 256] = {
+    let mut t = [0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    t
+};
 
 /// A box of device pixels, `x0..x1` by `y0..y1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -813,4 +841,65 @@ fn external<'e>(ctx: &Ctx<'_, 'e>, slot: u32, bounds: &Region) -> Result<&'e [u8
         return Err(Error::External(slot));
     }
     Ok(ext.rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The flush as first written, one channel at a time: the reference the four-lane version
+    /// must match bit for bit.
+    fn flush_reference(f: &mut [[f32; 4]], pm: &mut [u8]) {
+        for (o, p) in f.iter_mut().zip(pm.as_chunks_mut::<4>().0) {
+            if p[3] == 0 {
+                continue;
+            }
+            let ia = 255 - u32::from(p[3]);
+            for k in 0..4 {
+                let d = (o[k] * 255.0).round_ties_even().clamp(0.0, 255.0) as u32;
+                let v = u32::from(p[k]) + ((d * ia + 255) >> 8);
+                o[k] = v.min(255) as f32 / 255.0;
+            }
+            *p = [0; 4];
+        }
+    }
+
+    /// `Target::flush` gives the reference's cells and clears the scratch, over every 8-bit alpha
+    /// and colour level on top of cells holding exact levels, half levels (the ties), values
+    /// between them, and values outside 0..1.
+    #[test]
+    fn flush_matches_the_per_channel_reference() {
+        let mut cells = Vec::new();
+        let mut scratch = Vec::new();
+        let unders = [
+            -0.3f32, 0.0, 0.5, 1.5, 2.5, 127.5, 128.49, 200.0, 254.5, 255.0, 255.4, 300.0,
+        ];
+        for a in 0..=255u8 {
+            for c in [0u8, 1, 37, 128, 254, 255] {
+                let c = c.min(a);
+                for (n, &u) in unders.iter().enumerate() {
+                    let v = u / 255.0;
+                    cells.push([v, (u + 0.25 * n as f32) / 255.0, 1.0 - v, v * 0.5]);
+                    scratch.extend_from_slice(&[c, c / 2, a - c / 3, a]);
+                }
+            }
+        }
+        let (w, h) = (cells.len() as u32, 1);
+        let mut want = cells.clone();
+        let mut want_pm = scratch.clone();
+        flush_reference(&mut want, &mut want_pm);
+        let mut got = cells;
+        let mut t = Target {
+            pm: ts::PixmapMut::from_bytes(&mut scratch, w, h).unwrap(),
+            ox: 0,
+            oy: 0,
+            scale: 2,
+            float: Some(&mut got),
+        };
+        t.flush();
+        assert!(t.pm.data_mut().iter().all(|&b| b == 0));
+        for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g.map(f32::to_bits), w.map(f32::to_bits), "cell {k}");
+        }
+    }
 }

@@ -3,7 +3,8 @@
 //!
 //! `from_u8` and `pack4` move RGBA8 pixels in and out (one pixel per `F4`): `pack4` rounds to
 //! nearest, ties to even (`f32::round_ties_even`), and saturates to 0..255, the same on every
-//! target.
+//! target. `nearest` rounds the same way and `floor` down, lane by lane; `min` and `max` are only
+//! used on values that are not NaN.
 
 #[cfg(target_arch = "aarch64")]
 mod imp {
@@ -38,6 +39,22 @@ mod imp {
         #[inline(always)]
         pub fn max(self, o: Self) -> Self {
             unsafe { F4(vmaxq_f32(self.0, o.0)) }
+        }
+        #[inline(always)]
+        pub fn min(self, o: Self) -> Self {
+            unsafe { F4(vminq_f32(self.0, o.0)) }
+        }
+        #[inline(always)]
+        pub fn div(self, o: Self) -> Self {
+            unsafe { F4(vdivq_f32(self.0, o.0)) }
+        }
+        #[inline(always)]
+        pub fn floor(self) -> Self {
+            unsafe { F4(vrndmq_f32(self.0)) }
+        }
+        #[inline(always)]
+        pub fn nearest(self) -> Self {
+            unsafe { F4(vrndnq_f32(self.0)) }
         }
         #[inline(always)]
         pub fn to_array(self) -> [f32; 4] {
@@ -99,6 +116,22 @@ mod imp {
         #[inline(always)]
         pub fn max(self, o: Self) -> Self {
             F4(f32x4_max(self.0, o.0))
+        }
+        #[inline(always)]
+        pub fn min(self, o: Self) -> Self {
+            F4(f32x4_min(self.0, o.0))
+        }
+        #[inline(always)]
+        pub fn div(self, o: Self) -> Self {
+            F4(f32x4_div(self.0, o.0))
+        }
+        #[inline(always)]
+        pub fn floor(self) -> Self {
+            F4(f32x4_floor(self.0))
+        }
+        #[inline(always)]
+        pub fn nearest(self) -> Self {
+            F4(f32x4_nearest(self.0))
         }
         #[inline(always)]
         pub fn to_array(self) -> [f32; 4] {
@@ -164,6 +197,22 @@ mod imp {
         #[inline(always)]
         pub fn max(self, o: Self) -> Self {
             F4(std::array::from_fn(|i| self.0[i].max(o.0[i])))
+        }
+        #[inline(always)]
+        pub fn min(self, o: Self) -> Self {
+            F4(std::array::from_fn(|i| self.0[i].min(o.0[i])))
+        }
+        #[inline(always)]
+        pub fn div(self, o: Self) -> Self {
+            F4(std::array::from_fn(|i| self.0[i] / o.0[i]))
+        }
+        #[inline(always)]
+        pub fn floor(self) -> Self {
+            F4(self.0.map(f32::floor))
+        }
+        #[inline(always)]
+        pub fn nearest(self) -> Self {
+            F4(self.0.map(f32::round_ties_even))
         }
         #[inline(always)]
         pub fn to_array(self) -> [f32; 4] {
