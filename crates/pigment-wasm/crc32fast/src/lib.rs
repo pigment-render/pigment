@@ -49,12 +49,10 @@ fn update(crc: u32, buf: &[u8]) -> u32 {
     let mut reg = !crc;
     let (chunks, rest) = buf.as_chunks::<16>();
     for c in chunks {
-        let x = reg ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        reg = t[15][(x & 0xFF) as usize]
-            ^ t[14][((x >> 8) & 0xFF) as usize]
-            ^ t[13][((x >> 16) & 0xFF) as usize]
-            ^ t[12][(x >> 24) as usize]
-            ^ t[11][c[4] as usize]
+        // The bytes past the first four do not depend on the register: sum them first, so the
+        // loop-carried chain is only the four register lookups (wasm engines do not
+        // reassociate the XORs).
+        let ahead = t[11][c[4] as usize]
             ^ t[10][c[5] as usize]
             ^ t[9][c[6] as usize]
             ^ t[8][c[7] as usize]
@@ -66,6 +64,12 @@ fn update(crc: u32, buf: &[u8]) -> u32 {
             ^ t[2][c[13] as usize]
             ^ t[1][c[14] as usize]
             ^ t[0][c[15] as usize];
+        let x = reg ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        reg = ahead
+            ^ t[15][(x & 0xFF) as usize]
+            ^ t[14][((x >> 8) & 0xFF) as usize]
+            ^ t[13][((x >> 16) & 0xFF) as usize]
+            ^ t[12][(x >> 24) as usize];
     }
     for &b in rest {
         reg = t[0][((reg ^ u32::from(b)) & 0xFF) as usize] ^ (reg >> 8);
