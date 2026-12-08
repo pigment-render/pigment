@@ -47,6 +47,18 @@ pub(crate) fn fill(
         raster::fill(canvas, &o, &paint);
         return;
     }
+    if let &Shape::Rect { x, y, w, h, rx } = shape
+        && rx.max(0.0) == 0.0
+        && let Some(rect) = ts::Rect::from_xywh(x, y, w, h)
+        && raster::covers(rect, ts, canvas.width(), canvas.height())
+        && let Some(raster::Paint::Radial(g)) = raster_paint(paint, opts.opacity, ts)
+    {
+        // A radial gradient over the whole canvas (the nebula's sky): tiny-skia's bytes, the
+        // colour straight per pixel (`crate::raster::fill_cover`).
+        let _p = profile::span_top(|| Stage::Fill);
+        raster::fill_cover(canvas, &g);
+        return;
+    }
     let Some(path) = path(shape) else {
         return;
     };
