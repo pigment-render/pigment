@@ -6,8 +6,21 @@
 set -e
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/.."
+# rustc (1.99 and 1.100) sometimes crashes with SIGSEGV in LLVM's InstCombine (ConstantFoldCall via
+# foldOpIntoPhi) on this crate's wasm LTO build, at random. A build that succeeds is deterministic
+# (the WASM byte pins check it), so retry only that crash, up to 5 times.
+build() {
+  n=1
+  while :; do
+    if log=$(cargo build "$@" 2>&1); then printf '%s\n' "$log" | tail -1; return 0; fi
+    if printf '%s' "$log" | grep -q "SIGSEGV" && [ "$n" -lt 5 ]; then
+      echo "rustc crashed (SIGSEGV), retrying ($n)"; n=$((n + 1)); continue
+    fi
+    printf '%s\n' "$log"; return 1
+  done
+}
 if [ "$1" = "--profile" ]; then
-  RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_DIR=target/profile cargo build -p pigment-wasm \
+  RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_DIR=target/profile build -p pigment-wasm \
     --features profile --profile wasm-release --target wasm32-unknown-unknown
   OUT=packages/render/wasm/profile
   rm -rf "$OUT"
@@ -23,7 +36,7 @@ if [ "$1" = "--profile" ]; then
   ls -l "$OUT/pigment_wasm_bg.wasm"
   exit 0
 fi
-RUSTFLAGS="-C target-feature=+simd128" cargo build -p pigment-wasm --profile wasm-release --target wasm32-unknown-unknown
+RUSTFLAGS="-C target-feature=+simd128" build -p pigment-wasm --profile wasm-release --target wasm32-unknown-unknown
 IN=target/wasm32-unknown-unknown/wasm-release/pigment_wasm.wasm
 OUT=packages/render/wasm
 rm -rf "$OUT/web" "$OUT/node"

@@ -1,0 +1,6 @@
+# Pinned: rustc 1.100.1 crashes (SIGSEGV in LLVM InstCombine) on most wasm-release LTO builds.
+[toolchain]
+channel = "1.99.1"
+targets = ["wasm32-unknown-unknown"]
+components = ["clippy", "rustfmt"]
+profile = "minimal"
