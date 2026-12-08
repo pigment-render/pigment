@@ -1,5 +1,6 @@
-// Task 11's performance loop: nebula violet 1920x1080 through Pigment WASM Fast, drawn and
-// encoded as PNG (`encode: "speed"`), median of 9 runs after 2 warm-ups.
+// Task 11's performance loop: nebula violet 1920x1080 through Pigment WASM Turbo (the mode Seedwall
+// ships for nebula, since round 4), drawn and encoded as PNG (`encode: "speed"`), median of 9 runs
+// after 2 warm-ups. Fast's total and fidelity are printed alongside (not gated).
 //
 //   node bench/perf.mjs                  per-stage table, total, fidelity against resvg-js
 //   node bench/perf.mjs --gate           also exits 0 only when total <= 5.0 ms AND the bar holds
@@ -24,6 +25,8 @@ const gate = argv.includes("--gate");
 const rowAt = argv.indexOf("--row");
 const RUNS = { warmups: 2, runs: 9 };
 const W = 1920, H = 1080, GATE_MS = 5.0;
+// The measured (and gated) quality; Fast is timed alongside.
+const QUALITY = "turbo";
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 const require = createRequire(import.meta.url);
 
@@ -59,7 +62,7 @@ for (let i = 0; i < RUNS.warmups + RUNS.runs; i++) {
   const cmds = build();
   const t1 = performance.now();
   profWasm.profileTake();
-  prof.renderPng(cmds, false, [], "speed", false);
+  prof.renderPng(cmds, QUALITY, [], "speed", false);
   const t2 = performance.now();
   const st = profWasm.profileTake();
   const inside = st.reduce((a, b) => a + b, 0);
@@ -72,16 +75,18 @@ const stageMs = Object.fromEntries([
 ]);
 
 // ---------- total (production build) ----------
-const total = time(() => api.renderPng(build(), false, [], "speed", false), RUNS);
-const callOnly = (() => { const cmds = build(); return time(() => api.renderPng(cmds, false, [], "speed", false), RUNS).ms; })();
+const total = time(() => api.renderPng(build(), QUALITY, [], "speed", false), RUNS);
+const callOnly = (() => { const cmds = build(); return time(() => api.renderPng(cmds, QUALITY, [], "speed", false), RUNS).ms; })();
 const png = total.last;
+const fastTotal = time(() => api.renderPng(build(), "fast", [], "speed", false), RUNS);
 
 // ---------- fidelity against resvg-js, and the PNG against the pixels ----------
 const cmds = build();
-const pixels = api.render(cmds, false, []);
+const pixels = api.render(cmds, QUALITY, []);
 const svg = (() => { const c = new SvgCanvas(W, H); scene.draw(c); return c.toSvg(); })();
 const ref = new Uint8Array(new Resvg(svg, { font: { loadSystemFonts: false } }).render().pixels);
 const fid = fidelity(pixels, ref);
+const fastFid = fidelity(api.render(cmds, "fast", []), ref);
 const pass = meetsBar(fid);
 const pngOk = pngMatches(png, pixels);
 
@@ -106,14 +111,17 @@ function pngMatches(bytes, rgba) {
 
 // ---------- report ----------
 const f2 = (v) => v.toFixed(2);
-console.log(`nebula violet ${W}x${H}, Pigment WASM Fast, encode "speed", median of ${RUNS.runs} after ${RUNS.warmups} warm-ups (ms)`);
+const NAME = { fast: "Fast", exact: "Exact", turbo: "Turbo" }[QUALITY];
+console.log(`nebula violet ${W}x${H}, Pigment WASM ${NAME}, encode "speed", median of ${RUNS.runs} after ${RUNS.warmups} warm-ups (ms)`);
 console.log("\nper stage (profile build):");
 for (const [n, v] of Object.entries(stageMs)) console.log(`  ${n.padEnd(12)} ${f2(v).padStart(8)}`);
 const stageSum = Object.values(stageMs).reduce((a, b) => a + b, 0);
 console.log(`  ${"sum".padEnd(12)} ${f2(stageSum).padStart(8)}   (profile build, wall per call ${f2(median(samples.map((s) => s.build + s.call)))})`);
 console.log(`\ntotal (production build): ${f2(total.ms)} ms  (renderPng alone ${f2(callOnly)} ms; build in JS ${f2(stageMs["build (JS)"])} ms)`);
 console.log(`PNG: ${png.length} bytes, decodes with Node zlib to the drawn pixels: ${pngOk ? "yes" : "NO"}`);
-console.log(`fidelity vs resvg-js: PSNR ${f2(fid.psnr)} dB, ${(fid.within2 * 100).toFixed(3)}% within ±2, ${(fid.within4 * 100).toFixed(3)}% within ±4, max error ${fid.maxErr}: ${pass ? "meets" : "MISSES"} the bar (PSNR >= ${BAR.psnr}, ${BAR.within2 * 100}% / ${BAR.within4 * 100}%, max ${BAR.maxErr})`);
+const showFid = (f) => `PSNR ${f2(f.psnr)} dB, ${(f.within2 * 100).toFixed(3)}% within ±2, ${(f.within4 * 100).toFixed(3)}% within ±4, max error ${f.maxErr}: ${meetsBar(f) ? "meets" : "MISSES"} the bar`;
+console.log(`fidelity vs resvg-js: ${showFid(fid)} (PSNR >= ${BAR.psnr}, ${BAR.within2 * 100}% / ${BAR.within4 * 100}%, max ${BAR.maxErr})`);
+console.log(`\nalongside, Fast (not gated): total ${f2(fastTotal.ms)} ms, ${fastTotal.last.length} PNG bytes; fidelity vs resvg-js: ${showFid(fastFid)}`);
 
 if (rowAt >= 0) {
   const [round = "?", change = "?"] = argv.slice(rowAt + 1, rowAt + 3);
@@ -122,6 +130,6 @@ if (rowAt >= 0) {
 }
 
 const ok = total.ms <= GATE_MS && pass && pngOk;
-console.log(`\ngate: ${f2(total.ms)} ms <= ${GATE_MS} ms and the bar: ${ok ? "PASS" : "FAIL"}`);
+console.log(`\ngate (${NAME}): ${f2(total.ms)} ms <= ${GATE_MS} ms and the bar: ${ok ? "PASS" : "FAIL"}`);
 if (gate) process.exit(ok ? 0 : 1);
 if (!pngOk) process.exit(1);

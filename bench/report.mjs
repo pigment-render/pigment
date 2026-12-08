@@ -9,12 +9,13 @@ const ms = (v) => v.toFixed(1);
 const kb = (b) => (b >= 1024 * 1024 ? `${(b / 1024 / 1024).toFixed(1)} MB` : `${Math.round(b / 1024)} KB`);
 const pct = (v) => `${(v * 100).toFixed(3)}%`;
 const db = (v) => (v >= 999 ? "exact" : v.toFixed(2));
-const verdict = (row) => (row.engine === "resvg-js" ? "reference" : row.engine === "resvg-wasm" ? "context" : row.passesBar ? "pass" : "fail");
+const isTurbo = (x) => x.engine === "pigment-wasm-turbo";
+const verdict = (row) => (row.engine === "resvg-js" ? "reference" : row.engine === "resvg-wasm" ? "context" : `${row.passesBar ? "pass" : "fail"}${isTurbo(row) ? " (not gated)" : ""}`);
 const isNative = (x) => x.engine.startsWith("pigment-native");
 // Older results carried an absolute local path in the scene source: show a relative description instead.
 const clean = (t) => t.replace(/, from \/\S+ \(src\/generators\/nebula\.ts\)/, " (src/generators/nebula.ts, Seedwall branch pigment-nebula)");
 
-const engineOrder = ["resvg-js", "resvg-wasm", "pigment-wasm-fast", "pigment-wasm-exact"];
+const engineOrder = ["resvg-js", "resvg-wasm", "pigment-wasm-fast", "pigment-wasm-exact", "pigment-wasm-turbo"];
 const lines = [];
 const w = (s = "") => lines.push(s);
 
@@ -42,6 +43,7 @@ w("- Draw time includes building the scene (the SVG string, or the command buffe
 w("- Fidelity: every engine is compared with resvg-js (native) on the same scene's `SvgCanvas` SVG, over every pixel and channel. The bar is PSNR at least 45 dB, at least 95% of pixels within 2 levels, at least 99.5% within 4 levels, and no pixel off by more than 16. Pigment WASM Fast and Exact must meet all four; rows that miss are marked fail and listed under Known misses. resvg-wasm is shown for context. PSNR is computed over all four RGBA channels; these scenes are opaque, so alpha is always 255 (the same as the test helper in packages/render/test/helpers.ts).");
 w("- Pigment encodes two ways. \"small\" compresses harder, \"speed\" encodes faster and writes a much larger file. Both sizes are shown so the trade is visible. Pigment writes an RGB PNG for these opaque images; resvg writes RGBA.");
 w("- Fast mode may compute blurred content on a coarser grid. It is meant to stay inside the fidelity bar; rows that miss it are marked fail and listed below. Exact is the reference path.");
+w("- Turbo is opt in: Fast plus noise layers (gas, clouds) on the coarse grid. It is not held to Fast's rule that it never does worse than the full resolution path, so its rows are reported with their fidelity and verdict but not gated by `--check`; a caller turns it on only after its own checks against resvg pass.");
 w("- sharp from SVG is not included: it rasterises with librsvg, a different reference, and a planning review judged adding it premature.");
 w();
 w("## Machine");
@@ -78,7 +80,7 @@ for (const scene of r.scenes) {
     }
     w();
     const ref = rows.find((x) => x.engine === "resvg-js");
-    for (const [eng, name] of [["pigment-wasm-fast", "Fast"], ["pigment-wasm-exact", "Exact"]]) {
+    for (const [eng, name] of [["pigment-wasm-fast", "Fast"], ["pigment-wasm-exact", "Exact"], ["pigment-wasm-turbo", "Turbo"]]) {
       const row = rows.find((x) => x.engine === eng);
       if (ref && row && row.drawMs > ref.drawMs) w(`Pigment ${name} is slower than resvg-js here on draw (${ms(row.drawMs)} vs ${ms(ref.drawMs)} ms).`);
       if (ref && row) {
@@ -109,10 +111,11 @@ if (nat.length) {
 }
 
 const fails = r.rows.filter((x) => x.engine.startsWith("pigment-wasm") && !x.passesBar);
+const turboFails = fails.filter(isTurbo);
 w("## Known misses");
 w();
-if (!fails.length) w("Every Pigment WASM row meets the bar.");
-else { w("Pigment WASM rows that miss the bar. The native table has no verdicts, so it is not part of this list."); w(); }
+if (!fails.length) w("Every Pigment WASM row meets the bar, Turbo included.");
+else { w(`Pigment WASM rows that miss the bar${turboFails.length ? " (Turbo rows are reported, not gated)" : ""}. The native table has no verdicts, so it is not part of this list.`); w(); }
 for (const x of fails) w(`- ${x.label}, ${x.scene} ${x.size}: PSNR ${db(x.fidelity.psnr)} dB, ${pct(x.fidelity.within2)} within 2, ${pct(x.fidelity.within4)} within 4, max error ${x.fidelity.maxErr} (the limit is 16). This row is marked fail in its table.`);
 w();
 w("## Reading the numbers");

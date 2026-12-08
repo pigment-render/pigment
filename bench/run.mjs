@@ -1,5 +1,6 @@
 // Pigment's public benchmark. `node bench/run.mjs` writes bench/out/results.json;
-// `--check` runs it, then exits non-zero if any engine lacks fidelity numbers or Pigment misses the bar;
+// `--check` runs it, then exits non-zero if any engine lacks fidelity numbers or Pigment Fast or Exact misses the bar
+// (Turbo rows are reported, not gated);
 // `--validate` only checks an existing results file. `--quick` uses 1 warm-up and 3 runs (never for published numbers).
 // Env: SEEDWALL_DIR (the Seedwall checkout whose nebula draw() is used), SCENES (comma list), NO_NATIVE=1.
 import { execFileSync } from "node:child_process";
@@ -81,19 +82,20 @@ for (const scene of nativeOnly ? [] : scenes) {
     wasm.last.free();
     add({ ...base, engine: "resvg-wasm", label: "resvg-wasm", drawMs: wasm.ms, encodes: [{ name: "default", ms: wenc.ms, bytes: wenc.last.length }], fidelity: wfid });
 
-    for (const exact of [false, true]) {
+    // Turbo rows are reported, not gated by --check (check.mjs).
+    for (const [quality, name] of [["fast", "Fast"], ["exact", "Exact"], ["turbo", "Turbo"]]) {
       const draw = time(() => {
         const c = new PigmentCanvas(size.w, size.h);
         scene.draw(c);
         const { cmds, externals } = c.finish();
         if (externals.length) throw new Error(`${scene.id} uses external(); the benchmark scenes must not`);
-        return api.render(cmds, exact, []);
+        return api.render(cmds, quality, []);
       });
       const encodes = ["small", "speed"].map((mode) => {
         const e = time(() => api.encodePng(draw.last, size.w, size.h, false, mode));
         return { name: mode, ms: e.ms, bytes: e.last.length };
       });
-      add({ ...base, engine: exact ? "pigment-wasm-exact" : "pigment-wasm-fast", label: exact ? "Pigment WASM Exact" : "Pigment WASM Fast", drawMs: draw.ms, encodes, fidelity: fidelity(draw.last, refPixels) });
+      add({ ...base, engine: `pigment-wasm-${quality}`, label: `Pigment WASM ${name}`, drawMs: draw.ms, encodes, fidelity: fidelity(draw.last, refPixels) });
     }
   }
 }
