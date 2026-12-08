@@ -8,6 +8,8 @@ mod arc;
 pub mod blur;
 pub mod builder;
 pub mod cmd;
+#[doc(hidden)]
+pub mod coarse;
 mod draw;
 mod effects;
 pub mod encode;
@@ -22,4 +24,4 @@ pub mod scenes;
 mod simd;
 pub mod turb;
 
-pub use render::{Error, External, Image, Quality, render};
+pub use render::{Error, External, Image, Quality, render, render_png};

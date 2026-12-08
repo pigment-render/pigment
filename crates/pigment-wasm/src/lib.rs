@@ -66,7 +66,8 @@ pub fn render_flat(
     Ok(draw(cmds, exact, ext_rgba, ext_meta)?.rgba)
 }
 
-/// Renders a command buffer straight to PNG bytes.
+/// Renders a command buffer straight to PNG bytes (in "speed" mode Fast writes its final rows
+/// straight into the PNG).
 #[wasm_bindgen(js_name = renderPngFlat)]
 pub fn render_png_flat(
     cmds: &[u8],
@@ -77,8 +78,9 @@ pub fn render_png_flat(
     alpha: bool,
 ) -> Result<Vec<u8>, JsError> {
     let mode = mode(encode)?;
-    let img = draw(cmds, exact, ext_rgba, ext_meta)?;
-    encode_png(&img.rgba, img.width, img.height, alpha, mode)
+    let externals = parse_externals(ext_rgba, ext_meta)?;
+    let quality = if exact { Quality::Exact } else { Quality::Fast };
+    pigment_render::render_png(cmds, quality, &externals, alpha, mode)
         .map_err(|e| JsError::new(&e.to_string()))
 }
 

@@ -43,10 +43,11 @@ use std::fmt;
 
 use tiny_skia as ts;
 
-use crate::cmd::{DecodeError, GroupOpts, Op, Region, decode};
+use crate::cmd::{DecodeError, GroupOpts, Op, Region};
+use crate::encode::{EncodeError, EncodeMode, SpeedPng, encode_png};
 use crate::layer::{self, Pool};
 use crate::profile::{self, Stage};
-use crate::{draw, effects, fast};
+use crate::{coarse, draw, effects, fast};
 
 /// How hard to work. `Exact` is the reference; `Fast` may compute blurred content on a coarser
 /// grid but must still meet the fidelity bar. Geometry is drawn the same in both.
@@ -86,6 +87,8 @@ pub enum Error {
     /// The scene is well formed but breaks a drawing rule: a group with a transform and an
     /// effect (blur or colour matrix).
     Invalid(&'static str),
+    /// PNG encoding failed (`render_png`).
+    Encode(EncodeError),
 }
 
 impl fmt::Display for Error {
@@ -96,6 +99,7 @@ impl fmt::Display for Error {
             Error::External(slot) => write!(f, "external slot {slot}: missing or wrong size"),
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
             Error::Invalid(what) => write!(f, "invalid scene: {what}"),
+            Error::Encode(e) => e.fmt(f),
         }
     }
 }
@@ -104,6 +108,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Decode(e) => Some(e),
+            Error::Encode(e) => Some(e),
             _ => None,
         }
     }
@@ -117,34 +122,120 @@ impl From<DecodeError> for Error {
 
 /// Decode `cmds` and draw it. `externals[n]` supplies slot `n`.
 pub fn render(cmds: &[u8], quality: Quality, externals: &[External]) -> Result<Image, Error> {
-    let _p = profile::span(Stage::Other);
-    let decode_span = profile::span(Stage::Decode);
-    let scene = decode(cmds)?;
-    let ctx = Ctx {
-        quality,
-        externals,
-        width: scene.width,
-        height: scene.height,
-        anchor: (-scene.view_x, -scene.view_y),
-    };
-    check(&scene.ops, &ctx)?;
-    drop(decode_span);
+    let mut sink = ImageSink::default();
+    let (width, height) = coarse::frame(cmds, quality, externals, &mut sink)?;
+    Ok(Image {
+        width,
+        height,
+        rgba: sink.rgba,
+    })
+}
+
+/// Decode `cmds`, draw it and encode it as PNG: RGBA when `alpha`, else RGB (see
+/// [`crate::encode::encode_png`]). The same bytes as `encode_png` of [`render`]'s pixels; in
+/// "speed" mode, Fast writes the final rows straight into the PNG (`crate::coarse`).
+pub fn render_png(
+    cmds: &[u8],
+    quality: Quality,
+    externals: &[External],
+    alpha: bool,
+    mode: EncodeMode,
+) -> Result<Vec<u8>, Error> {
+    if mode == EncodeMode::Speed {
+        let mut sink = PngSink { alpha, png: None };
+        coarse::frame(cmds, quality, externals, &mut sink)?;
+        return sink.png.map(SpeedPng::finish).ok_or(Error::Size);
+    }
+    let img = render(cmds, quality, externals)?;
+    encode_png(&img.rgba, img.width, img.height, alpha, mode).map_err(Error::Encode)
+}
+
+/// Where a frame's pixels go: the whole premultiplied RGBA image at once, or row by row in
+/// order (`crate::coarse`'s bands).
+pub(crate) trait Sink {
+    /// Called once, before any row.
+    fn begin(&mut self, width: u32, height: u32) -> Result<(), Error>;
+    /// Row `y` (premultiplied RGBA).
+    fn row(&mut self, y: usize, rgba: &[u8]);
+    /// Every row at once (instead of `row`).
+    fn image(&mut self, rgba: Vec<u8>);
+}
+
+#[derive(Default)]
+struct ImageSink {
+    rgba: Vec<u8>,
+    stride: usize,
+    height: usize,
+}
+
+impl Sink for ImageSink {
+    fn begin(&mut self, width: u32, height: u32) -> Result<(), Error> {
+        self.stride = width as usize * 4;
+        self.height = height as usize;
+        Ok(())
+    }
+
+    fn row(&mut self, y: usize, rgba: &[u8]) {
+        if self.rgba.capacity() == 0 {
+            // Rows come only when the frame makes them (bands); reserved on the first.
+            self.rgba.reserve_exact(self.stride * self.height);
+        }
+        debug_assert_eq!(self.rgba.len(), y * self.stride);
+        self.rgba.extend_from_slice(rgba);
+    }
+
+    fn image(&mut self, rgba: Vec<u8>) {
+        self.rgba = rgba;
+    }
+}
+
+struct PngSink {
+    alpha: bool,
+    png: Option<SpeedPng>,
+}
+
+impl Sink for PngSink {
+    fn begin(&mut self, width: u32, height: u32) -> Result<(), Error> {
+        self.png = Some(SpeedPng::new(width as usize, height as usize, self.alpha));
+        Ok(())
+    }
+
+    fn row(&mut self, _y: usize, rgba: &[u8]) {
+        if let Some(p) = self.png.as_mut() {
+            p.row(rgba);
+        }
+    }
+
+    fn image(&mut self, rgba: Vec<u8>) {
+        if let Some(p) = self.png.as_mut() {
+            let n = p.src_row();
+            for r in rgba.chunks_exact(n) {
+                p.row(r);
+            }
+        }
+    }
+}
+
+/// Today's frame: every op drawn onto a full-resolution canvas (Exact, and Fast where the coarse
+/// frame does not apply). Returns the canvas's pixels.
+pub(crate) fn draw_full(
+    ops: &[Op],
+    user: ts::Transform,
+    ctx: &Ctx,
+    pool: &mut Pool,
+) -> Result<Vec<u8>, Error> {
     let setup_span = profile::span(Stage::Setup);
-    let mut pixmap = ts::Pixmap::new(scene.width, scene.height).ok_or(Error::Size)?;
+    let mut pixmap = ts::Pixmap::new(ctx.width, ctx.height).ok_or(Error::Size)?;
     drop(setup_span);
-    let mut pool = Pool::default();
     let mut target = Target {
         pm: pixmap.as_mut(),
         ox: 0,
         oy: 0,
+        scale: 1,
+        float: None,
     };
-    let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
-    draw_ops(&scene.ops, &mut target, user, &ctx, &mut pool)?;
-    Ok(Image {
-        width: scene.width,
-        height: scene.height,
-        rgba: pixmap.take(),
-    })
+    draw_ops(ops, &mut target, user, ctx, pool)?;
+    Ok(pixmap.take())
 }
 
 /// What every op needs besides its target.
@@ -157,19 +248,103 @@ pub(crate) struct Ctx<'a, 'e> {
     /// Where scene point (0, 0) lands in device pixels: Fast's coarse grids are anchored here,
     /// so a crop computes the same cells as the full scene.
     pub(crate) anchor: (f32, f32),
+    /// Set when drawing on a cell grid (`crate::coarse`) meets content the grid cannot hold
+    /// (a cut strip, a layer cut to the memory budget): the frame is then drawn again as today.
+    pub(crate) bail: std::cell::Cell<bool>,
 }
 
-/// A pixmap and where it sits: its pixel (0, 0) is device pixel (`ox`, `oy`).
+impl<'a, 'e> Ctx<'a, 'e> {
+    pub(crate) fn new(
+        quality: Quality,
+        externals: &'a [External<'e>],
+        width: u32,
+        height: u32,
+        anchor: (f32, f32),
+    ) -> Self {
+        Ctx {
+            quality,
+            externals,
+            width,
+            height,
+            anchor,
+            bail: std::cell::Cell::new(false),
+        }
+    }
+}
+
+/// A pixmap and where it sits: its pixel (0, 0) is device pixel (`ox`, `oy`). With `scale` above
+/// 1 it is a cell grid (Fast's coarse frame, `crate::coarse`): pixel (i, j) is the cell of
+/// `scale` x `scale` device pixels from device (`ox + i scale`, `oy + j scale`), and holds the
+/// value at the cell's centre.
 pub(crate) struct Target<'p> {
     pub(crate) pm: ts::PixmapMut<'p>,
     pub(crate) ox: i32,
     pub(crate) oy: i32,
+    pub(crate) scale: u32,
+    /// The coarse frame's float cells (premultiplied RGBA, 0..1, one per pixel of `pm`): the
+    /// canvas proper. `pm` is then scratch for the 8-bit writers (tiny-skia fills, layer
+    /// composites), flushed onto the cells before any float write and at the end (see `flush`).
+    /// Only layers merged straight onto the cells stay unrounded; what goes through the scratch
+    /// is 8-bit, as on today's canvas.
+    pub(crate) float: Option<&'p mut [[f32; 4]]>,
 }
 
 impl Target<'_> {
+    /// Composite what the 8-bit writers left in `pm` source-over onto the float cells, and clear
+    /// `pm`. The cells under such a pixel are taken to 8 bits and composited with tiny-skia's
+    /// 8-bit arithmetic, as resvg composites the op onto its 8-bit canvas (exact float blending
+    /// read up to 3.8 dB below today's where a translucent cover sits between blurred groups).
+    /// Nothing to do without float cells.
+    pub(crate) fn flush(&mut self) {
+        let Some(f) = self.float.as_deref_mut() else {
+            return;
+        };
+        for (o, p) in f.iter_mut().zip(self.pm.data_mut().as_chunks_mut::<4>().0) {
+            if p[3] == 0 {
+                continue;
+            }
+            // tiny-skia's 8-bit source-over (as resvg composites this op onto its 8-bit
+            // canvas): `s + div255(d * (255 - sa))`, `div255(v) = (v + 255) >> 8`.
+            let ia = 255 - u32::from(p[3]);
+            for k in 0..4 {
+                let d = (o[k] * 255.0).round_ties_even().clamp(0.0, 255.0) as u32;
+                let v = u32::from(p[k]) + ((d * ia + 255) >> 8);
+                o[k] = v.min(255) as f32 / 255.0;
+            }
+            *p = [0; 4];
+        }
+    }
+
     /// `user` (user space to device) followed by the move into this pixmap.
     pub(crate) fn local(&self, user: ts::Transform) -> ts::Transform {
-        user.post_translate(-self.ox as f32, -self.oy as f32)
+        let t = user.post_translate(-self.ox as f32, -self.oy as f32);
+        if self.scale == 1 {
+            t
+        } else {
+            let k = 1.0 / self.scale as f32;
+            t.post_scale(k, k)
+        }
+    }
+
+    /// `b` grown to whole cells of this target's grid (`b` itself at scale 1).
+    pub(crate) fn cells(&self, b: Bounds) -> Bounds {
+        let s = i64::from(self.scale);
+        if s == 1 {
+            return b;
+        }
+        let (ox, oy) = (i64::from(self.ox), i64::from(self.oy));
+        Bounds {
+            x0: ox + (b.x0 - ox).div_euclid(s) * s,
+            y0: oy + (b.y0 - oy).div_euclid(s) * s,
+            x1: ox + (b.x1 - ox + s - 1).div_euclid(s) * s,
+            y1: oy + (b.y1 - oy + s - 1).div_euclid(s) * s,
+        }
+    }
+
+    /// A transparent layer over `b` (whole cells of this target's grid) on the same grid.
+    pub(crate) fn layer(&self, b: Bounds, pool: &mut Pool) -> Result<ts::Pixmap, Error> {
+        let s = self.scale;
+        pool.pixmap(b.width() / s, b.height() / s)
     }
 }
 
@@ -226,8 +401,17 @@ pub(crate) fn draw_ops(
 ) -> Result<(), Error> {
     let local = tgt.local(user);
     for op in ops {
+        if ctx.bail.get() {
+            // The cell grid met content it cannot hold: the frame is drawn again as today.
+            return Ok(());
+        }
         match op {
-            Op::Fill { shape, paint, opts } => draw::fill(&mut tgt.pm, shape, paint, opts, local),
+            Op::Fill { shape, paint, opts } => {
+                match coarse::grow_fill(shape, opts.transform.as_ref(), user, tgt, ctx) {
+                    Some(grown) => draw::fill(&mut tgt.pm, &grown, paint, opts, local),
+                    None => draw::fill(&mut tgt.pm, shape, paint, opts, local),
+                }
+            }
             Op::Stroke {
                 shape,
                 paint,
@@ -275,11 +459,24 @@ fn group(
         return Ok(());
     };
     let b = match fit_budget(b, opts, mask.is_some(), ctx, pool) {
+        Some(c) if tgt.scale > 1 && c != b => {
+            // A layer cut to the budget can differ from resvg at its cut: not for the grid.
+            ctx.bail.set(true);
+            return Ok(());
+        }
         Some(b) => b,
         None => return Ok(()),
     };
-    let (w, h) = (b.width(), b.height());
-    let mut pm = if ctx.quality == Quality::Fast && fast::coarse(opts, children) {
+    let fast_grid = ctx.quality == Quality::Fast && fast::coarse(opts, children);
+    if tgt.scale > 1 && effects && !fast_grid {
+        // Effects run on device pixels (`coarse::smooth` keeps these off the grid).
+        ctx.bail.set(true);
+        return Ok(());
+    }
+    // On a cell grid, a layer is whole cells; one that holds the canvas holds the grid's
+    // margin too (see `coarse`).
+    let lb = coarse::layer_box(tgt, b, ctx);
+    let mut pm = if fast_grid {
         // Children and effects on the coarse grid; `None` when it already composited the layer.
         let direct = mask.is_none().then_some(opacity);
         match fast::group_layer(opts, children, b, direct, tgt, inner, ctx, pool)? {
@@ -287,34 +484,39 @@ fn group(
             None => return Ok(()),
         }
     } else {
-        let mut pm = pool.pixmap(w, h)?;
+        let mut pm = tgt.layer(lb, pool)?;
         let mut lt = Target {
             pm: pm.as_mut(),
-            ox: b.x0 as i32,
-            oy: b.y0 as i32,
+            ox: lb.x0 as i32,
+            oy: lb.y0 as i32,
+            scale: tgt.scale,
+            float: None,
         };
         draw_ops(children, &mut lt, inner, ctx, pool)?;
         layer::effects(&mut pm, opts, pool)?;
         pm
     };
     if let Some(mask_ops) = mask {
-        let mut mpm = pool.pixmap(w, h)?;
+        let mut mpm = tgt.layer(lb, pool)?;
         let mut mt = Target {
             pm: mpm.as_mut(),
-            ox: b.x0 as i32,
-            oy: b.y0 as i32,
+            ox: lb.x0 as i32,
+            oy: lb.y0 as i32,
+            scale: tgt.scale,
+            float: None,
         };
         draw_ops(mask_ops, &mut mt, user, ctx, pool)?;
         layer::mask(&mut pm, &mpm, pool)?;
         pool.give(mpm.take());
     }
+    let b = lb;
     composite(tgt, &pm, b, opacity);
     pool.give(pm.take());
     Ok(())
 }
 
 /// The transform for a group's children.
-fn child_transform(opts: &GroupOpts, user: ts::Transform) -> ts::Transform {
+pub(crate) fn child_transform(opts: &GroupOpts, user: ts::Transform) -> ts::Transform {
     match &opts.transform {
         Some(m) => user.pre_concat(draw::transform(m)),
         None => user,
@@ -420,7 +622,7 @@ pub(crate) fn region_bounds(r: Region, user: ts::Transform) -> Option<Bounds> {
 
 /// A device box holding everything `ops` can draw (conservative), or `None` when they draw
 /// nothing.
-fn content_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Option<ts::Rect> {
+pub(crate) fn content_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Option<ts::Rect> {
     let mut acc: Option<ts::Rect> = None;
     for op in ops {
         let r = match op {
@@ -457,12 +659,13 @@ fn content_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Option<ts::Rect
 }
 
 /// Draw `layer` (placed at `b`) onto `tgt` with `opacity`, the way resvg composites a group layer:
-/// a pattern of the layer filling its box.
+/// a pattern of the layer filling its box. On a cell grid, `b` is whole cells of it.
 pub(crate) fn composite(tgt: &mut Target, layer: &ts::Pixmap, b: Bounds, opacity: f32) {
     let _p = profile::span(Stage::Composite);
+    let s = i64::from(tgt.scale);
     let (dx, dy) = (
-        (b.x0 - i64::from(tgt.ox)) as f32,
-        (b.y0 - i64::from(tgt.oy)) as f32,
+        ((b.x0 - i64::from(tgt.ox)) / s) as f32,
+        ((b.y0 - i64::from(tgt.oy)) / s) as f32,
     );
     let Some(rect) = ts::Rect::from_xywh(dx, dy, layer.width() as f32, layer.height() as f32)
     else {
@@ -538,7 +741,7 @@ fn composite_external(
 /// Check the scene before drawing anything: every external slot (in masks, children and noise
 /// shape bodies too, visible or not) and the rule that a group's transform cannot go with an
 /// effect (blur and colour matrix run in the parent's pixel grid, which a transform would bend).
-fn check(ops: &[Op], ctx: &Ctx) -> Result<(), Error> {
+pub(crate) fn check(ops: &[Op], ctx: &Ctx) -> Result<(), Error> {
     for op in ops {
         match op {
             Op::External { slot, bounds } => {

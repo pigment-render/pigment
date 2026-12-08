@@ -8,10 +8,15 @@ description = "Pigment's drawing engine: renders a Canvas command buffer to pixe
 [features]
 # Per-stage wall time (Task 11): `profile::take()`. Zero cost when off.
 profile = []
+# Measurement-only coarse-frame modes (`coarse::Mode::Every`, `Mode::Whole`), for the crate's own
+# tests: never enabled by the WASM build.
+measure = []
 
 [dependencies]
 png = "0.18"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 
 [dev-dependencies]
+# The crate's tests see the `measure` modes.
+pigment-render = { path = ".", features = ["measure"] }
 resvg = { version = "0.50", default-features = false }

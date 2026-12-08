@@ -627,6 +627,19 @@ fn case_noise_cut_corner() -> Case {
     case_noise_cut("noise_layers_cut_at_corner", (220, 170), opts, blobs)
 }
 
+/// Ruling R24: the corner cut with the blobs grown 1.4 times, so dense gas fills the small
+/// region. Not yet held to the bar (Fast read 94.4% within 2 over the drawn region); measured by
+/// `dense_corner_report`.
+fn case_noise_dense_corner() -> Case {
+    let mut opts = gas_opts(ColorSpace::Srgb);
+    opts.region = region(30.0, 24.0, 160.0, 130.0);
+    let blobs = BLOBS
+        .iter()
+        .map(|&(cx, cy, rx, ry, deg)| (cx + 6.0, cy - 30.0, rx * 1.4, ry * 1.4, deg))
+        .collect();
+    case_noise_cut("noise_layers_dense_corner", (220, 170), opts, blobs)
+}
+
 /// A region narrower than a grid cell on one axis (6 px wide, steps 5 and 7): no cell is mostly
 /// inside it, so the grid cannot be divided by its edge profile.
 fn case_noise_cut_narrow() -> Case {
@@ -1056,4 +1069,22 @@ fn huge_region_noise_layers_render_in_fast_as_in_exact() {
     let f = fidelity(&fast.rgba, &exact.rgba, w, area);
     println!("fidelity huge region Fast vs Exact: {f}");
     assert_bar("huge region Fast vs Exact", &f);
+}
+
+/// Ruling R24's dense corner in Fast, with the coarse frame on and off, for the perf log:
+/// `cargo test --release --test effects dense_corner_report -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn dense_corner_report() {
+    use pigment_render::coarse::{Mode, set_mode};
+    let case = case_noise_dense_corner();
+    let want = case.reference();
+    for m in [Mode::Off, Mode::Auto] {
+        set_mode(m);
+        let got = case.render(Quality::Fast);
+        let (f, drawn) = case.compare(&got.rgba, &want);
+        let d = drawn.map_or(String::from("-"), |d| d.to_string());
+        println!("dense corner, coarse {m:?}: whole {f} | drawn {d}");
+    }
+    set_mode(Mode::Auto);
 }
