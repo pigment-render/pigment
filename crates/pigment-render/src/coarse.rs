@@ -592,8 +592,6 @@ pub(crate) struct Upsampler<'a> {
     hx: [(usize, Vec<F4>); 3],
     /// Cell rows sharpened along both axes, by row index modulo 2.
     hs: [(usize, Vec<F4>); 2],
-    /// The current output row interpolated along y, per cell, times 1/4 and 3/4.
-    v: Vec<[F4; 2]>,
 }
 
 impl<'a> Upsampler<'a> {
@@ -613,7 +611,6 @@ impl<'a> Upsampler<'a> {
             width,
             hx: [row(), row(), row()],
             hs: [row(), row()],
-            v: vec![[F4::splat(0.0); 2]; g.gw],
         }
     }
 
@@ -626,12 +623,15 @@ impl<'a> Upsampler<'a> {
         slot.0 = j;
         let px = &self.cells[j * self.gw..(j + 1) * self.gw];
         let (c0, a) = (F4::splat(1.0 + 2.0 * SHARPEN), F4::splat(SHARPEN));
-        let n = self.gw;
-        for (i, o) in slot.1.iter_mut().enumerate() {
-            // In 8-bit units, as the output is packed.
-            let at = |k: usize| F4::load(&px[k]).mul(F4::splat(255.0));
-            let (c, l, r) = (at(i), at(i.saturating_sub(1)), at((i + 1).min(n - 1)));
+        // In 8-bit units, as the output is packed. Each cell is loaded once and slides from the
+        // right neighbour to the centre to the left one; the ends repeat.
+        let at = |k: &[f32; 4]| F4::load(k).mul(F4::splat(255.0));
+        let (mut l, mut c) = (at(&px[0]), at(&px[0]));
+        let next = px.iter().skip(1).chain(px.last());
+        for (o, r) in slot.1.iter_mut().zip(next) {
+            let r = at(r);
             *o = c.mul(c0).sub(l.add(r).mul(a));
+            (l, c) = (c, r);
         }
     }
 
@@ -648,8 +648,8 @@ impl<'a> Upsampler<'a> {
         let (u, c, d) = (&self.hx[up % 3].1, &self.hx[j % 3].1, &self.hx[down % 3].1);
         let slot = &mut self.hs[j % 2];
         slot.0 = j;
-        for (i, o) in slot.1.iter_mut().enumerate() {
-            *o = c[i].mul(c0).sub(u[i].add(d[i]).mul(a));
+        for (((o, c), u), d) in slot.1.iter_mut().zip(c).zip(u).zip(d) {
+            *o = c.mul(c0).sub(u.add(*d).mul(a));
         }
     }
 
@@ -662,39 +662,56 @@ impl<'a> Upsampler<'a> {
         let (a, b) = (&self.hs[ka % 2].1, &self.hs[kb % 2].1);
         let (wa, wb) = (F4::splat(wa), F4::splat(wb));
         let (q1, q3) = (F4::splat(0.25), F4::splat(0.75));
-        // Each cell's row along y times 1/4 and 3/4: the two terms every pixel sums, made once.
-        for ((o, &p), &q) in self.v.iter_mut().zip(a).zip(b) {
-            let v = p.mul(wa).add(q.mul(wb));
-            *o = [v.mul(q1), v.mul(q3)];
-        }
-        let v = &self.v;
+        // Cell `k`'s row along y times 1/4 and 3/4: the two terms every pixel sums. Made once
+        // per cell, as the pixels go left to right.
+        let vab = |a: F4, b: F4| {
+            let v = a.mul(wa).add(b.mul(wb));
+            (v.mul(q1), v.mul(q3))
+        };
+        let v = |k: usize| vab(a[k], b[k]);
         // Pixel `d` device pixels past the grid's origin, in cell `k = d / 2`: `v[k - 1] / 4 +
         // 3 v[k] / 4` when `d` is even, `3 v[k] / 4 + v[k + 1] / 4` when odd.
-        let even = |k: usize| v[k - 1][0].add(v[k][1]);
-        let odd = |k: usize| v[k][1].add(v[k + 1][0]);
+        let even = |p: (F4, F4), c: (F4, F4)| p.0.add(c.1);
+        let odd = |c: (F4, F4), n: (F4, F4)| c.1.add(n.0);
         let d0 = (-self.ox) as usize;
+        let k0 = d0 >> 1;
         let out = &mut out[..self.width * 4];
         let (o16, rest) = out.as_chunks_mut::<16>();
-        for (i, o) in o16.iter_mut().enumerate() {
-            let d = d0 + i * 4;
-            let k = d >> 1;
-            *o = F4::pack4(if d & 1 == 0 {
-                [even(k), odd(k), even(k + 1), odd(k + 1)]
+        // Four pixels at a time, two cells further each: the cells they read are `v[k - 1]`
+        // to `v[k + 2]` (`d` even) or `v[k]` to `v[k + 2]` (`d` odd), the last two read again
+        // by the next four. Each pixel's colour is kept at most its alpha (`pack4_premul`, and
+        // `clamp_to_alpha` for the last few): the sharpen overshoots at soft edges, and on a
+        // transparent canvas that can lift a colour above its alpha, which is not
+        // premultiplied RGBA, as the output image promises and the ops drawn after it assume.
+        let (mut p, mut c) = (v(k0 - 1), v(k0));
+        // The two new cells of each four pixels, `k + 1` and `k + 2`.
+        let n = o16.len() * 2;
+        let (an, bn) = (&a[k0 + 1..][..n], &b[k0 + 1..][..n]);
+        for ((o, an), bn) in o16
+            .iter_mut()
+            .zip(an.as_chunks::<2>().0)
+            .zip(bn.as_chunks::<2>().0)
+        {
+            let (n1, n2) = (vab(an[0], bn[0]), vab(an[1], bn[1]));
+            *o = F4::pack4_premul(if d0 & 1 == 0 {
+                [even(p, c), odd(c, n1), even(c, n1), odd(n1, n2)]
             } else {
-                [odd(k), even(k + 1), odd(k + 1), even(k + 2)]
+                [odd(c, n1), even(c, n1), odd(n1, n2), even(n1, n2)]
             });
+            (p, c) = (n1, n2);
         }
         let done = o16.len() * 4;
         for (i, o) in rest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let d = d0 + done + i;
             let k = d >> 1;
-            let p = if d & 1 == 0 { even(k) } else { odd(k) };
-            o.copy_from_slice(&F4::pack4([p; 4])[..4]);
+            let px = if d & 1 == 0 {
+                even(v(k - 1), v(k))
+            } else {
+                odd(v(k), v(k + 1))
+            };
+            o.copy_from_slice(&F4::pack4([px; 4])[..4]);
         }
-        // Keep each pixel's colour at most its alpha. The sharpen overshoots at soft edges, and
-        // on a transparent canvas that can lift a colour above its alpha: not premultiplied
-        // RGBA, which the output image promises and the ops drawn after it assume.
-        crate::simd::fixed::clamp_to_alpha(out);
+        crate::simd::fixed::clamp_to_alpha(rest);
     }
 }
 
