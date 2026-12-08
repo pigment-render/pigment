@@ -1795,6 +1795,7 @@ fn noise_planes(
     let mut sa_row = vec![0f32; gw4];
     let mut out_row = vec![0f32; gw4];
     let poly = !src.stitch && poly_rows(src, g.s, user);
+    let mut cache = crate::turb::RowCache::default();
     let (v255, v0, v1, half) = (
         V4::splat(255.0),
         V4::splat(0.0),
@@ -1811,9 +1812,9 @@ fn noise_planes(
         };
         if poly {
             if fractal {
-                t.row_lanes::<true>(&cxa, &cya, j, i0..i1 + 1, &chans, &mut v);
+                t.row_lanes::<true>(&cxa, &cya, j, i0..i1 + 1, &chans, &mut v, &mut cache);
             } else {
-                t.row_lanes::<false>(&cxa, &cya, j, i0..i1 + 1, &chans, &mut v);
+                t.row_lanes::<false>(&cxa, &cya, j, i0..i1 + 1, &chans, &mut v, &mut cache);
             }
         } else {
             for i in i0..=i1 {

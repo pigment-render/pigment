@@ -2,7 +2,7 @@
 //! piecewise polynomial in x (four coefficients per lattice cell, per row and octave). It must be
 //! the same function as the per-sample kernel `Turbulence::sum_at`: every sample within 1e-5.
 
-use pigment_render::turb::{Axis, Turbulence};
+use pigment_render::turb::{Axis, RowCache, Turbulence};
 
 /// Sample positions as Fast's noise grid makes them: `n` cells of `step` device pixels from
 /// `origin`, sampled half a pixel up and left of each cell centre, in user space (`scale`,
@@ -117,6 +117,8 @@ fn row_lanes_match_row_sums_bit_for_bit() {
                         let ya: Vec<Axis> = t.axis(&ys, freq * 1.37, octaves, false);
                         let n = xs.len();
                         let mut want = vec![[f32::NAN; 4]; n];
+                        let mut caches: Vec<RowCache> =
+                            subsets.iter().map(|_| RowCache::default()).collect();
                         let mut got: [Vec<f32>; 4] =
                             std::array::from_fn(|_| vec![f32::NAN; n.next_multiple_of(4)]);
                         for j in 0..ys.len() {
@@ -126,7 +128,7 @@ fn row_lanes_match_row_sums_bit_for_bit() {
                                 } else {
                                     t.row_sums::<false>(&xa, &ya, j, range.clone(), &mut want);
                                 }
-                                for chans in subsets {
+                                for (chans, cache) in subsets.iter().zip(caches.iter_mut()) {
                                     for g in got.iter_mut() {
                                         g.fill(f32::NAN);
                                     }
@@ -138,6 +140,7 @@ fn row_lanes_match_row_sums_bit_for_bit() {
                                             range.clone(),
                                             chans,
                                             &mut got,
+                                            cache,
                                         );
                                     } else {
                                         t.row_lanes::<false>(
@@ -147,6 +150,7 @@ fn row_lanes_match_row_sums_bit_for_bit() {
                                             range.clone(),
                                             chans,
                                             &mut got,
+                                            cache,
                                         );
                                     }
                                     for (c, g) in got.iter().enumerate() {
