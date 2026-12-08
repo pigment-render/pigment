@@ -1,0 +1,1125 @@
+//! Fast's coarse frame (Task 11 round 3, ruling R27): the smooth part of a scene is composited
+//! once on a grid of 2 x 2 pixel cells, and one final pass per pixel makes the output.
+//!
+//! # The plan
+//!
+//! The frame splits the top-level ops in two ([`plan`]):
+//!
+//! - the **prefix**, the longest run of leading ops that are smooth at the 2 pixel scale
+//!   ([`smooth`]): fills of the whole canvas (solid, or a gradient whose stops bend gently),
+//!   gradient fills that fade to transparent before the shape's edge, blurred groups that Fast
+//!   already computes on a grid, noise layers whose blurs are all at least 2 pixels, and groups
+//!   (masks included) made only of those. A blurred group or noise layers whose region cuts
+//!   visible content is not smooth: resvg's falloff at the cut is a hard edge (round 2 measured
+//!   three effects cases below the bar when it went to the grid), so it keeps today's
+//!   full-resolution strips by staying off the grid.
+//! - the **suffix**, everything after. When every op in it is a fill or stroke at most
+//!   [`MAX_LEAF_ROWS`] tall (stars, dots), a plain group of those, or a grain that blits on whole
+//!   pixels, it is drawn per band of [`BAND`] rows during the final pass (`Suffix::Bands`).
+//!   Anything else (externals, masks, layers, effects) is drawn as today on a whole canvas made by
+//!   the final pass (`Suffix::Whole`).
+//!
+//! No smooth prefix: the frame is today's (every op on a full-resolution canvas). Exact never uses
+//! this module's grid.
+//!
+//! # The cell grid
+//!
+//! Cells are 2 x 2 device pixels with edges at even scene coordinates (the anchor rounded), so a
+//! crop computes the same cells as the full scene. The grid covers the canvas plus one cell on
+//! every side: the final pass reads one cell past the canvas edge. The prefix draws into it as a
+//! [`Target`] with scale 2 (premultiplied RGBA8, one value per cell, at the cell's centre):
+//! tiny-skia fills under a halved transform, Fast's grid layers merged at cell centres
+//! (`fast::merge_onto`), group layers and masks on the same grid. A fill or layer that holds the
+//! whole canvas holds the margin cells too ([`grow_fill`], [`layer_box`]): a crop sees the scene
+//! there, and for the full scene that is what keeps the last pixels from leaning on empty cells.
+//!
+//! Content the grid meets at run time and cannot hold (a cut strip, a layer cut to the memory
+//! budget) sets `Ctx::bail`, and the frame is drawn again as today.
+//!
+//! # The final pass
+//!
+//! Per output row ([`Upsampler`]): the cells sharpened by 0.115 per axis (`(1 + 2a) c - a (l +
+//! r)`, which undoes most of the softening of cell averaging plus bilinear), then bilinear with
+//! weights (3, 1) / 4 (the pixel centres sit a quarter of a cell from the nearest cell centre),
+//! rounded to 8 bits. Then, per band, the suffix ops drawn with today's code (each op wholly
+//! inside the band's pixmap, so it rasterises as on the whole canvas), the grain blitted, and the
+//! rows handed to the sink: the PNG writer (`encode::SpeedPng`) or the output image.
+
+use std::cell::Cell;
+
+use tiny_skia as ts;
+
+use crate::cmd::{ColorSpace, GroupOpts, Op, Paint, Region, Shape, Spread, decode};
+use crate::draw;
+use crate::effects;
+use crate::fast;
+use crate::layer::{self, Pool};
+use crate::profile::{self, Stage};
+use crate::render::{
+    Bounds, Ctx, Error, External, Quality, Sink, Target, check, child_transform, content_bounds,
+    draw_full, draw_ops, layer_limit, region_bounds,
+};
+use crate::simd::F4;
+
+/// Device pixels per cell side.
+pub(crate) const STEP: u32 = 2;
+
+/// Output rows per band of the final pass.
+pub(crate) const BAND: usize = 32;
+
+/// The tallest suffix op drawn per band (device rows, before antialiasing). Taller ones (a full
+/// canvas fill, a big glow) send the suffix to a whole canvas.
+pub(crate) const MAX_LEAF_ROWS: i64 = 96;
+
+/// The sharpen applied per axis before bilinear upsampling (round 2, research section 3.A).
+const SHARPEN: f32 = 0.115;
+
+/// How a gradient may bend and still live on the cell grid: the largest change of slope at a
+/// stop, in 8-bit levels per pixel, times the step over 8 (the interpolation error at a kink)
+/// must stay under this many levels (research section 3.E).
+const GRADIENT_LEVELS: f32 = 4.0;
+
+/// How the coarse frame runs (for tests and measurements; `Auto` in production).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The plan as [`describe`] gives it.
+    Auto,
+    /// Never: today's Fast.
+    Off,
+    /// The prefix on the grid, the suffix always on a whole canvas.
+    Whole,
+}
+
+thread_local! {
+    static MODE: Cell<Mode> = const { Cell::new(Mode::Auto) };
+}
+
+/// Choose how Fast's coarse frame runs on this thread.
+pub fn set_mode(m: Mode) {
+    MODE.set(m);
+}
+
+/// The mode on this thread.
+pub fn mode() -> Mode {
+    MODE.get()
+}
+
+/// How the suffix (the ops after the prefix) is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Suffix {
+    /// Per band, during the final pass.
+    Bands,
+    /// On a whole canvas made by the final pass.
+    Whole,
+}
+
+/// A coarse frame: the first `prefix` of `ops` top-level ops on the cell grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub prefix: usize,
+    pub ops: usize,
+    pub suffix: Suffix,
+}
+
+/// The plan Fast makes for `cmds`, or `None` when it draws it as today.
+pub fn describe(cmds: &[u8]) -> Result<Option<Plan>, Error> {
+    let scene = decode(cmds)?;
+    let ctx = Ctx::new(
+        Quality::Fast,
+        &[],
+        scene.width,
+        scene.height,
+        (-scene.view_x, -scene.view_y),
+    );
+    let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
+    Ok(plan(&scene.ops, user, &ctx))
+}
+
+/// See the module docs.
+pub(crate) fn plan(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Option<Plan> {
+    planned(ops, user, ctx).map(|(p, _)| p)
+}
+
+/// [`plan`], with the suffix's band leaves when it is drawn per band.
+fn planned<'a>(
+    ops: &'a [Op],
+    user: ts::Transform,
+    ctx: &Ctx,
+) -> Option<(Plan, Option<Vec<Leaf<'a>>>)> {
+    let prefix = ops.iter().take_while(|op| smooth(op, user, ctx)).count();
+    if prefix == 0 {
+        return None;
+    }
+    let l = leaves(&ops[prefix..], user, ctx);
+    let suffix = if l.is_some() {
+        Suffix::Bands
+    } else {
+        Suffix::Whole
+    };
+    let p = Plan {
+        prefix,
+        ops: ops.len(),
+        suffix,
+    };
+    Some((p, l))
+}
+
+/// Decode `cmds` and draw it into `sink`. Returns the canvas size.
+pub(crate) fn frame(
+    cmds: &[u8],
+    quality: Quality,
+    externals: &[External],
+    sink: &mut dyn Sink,
+) -> Result<(u32, u32), Error> {
+    let _p = profile::span(Stage::Other);
+    let decode_span = profile::span(Stage::Decode);
+    let scene = decode(cmds)?;
+    let ctx = Ctx::new(
+        quality,
+        externals,
+        scene.width,
+        scene.height,
+        (-scene.view_x, -scene.view_y),
+    );
+    check(&scene.ops, &ctx)?;
+    drop(decode_span);
+    let size = (scene.width, scene.height);
+    let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
+    let m = mode();
+    let setup = profile::span(Stage::Setup);
+    let plan = (quality == Quality::Fast && m != Mode::Off)
+        .then(|| planned(&scene.ops, user, &ctx))
+        .flatten();
+    drop(setup);
+    if let Some((p, l)) = plan {
+        let mut pool = Pool::default();
+        let cells = Cells::new(&ctx);
+        if let Some(grid) = prefix(&scene.ops[..p.prefix], &cells, user, &ctx, &mut pool)? {
+            sink.begin(size.0, size.1)?;
+            let up = Upsampler::new(grid.data(), &cells, &ctx);
+            match l.filter(|_| m != Mode::Whole) {
+                Some(l) => bands(up, &l, &ctx, &mut pool, sink)?,
+                None => {
+                    let rest = &scene.ops[p.prefix..];
+                    let rgba = whole(up, rest, user, &ctx, &mut pool)?;
+                    sink.image(rgba);
+                }
+            }
+            return Ok(size);
+        }
+        // Content the grid cannot hold: today's frame, from a clean context.
+        ctx.bail.set(false);
+    }
+    sink.begin(size.0, size.1)?;
+    let mut pool = Pool::default();
+    let rgba = draw_full(&scene.ops, user, &ctx, &mut pool)?;
+    sink.image(rgba);
+    Ok(size)
+}
+
+/// The cell grid of a canvas (see the module docs): `gw` x `gh` cells, cell (0, 0) from device
+/// pixel (`ox`, `oy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cells {
+    pub(crate) ox: i32,
+    pub(crate) oy: i32,
+    pub(crate) gw: usize,
+    pub(crate) gh: usize,
+}
+
+impl Cells {
+    pub(crate) fn new(ctx: &Ctx) -> Cells {
+        let s = i64::from(STEP);
+        let axis = |anchor: f32, len: u32| {
+            let a = f64::from(anchor).round().clamp(-1e9, 1e9) as i64;
+            // The cells holding pixel 0 and pixel len - 1, then one more each side.
+            let k0 = (0 - a).div_euclid(s);
+            let k1 = (i64::from(len) - 1 - a).div_euclid(s);
+            ((a + (k0 - 1) * s) as i32, (k1 - k0 + 3) as usize)
+        };
+        let (ox, gw) = axis(ctx.anchor.0, ctx.width);
+        let (oy, gh) = axis(ctx.anchor.1, ctx.height);
+        Cells { ox, oy, gw, gh }
+    }
+}
+
+/// The prefix drawn on the cell grid, or `None` when it met content the grid cannot hold.
+fn prefix(
+    ops: &[Op],
+    cells: &Cells,
+    user: ts::Transform,
+    ctx: &Ctx,
+    pool: &mut Pool,
+) -> Result<Option<ts::Pixmap>, Error> {
+    let mut grid = pool.pixmap(cells.gw as u32, cells.gh as u32)?;
+    {
+        let mut t = Target {
+            pm: grid.as_mut(),
+            ox: cells.ox,
+            oy: cells.oy,
+            scale: STEP,
+        };
+        draw_ops(ops, &mut t, user, ctx, pool)?;
+    }
+    if ctx.bail.get() {
+        return Ok(None);
+    }
+    Ok(Some(grid))
+}
+
+/// The final pass onto a whole canvas, then the suffix drawn on it as today.
+fn whole(
+    mut up: Upsampler,
+    rest: &[Op],
+    user: ts::Transform,
+    ctx: &Ctx,
+    pool: &mut Pool,
+) -> Result<Vec<u8>, Error> {
+    let (w, h) = (ctx.width as usize, ctx.height as usize);
+    let mut pixmap = ts::Pixmap::new(ctx.width, ctx.height).ok_or(Error::Size)?;
+    {
+        let _p = profile::span(Stage::Upsample);
+        for (y, row) in pixmap
+            .data_mut()
+            .chunks_exact_mut(w * 4)
+            .take(h)
+            .enumerate()
+        {
+            up.row(y, row);
+        }
+    }
+    let mut t = Target {
+        pm: pixmap.as_mut(),
+        ox: 0,
+        oy: 0,
+        scale: 1,
+    };
+    draw_ops(rest, &mut t, user, ctx, pool)?;
+    Ok(pixmap.take())
+}
+
+/// A suffix op drawn per band: a fill or stroke (with the transform of the plain groups around
+/// it) and the device rows it can touch, or a grain.
+enum Leaf<'a> {
+    Draw {
+        op: &'a Op,
+        user: ts::Transform,
+        rows: (i64, i64),
+    },
+    Grain {
+        opts: &'a crate::cmd::GrainOpts,
+        user: ts::Transform,
+    },
+}
+
+/// The suffix as band leaves in paint order, or `None` when an op in it cannot be drawn per band
+/// (see the module docs).
+fn leaves<'a>(ops: &'a [Op], user: ts::Transform, ctx: &Ctx) -> Option<Vec<Leaf<'a>>> {
+    fn walk<'a>(ops: &'a [Op], user: ts::Transform, h: i64, out: &mut Vec<Leaf<'a>>) -> bool {
+        for op in ops {
+            match op {
+                Op::Fill { shape, opts, .. } | Op::Stroke { shape, opts, .. } => {
+                    let style = match op {
+                        Op::Stroke { style, .. } => Some(style),
+                        _ => None,
+                    };
+                    let Some(r) = leaf_bounds(shape, style, opts, user) else {
+                        continue; // draws nothing
+                    };
+                    // Antialiasing reaches a pixel past the path; two more for safety.
+                    let r0 = (r.top().floor() as i64) - 2;
+                    let r1 = (r.bottom().ceil() as i64) + 2;
+                    if r1 - r0 > MAX_LEAF_ROWS + 4 {
+                        return false;
+                    }
+                    if r1 <= 0 || r0 >= h {
+                        continue;
+                    }
+                    out.push(Leaf::Draw {
+                        op,
+                        user,
+                        rows: (r0.max(0), r1.min(h)),
+                    });
+                }
+                Op::Group {
+                    opts,
+                    mask: None,
+                    children,
+                } if draw::unit(opts.opacity) == 1.0
+                    && opts.region.is_none()
+                    && !layer::has_effects(opts) =>
+                {
+                    if !walk(children, child_transform(opts, user), h, out) {
+                        return false;
+                    }
+                }
+                Op::Group { opts, .. } if draw::unit(opts.opacity) == 0.0 => {}
+                Op::Grain(g) => {
+                    if !effects::grain_blits(g, user) {
+                        return false;
+                    }
+                    out.push(Leaf::Grain { opts: g, user });
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+    let mut out = Vec::new();
+    walk(ops, user, i64::from(ctx.height), &mut out).then_some(out)
+}
+
+/// `draw::bounds`, without building the path for a rect or an ellipse (their control points
+/// span their box). Conservative, like it.
+fn leaf_bounds(
+    shape: &Shape,
+    style: Option<&crate::cmd::StrokeStyle>,
+    opts: &crate::cmd::DrawOpts,
+    user: ts::Transform,
+) -> Option<ts::Rect> {
+    let r = match *shape {
+        Shape::Ellipse { cx, cy, rx, ry } if style.is_none() => {
+            if rx <= 0.0 || ry <= 0.0 {
+                return None;
+            }
+            ts::Rect::from_ltrb(cx - rx, cy - ry, cx + rx, cy + ry)?
+        }
+        _ => return draw::bounds(shape, style, opts, user),
+    };
+    let t = match &opts.transform {
+        Some(m) => user.pre_concat(draw::transform(m)),
+        None => user,
+    };
+    r.transform(t)
+}
+
+/// The final pass by bands: upsample the band's rows, draw the leaves that touch it, blit the
+/// grain, hand the rows to `sink`.
+fn bands(
+    mut up: Upsampler,
+    leaves: &[Leaf],
+    ctx: &Ctx,
+    pool: &mut Pool,
+    sink: &mut dyn Sink,
+) -> Result<(), Error> {
+    let (w, h) = (ctx.width as usize, ctx.height as usize);
+    let nb = h.div_ceil(BAND);
+    // Each band's leaves, in paint order.
+    let mut per: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    for (i, l) in leaves.iter().enumerate() {
+        match l {
+            Leaf::Draw { rows, .. } => {
+                let (b0, b1) = (rows.0 as usize / BAND, (rows.1 as usize - 1) / BAND);
+                for b in &mut per[b0..=b1.min(nb - 1)] {
+                    b.push(i);
+                }
+            }
+            Leaf::Grain { .. } => per.iter_mut().for_each(|b| b.push(i)),
+        }
+    }
+    let stride = w * 4;
+    let mut buf = pool.bytes(stride * (BAND + 2 * MAX_LEAF_ROWS as usize + 16).min(h))?;
+    for (bi, list) in per.iter().enumerate() {
+        let (y0, y1) = (bi * BAND, ((bi + 1) * BAND).min(h));
+        // The band's pixmap holds every row its leaves can touch, so none is cut at its edges.
+        let (mut e0, mut e1) = (y0 as i64, y1 as i64);
+        for &i in list {
+            if let Leaf::Draw { rows, .. } = &leaves[i] {
+                e0 = e0.min(rows.0);
+                e1 = e1.max(rows.1);
+            }
+        }
+        let rows = (e1 - e0) as usize;
+        if buf.len() < rows * stride {
+            buf.resize(rows * stride, 0);
+        }
+        let data = &mut buf[..rows * stride];
+        {
+            let _p = profile::span(Stage::Upsample);
+            for y in y0..y1 {
+                let at = (y - e0 as usize) * stride;
+                up.row(y, &mut data[at..at + stride]);
+            }
+        }
+        let pm = ts::PixmapMut::from_bytes(data, ctx.width, rows as u32).ok_or(Error::Size)?;
+        let mut t = Target {
+            pm,
+            ox: 0,
+            oy: e0 as i32,
+            scale: 1,
+        };
+        for &i in list {
+            match &leaves[i] {
+                Leaf::Draw { op, user, .. } => {
+                    let local = t.local(*user);
+                    match op {
+                        Op::Fill { shape, paint, opts } => {
+                            draw::fill(&mut t.pm, shape, paint, opts, local)
+                        }
+                        Op::Stroke {
+                            shape,
+                            paint,
+                            style,
+                            opts,
+                        } => draw::stroke(&mut t.pm, shape, paint, style, opts, local),
+                        _ => {}
+                    }
+                }
+                Leaf::Grain { opts, user } => effects::grain_rows(
+                    opts,
+                    &mut t,
+                    *user,
+                    ctx,
+                    pool,
+                    Some((y0 as i64, y1 as i64)),
+                )?,
+            }
+        }
+        for y in y0..y1 {
+            let at = (y - e0 as usize) * stride;
+            sink.row(y, &buf[at..at + stride]);
+        }
+    }
+    pool.give(buf);
+    Ok(())
+}
+
+/// The final pass's upsampling (see the module docs), one output row at a time, top to bottom.
+/// The sharpened cell rows it needs are made once each and kept in two small rings.
+pub(crate) struct Upsampler<'a> {
+    cells: &'a [u8],
+    gw: usize,
+    gh: usize,
+    ox: i64,
+    oy: i64,
+    width: usize,
+    /// Cell rows sharpened along x, by row index modulo 3.
+    hx: [(usize, Vec<F4>); 3],
+    /// Cell rows sharpened along both axes, by row index modulo 2.
+    hs: [(usize, Vec<F4>); 2],
+    /// The current output row interpolated along y, per cell.
+    v: Vec<F4>,
+}
+
+impl<'a> Upsampler<'a> {
+    /// Over `cells`' grid (premultiplied RGBA8, `gw` x `gh`) for `ctx`'s canvas.
+    pub(crate) fn new(cells: &'a [u8], g: &Cells, ctx: &Ctx) -> Upsampler<'a> {
+        Self::with(cells, g, ctx.width as usize)
+    }
+
+    fn with(cells: &'a [u8], g: &Cells, width: usize) -> Upsampler<'a> {
+        let row = || (usize::MAX, vec![F4::splat(0.0); g.gw]);
+        Upsampler {
+            cells,
+            gw: g.gw,
+            gh: g.gh,
+            ox: i64::from(g.ox),
+            oy: i64::from(g.oy),
+            width,
+            hx: [row(), row(), row()],
+            hs: [row(), row()],
+            v: vec![F4::splat(0.0); g.gw],
+        }
+    }
+
+    /// Cell row `j` sharpened along x into ring slot `j % 3`.
+    fn sharpen_x(&mut self, j: usize) {
+        let slot = &mut self.hx[j % 3];
+        if slot.0 == j {
+            return;
+        }
+        slot.0 = j;
+        let row = &self.cells[j * self.gw * 4..(j + 1) * self.gw * 4];
+        let px = row.as_chunks::<4>().0;
+        let (c0, a) = (F4::splat(1.0 + 2.0 * SHARPEN), F4::splat(SHARPEN));
+        let n = self.gw;
+        for (i, o) in slot.1.iter_mut().enumerate() {
+            let c = F4::from_u8(&px[i]);
+            let l = F4::from_u8(&px[i.saturating_sub(1)]);
+            let r = F4::from_u8(&px[(i + 1).min(n - 1)]);
+            *o = c.mul(c0).sub(l.add(r).mul(a));
+        }
+    }
+
+    /// Cell row `j` sharpened along both axes into ring slot `j % 2`.
+    fn sharpen(&mut self, j: usize) {
+        if self.hs[j % 2].0 == j {
+            return;
+        }
+        let (up, down) = (j.saturating_sub(1), (j + 1).min(self.gh - 1));
+        for k in [up, j, down] {
+            self.sharpen_x(k);
+        }
+        let (c0, a) = (F4::splat(1.0 + 2.0 * SHARPEN), F4::splat(SHARPEN));
+        let (u, c, d) = (&self.hx[up % 3].1, &self.hx[j % 3].1, &self.hx[down % 3].1);
+        let slot = &mut self.hs[j % 2];
+        slot.0 = j;
+        for (i, o) in slot.1.iter_mut().enumerate() {
+            *o = c[i].mul(c0).sub(u[i].add(d[i]).mul(a));
+        }
+    }
+
+    /// Output row `y` (device) into `out` (`width` premultiplied RGBA8 pixels).
+    pub(crate) fn row(&mut self, y: usize, out: &mut [u8]) {
+        // The pixel centre sits a quarter cell from the nearer cell centre: weights (3, 1) / 4.
+        let (ka, kb, wa, wb) = pair(y as i64 - self.oy);
+        self.sharpen(ka);
+        self.sharpen(kb);
+        let (a, b) = (&self.hs[ka % 2].1, &self.hs[kb % 2].1);
+        let (wa, wb) = (F4::splat(wa), F4::splat(wb));
+        for ((o, &p), &q) in self.v.iter_mut().zip(a).zip(b) {
+            *o = p.mul(wa).add(q.mul(wb));
+        }
+        let (q1, q3) = (F4::splat(0.25), F4::splat(0.75));
+        let v = &self.v;
+        let d0 = -self.ox;
+        let px = |x: usize| -> F4 {
+            let d = d0 + x as i64;
+            let k = (d >> 1) as usize;
+            if d & 1 == 0 {
+                v[k - 1].mul(q1).add(v[k].mul(q3))
+            } else {
+                v[k].mul(q3).add(v[k + 1].mul(q1))
+            }
+        };
+        let out = &mut out[..self.width * 4];
+        let (o16, rest) = out.as_chunks_mut::<16>();
+        for (i, o) in o16.iter_mut().enumerate() {
+            let x = i * 4;
+            *o = F4::pack4([px(x), px(x + 1), px(x + 2), px(x + 3)]);
+        }
+        let done = o16.len() * 4;
+        for (i, o) in rest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let p = F4::pack4([px(done + i); 4]);
+            o.copy_from_slice(&p[..4]);
+        }
+    }
+}
+
+/// For the pixel `d` device pixels past the grid's origin along an axis: the two cells around
+/// its centre and their weights.
+fn pair(d: i64) -> (usize, usize, f32, f32) {
+    let k = (d >> 1) as usize;
+    if d & 1 == 0 {
+        (k - 1, k, 0.25, 0.75)
+    } else {
+        (k, k + 1, 0.75, 0.25)
+    }
+}
+
+/// The layer box for a group drawn on `tgt`: `b` itself on a full-resolution target; on a cell
+/// grid, `b` grown to whole cells, and to the whole target when it holds the canvas (a layer
+/// that holds the canvas holds the grid's margin cells too).
+pub(crate) fn layer_box(tgt: &Target, b: Bounds, ctx: &Ctx) -> Bounds {
+    if tgt.scale == 1 {
+        return b;
+    }
+    let (w, h) = (i64::from(ctx.width), i64::from(ctx.height));
+    let b = if b.x0 <= 0 && b.y0 <= 0 && b.x1 >= w && b.y1 >= h {
+        let e = extent(tgt);
+        Bounds {
+            x0: b.x0.min(e.x0),
+            y0: b.y0.min(e.y0),
+            x1: b.x1.max(e.x1),
+            y1: b.y1.max(e.y1),
+        }
+    } else {
+        b
+    };
+    tgt.cells(b)
+}
+
+/// The device box a target covers.
+fn extent(tgt: &Target) -> Bounds {
+    let s = i64::from(tgt.scale);
+    let (x0, y0) = (i64::from(tgt.ox), i64::from(tgt.oy));
+    Bounds {
+        x0,
+        y0,
+        x1: x0 + i64::from(tgt.pm.width()) * s,
+        y1: y0 + i64::from(tgt.pm.height()) * s,
+    }
+}
+
+/// On a cell grid, a square-cornered rect that covers the canvas, grown to cover the grid's
+/// margin cells too (see the module docs); `None` for any other shape or target.
+pub(crate) fn grow_fill(
+    shape: &Shape,
+    opts_transform: Option<&crate::cmd::Matrix>,
+    user: ts::Transform,
+    tgt: &Target,
+    ctx: &Ctx,
+) -> Option<Shape> {
+    if tgt.scale == 1 {
+        return None;
+    }
+    let t = match opts_transform {
+        Some(m) => user.pre_concat(draw::transform(m)),
+        None => user,
+    };
+    let d = covering_rect(shape, t, ctx)?;
+    let e = extent(tgt);
+    let (x0, y0) = (d.left().min(e.x0 as f32), d.top().min(e.y0 as f32));
+    let (x1, y1) = (d.right().max(e.x1 as f32), d.bottom().max(e.y1 as f32));
+    // Back to the shape's space (an axis-aligned transform).
+    let inv = t.invert()?;
+    let mut p = [ts::Point::from_xy(x0, y0), ts::Point::from_xy(x1, y1)];
+    inv.map_points(&mut p);
+    let (ux0, ux1) = (p[0].x.min(p[1].x), p[0].x.max(p[1].x));
+    let (uy0, uy1) = (p[0].y.min(p[1].y), p[0].y.max(p[1].y));
+    Some(Shape::Rect {
+        x: ux0,
+        y: uy0,
+        w: ux1 - ux0,
+        h: uy1 - uy0,
+        rx: 0.0,
+    })
+}
+
+/// The device rect of `shape` under `t` when it is a square-cornered rect, `t` keeps it
+/// axis-aligned, and it covers the canvas.
+fn covering_rect(shape: &Shape, t: ts::Transform, ctx: &Ctx) -> Option<ts::Rect> {
+    let Shape::Rect { x, y, w, h, rx } = *shape else {
+        return None;
+    };
+    if rx != 0.0 || t.kx != 0.0 || t.ky != 0.0 || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let d = ts::Rect::from_xywh(x, y, w, h)?.transform(t)?;
+    let covers = d.left() <= 0.0
+        && d.top() <= 0.0
+        && d.right() >= ctx.width as f32
+        && d.bottom() >= ctx.height as f32;
+    covers.then_some(d)
+}
+
+/// Whether `op` can be composited on the cell grid within the bar (see the module docs).
+pub(crate) fn smooth(op: &Op, user: ts::Transform, ctx: &Ctx) -> bool {
+    match op {
+        Op::Fill { shape, paint, opts } => {
+            let t = match &opts.transform {
+                Some(m) => user.pre_concat(draw::transform(m)),
+                None => user,
+            };
+            let opacity = draw::unit(opts.opacity);
+            if opacity == 0.0 {
+                return true;
+            }
+            let covers = covering_rect(shape, t, ctx).is_some();
+            match paint {
+                Paint::Solid(_) => covers,
+                Paint::Linear { .. } | Paint::Radial { .. } => {
+                    gentle(paint, t, opacity) && (covers || fades_inside(shape, paint))
+                }
+            }
+        }
+        Op::Stroke { .. } | Op::Grain(_) | Op::External { .. } => false,
+        Op::Group {
+            opts,
+            mask,
+            children,
+        } => {
+            if draw::unit(opts.opacity) == 0.0 {
+                return true;
+            }
+            let inner = child_transform(opts, user);
+            let mask_ok = mask
+                .as_deref()
+                .is_none_or(|m| m.iter().all(|o| smooth(o, user, ctx)));
+            if layer::has_effects(opts) {
+                // On Fast's own grid; the children are drawn there, whatever they are.
+                return mask_ok
+                    && fast::coarse(opts, children)
+                    && group_uncut(opts, children, user, ctx);
+            }
+            let holds = opts.region.is_none_or(|r| {
+                region_bounds(r, user).is_none_or(|b| {
+                    b.x0 <= 0
+                        && b.y0 <= 0
+                        && b.x1 >= i64::from(ctx.width)
+                        && b.y1 >= i64::from(ctx.height)
+                })
+            });
+            mask_ok && holds && children.iter().all(|o| smooth(o, inner, ctx))
+        }
+        Op::NoiseLayers { opts, shape } => {
+            if draw::unit(opts.opacity) == 0.0 || opts.layers.is_empty() || shape.is_empty() {
+                return true;
+            }
+            // In linearRGB the 8-bit conversion of dark colours makes steps a pixel wide.
+            if opts.color_space != ColorSpace::Srgb {
+                return false;
+            }
+            let all_grid = opts
+                .layers
+                .iter()
+                .all(|l| l.blur >= crate::blur::MIN_SIGMA && fast::step(l.blur) > 1);
+            let Some(b) =
+                region_bounds(opts.region, user).and_then(|b| b.intersect(layer_limit(ctx)))
+            else {
+                return true;
+            };
+            let blur = opts.layers.iter().map(|l| l.blur).fold(0.0f32, f32::max);
+            all_grid
+                && !fast::too_narrow(opts, b)
+                && region_holds(opts.region, shape, blur, user, ctx)
+        }
+    }
+}
+
+/// A blurred group's region cuts nothing the grid cannot place. Fast cuts strips at full
+/// resolution where the region's edge cuts the content itself (`fast::cut_strips`): so either no
+/// region (the layer holds its content plus the blur's reach), a blur so wide that Fast makes no
+/// strips (`fast::STRIP_MAX_SIGMA`), or, per side, the content stops a grid cell short of the
+/// region's edge or the edge is three sigma past the canvas. (The blur's own falloff at the edge
+/// is on Fast's grid already.) A strip that is made anyway sends the frame back to today's.
+fn group_uncut(opts: &GroupOpts, children: &[Op], user: ts::Transform, ctx: &Ctx) -> bool {
+    match opts.region {
+        None => true,
+        Some(_) if opts.blur >= fast::STRIP_MAX_SIGMA => true,
+        Some(r) => {
+            let Some(b) = region_bounds(r, user) else {
+                return true;
+            };
+            let Some(c) = tight_bounds(children, user, ctx) else {
+                return true;
+            };
+            let gap = fast::step(opts.blur) as f32;
+            let past = 3.0 * opts.blur;
+            let (w, h) = (ctx.width as f32, ctx.height as f32);
+            (b.x0 as f32 <= -past || c.left() >= b.x0 as f32 + gap)
+                && (b.y0 as f32 <= -past || c.top() >= b.y0 as f32 + gap)
+                && (b.x1 as f32 >= w + past || c.right() <= b.x1 as f32 - gap)
+                && (b.y1 as f32 >= h + past || c.bottom() <= b.y1 as f32 - gap)
+        }
+    }
+}
+
+/// Whether a noise region leaves no hard edge on the canvas. Per side, one of:
+///
+/// - everything `content` draws, grown by three sigma, stays inside it (nothing is cut);
+/// - the region edge is the canvas edge (Seedwall clamps its gas region to the canvas): resvg's
+///   falloff there is placed per cell through Fast's edge profile (`fast::normalise_edges`), and
+///   the cut itself is off the canvas;
+/// - the region edge is past the canvas edge by the blur's whole reach, so neither the cut nor
+///   its falloff reaches the canvas.
+///
+/// A region edge just past the canvas edge is none of these: a crop of a scene whose region cuts
+/// content inside the full canvas would put the gas on the grid while the full scene keeps it at
+/// full resolution, and the two would not line up (the crop test measured 2 levels).
+fn region_holds(r: Region, content: &[Op], blur: f32, user: ts::Transform, ctx: &Ctx) -> bool {
+    let Some(b) = region_bounds(r, user) else {
+        return true; // draws nothing
+    };
+    let (w, h) = (i64::from(ctx.width), i64::from(ctx.height));
+    let reach = 3.0 * blur;
+    let past = i64::from(layer::effect_margin(&GroupOpts {
+        blur,
+        ..GroupOpts::default()
+    }));
+    let Some(c) = tight_bounds(content, user, ctx) else {
+        return true;
+    };
+    let lo = |e: i64| e == 0 || e <= -past;
+    let hi = |e: i64, n: i64| e == n || e >= n + past;
+    (lo(b.x0) || c.left() - reach >= b.x0 as f32)
+        && (lo(b.y0) || c.top() - reach >= b.y0 as f32)
+        && (hi(b.x1, w) || c.right() + reach <= b.x1 as f32)
+        && (hi(b.y1, h) || c.bottom() + reach <= b.y1 as f32)
+}
+
+/// Like `render::content_bounds`, but an ellipse fill is bounded by the circle of its largest
+/// radius around its transformed centre (control points overshoot a rotated ellipse by about
+/// 14%, which wrongly cut nebula gas regions in round 2).
+fn tight_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Option<ts::Rect> {
+    let mut acc: Option<ts::Rect> = None;
+    for op in ops {
+        let r = match op {
+            Op::Fill {
+                shape: Shape::Ellipse { cx, cy, rx, ry },
+                opts,
+                ..
+            } => {
+                let t = match &opts.transform {
+                    Some(m) => user.pre_concat(draw::transform(m)),
+                    None => user,
+                };
+                let mut p = [ts::Point::from_xy(*cx, *cy)];
+                t.map_points(&mut p);
+                let r = rx.abs().max(ry.abs()) * stretch(t).1;
+                ts::Rect::from_ltrb(p[0].x - r, p[0].y - r, p[0].x + r, p[0].y + r)
+            }
+            other => content_bounds(std::slice::from_ref(other), user, ctx),
+        };
+        if let Some(r) = r {
+            acc = Some(match acc {
+                Some(a) => a.join(&r).unwrap_or(a),
+                None => r,
+            });
+        }
+    }
+    acc
+}
+
+/// The smallest and largest stretch (singular values) of `t`'s linear part.
+fn stretch(t: ts::Transform) -> (f32, f32) {
+    let (a, b, c, d) = (t.sx, t.ky, t.kx, t.sy);
+    let ss = a * a + b * b + c * c + d * d;
+    let det = (a * d - b * c).abs();
+    let root = (ss * ss - 4.0 * det * det).max(0.0).sqrt();
+    (
+        ((ss - root) / 2.0).max(0.0).sqrt(),
+        ((ss + root) / 2.0).max(0.0).sqrt(),
+    )
+}
+
+/// Whether a gradient paint bends gently enough for the cell grid (see [`GRADIENT_LEVELS`]):
+/// pad spread, a radial gradient centred on its focus, and at every stop (and at a radial
+/// gradient's centre, where the slope turns around) a change of slope of at most
+/// `8 GRADIENT_LEVELS / STEP` levels per device pixel.
+fn gentle(paint: &Paint, t: ts::Transform, opacity: f32) -> bool {
+    let (stops, spread, pt, radial) = match paint {
+        Paint::Linear {
+            x1,
+            y1,
+            x2,
+            y2,
+            spread,
+            transform,
+            stops,
+        } => {
+            let len = (x2 - x1).hypot(y2 - y1);
+            (stops, *spread, (transform, len), false)
+        }
+        Paint::Radial {
+            cx,
+            cy,
+            r,
+            fx,
+            fy,
+            spread,
+            transform,
+            stops,
+        } => {
+            if fx != cx || fy != cy {
+                return false;
+            }
+            (stops, *spread, (transform, *r), true)
+        }
+        Paint::Solid(_) => return true,
+    };
+    if spread != Spread::Pad || stops.is_empty() {
+        return spread == Spread::Pad;
+    }
+    // Device pixels per gradient unit: the smallest stretch of the paint's full transform.
+    let full = match pt.0 {
+        Some(m) => t.pre_concat(draw::transform(m)),
+        None => t,
+    };
+    let px = pt.1 * stretch(full).0;
+    if !(px.is_finite() && px > 0.0) {
+        return false;
+    }
+    let level = |s: &crate::cmd::Stop| {
+        let a = draw::unit(s.color[3]) * opacity;
+        [
+            draw::unit(s.color[0]) * a * 255.0,
+            draw::unit(s.color[1]) * a * 255.0,
+            draw::unit(s.color[2]) * a * 255.0,
+            a * 255.0,
+        ]
+    };
+    // Per segment between stops, the slope per channel in levels per pixel.
+    let mut slopes: Vec<[f32; 4]> = vec![[0.0; 4]];
+    let mut prev = (draw::unit(stops[0].offset), level(&stops[0]));
+    for s in &stops[1..] {
+        let t1 = draw::unit(s.offset).max(prev.0);
+        let c1 = level(s);
+        let dt = (t1 - prev.0) * px;
+        if dt <= 0.0 {
+            if c1.iter().zip(&prev.1).any(|(x, y)| (x - y).abs() > 0.5) {
+                return false; // a hard step
+            }
+        } else {
+            slopes.push(std::array::from_fn(|k| (c1[k] - prev.1[k]) / dt));
+        }
+        prev = (t1, c1);
+    }
+    slopes.push([0.0; 4]);
+    let mut kink = slopes
+        .windows(2)
+        .map(|w| {
+            (0..4)
+                .map(|k| (w[1][k] - w[0][k]).abs())
+                .fold(0.0f32, f32::max)
+        })
+        .fold(0.0f32, f32::max);
+    if radial && draw::unit(stops[0].offset) == 0.0 {
+        // At the centre the slope turns around: twice the first segment's.
+        let s0 = slopes.get(1).copied().unwrap_or([0.0; 4]);
+        kink = kink.max(s0.iter().map(|v| 2.0 * v.abs()).fold(0.0f32, f32::max));
+    }
+    kink * STEP as f32 / 8.0 <= GRADIENT_LEVELS
+}
+
+/// Whether a radial paint is transparent all along `shape`'s edge (an ellipse): its last stop
+/// is transparent and every edge point lies at or past that stop. Then the shape's edge does
+/// not show, and the fill is as smooth as its gradient.
+fn fades_inside(shape: &Shape, paint: &Paint) -> bool {
+    let (
+        Shape::Ellipse { cx, cy, rx, ry },
+        Paint::Radial {
+            cx: gx,
+            cy: gy,
+            r,
+            transform,
+            stops,
+            ..
+        },
+    ) = (shape, paint)
+    else {
+        return false;
+    };
+    let Some(last) = stops.last() else {
+        return true;
+    };
+    if last.color[3] > 0.0 || *r <= 0.0 {
+        return false;
+    }
+    let to_grad = match transform {
+        Some(m) => match draw::transform(m).invert() {
+            Some(i) => i,
+            None => return false,
+        },
+        None => ts::Transform::identity(),
+    };
+    let reach = draw::unit(last.offset) * r;
+    const N: usize = 64;
+    (0..N).all(|i| {
+        let a = i as f32 / N as f32 * std::f32::consts::TAU;
+        let mut p = [ts::Point::from_xy(cx + rx * a.cos(), cy + ry * a.sin())];
+        to_grad.map_points(&mut p);
+        (p[0].x - gx).hypot(p[0].y - gy) >= reach * (1.0 - 1e-3)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The final pass by the book, in f64: clamp-extend, sharpen each axis, bilinear at the
+    /// quarter phases, round half to even.
+    fn reference(cells: &[u8], g: &Cells, w: usize, h: usize) -> Vec<u8> {
+        let (gw, gh) = (g.gw, g.gh);
+        let at = |i: i64, j: i64, c: usize| {
+            let i = i.clamp(0, gw as i64 - 1) as usize;
+            let j = j.clamp(0, gh as i64 - 1) as usize;
+            f64::from(cells[(j * gw + i) * 4 + c])
+        };
+        let a = f64::from(SHARPEN);
+        let sx = |i: i64, j: i64, c: usize| {
+            (1.0 + 2.0 * a) * at(i, j, c) - a * (at(i - 1, j, c) + at(i + 1, j, c))
+        };
+        let s = |i: i64, j: i64, c: usize| {
+            let j0 = (j - 1).max(0);
+            let j2 = (j + 1).min(gh as i64 - 1);
+            (1.0 + 2.0 * a) * sx(i, j, c) - a * (sx(i, j0, c) + sx(i, j2, c))
+        };
+        let mut out = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let (ja, jb, wa, wb) = pair(y as i64 - i64::from(g.oy));
+            for x in 0..w {
+                let (ia, ib, va, vb) = pair(x as i64 - i64::from(g.ox));
+                for c in 0..4 {
+                    let col = |i: usize| {
+                        f64::from(wa) * s(i as i64, ja as i64, c)
+                            + f64::from(wb) * s(i as i64, jb as i64, c)
+                    };
+                    let v = f64::from(va) * col(ia) + f64::from(vb) * col(ib);
+                    out[(y * w + x) * 4 + c] = v.round_ties_even().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    fn noise(n: usize, seed: u32) -> Vec<u8> {
+        let mut s = seed | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                (s >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// The final pass against the by-the-book reference: random cells (the worst case for the
+    /// sharpen's overshoot and the saturation) and a smooth field, at both phases of the grid.
+    #[test]
+    fn final_pass_matches_the_scalar_reference() {
+        for (w, h, anchor) in [
+            (37usize, 23usize, (0.0, 0.0)),
+            (64, 41, (-7.0, 3.0)),
+            (5, 3, (1.0, 1.0)),
+        ] {
+            let ctx = Ctx::new(Quality::Fast, &[], w as u32, h as u32, anchor);
+            let g = Cells::new(&ctx);
+            assert!(
+                g.ox <= -2 && g.oy <= -2 && g.ox >= -3 && g.oy >= -3,
+                "{g:?}"
+            );
+            for cells in [
+                noise(g.gw * g.gh * 4, 7 + w as u32),
+                (0..g.gw * g.gh * 4)
+                    .map(|k| ((k / 4 % g.gw) * 3 + (k / 4 / g.gw) * 2 + k % 4 * 40) as u8)
+                    .collect(),
+            ] {
+                let want = reference(&cells, &g, w, h);
+                let mut up = Upsampler::with(&cells, &g, w);
+                let mut got = vec![0u8; w * h * 4];
+                for (y, row) in got.chunks_exact_mut(w * 4).enumerate() {
+                    up.row(y, row);
+                }
+                let off = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                let max = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                assert!(
+                    max <= 1 && off * 1000 <= got.len(),
+                    "{w}x{h}: {off} off, max {max}"
+                );
+            }
+        }
+    }
+
+    /// A constant grid comes back as the same constant, and a ramp of whole cells comes back
+    /// as the ramp at every pixel away from the margin.
+    #[test]
+    fn final_pass_keeps_constants_and_ramps() {
+        let ctx = Ctx::new(Quality::Fast, &[], 40, 30, (0.0, 0.0));
+        let g = Cells::new(&ctx);
+        let flat: Vec<u8> = [10u8, 200, 77, 255].repeat(g.gw * g.gh);
+        let mut up = Upsampler::with(&flat, &g, 40);
+        let mut row = vec![0u8; 160];
+        for y in 0..30 {
+            up.row(y, &mut row);
+            assert!(row.chunks(4).all(|p| p == [10, 200, 77, 255]), "row {y}");
+        }
+        // 8 levels per cell in x: 4 per pixel, with pixel centres at a quarter cell.
+        let ramp: Vec<u8> = (0..g.gw * g.gh)
+            .flat_map(|k| [(8 * (k % g.gw)) as u8, 0, 0, 255])
+            .collect();
+        let mut up = Upsampler::with(&ramp, &g, 40);
+        up.row(10, &mut row);
+        for x in 2..38 {
+            // Pixel x's centre is at grid coordinate (x + 0.5 - ox) / 2 - 0.5 cells.
+            let gx = (x as f64 + 0.5 - f64::from(g.ox)) / 2.0 - 0.5;
+            assert_eq!(f64::from(row[x * 4]), (8.0 * gx).round_ties_even(), "x {x}");
+        }
+    }
+}

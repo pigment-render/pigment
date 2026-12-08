@@ -1,5 +1,9 @@
 //! Four f32 lanes: NEON on aarch64, simd128 on wasm32 (when built with +simd128), scalar otherwise.
 //! LLVM did not vectorise the `[f32; 4]` loops in the noise kernel on its own, so this is explicit.
+//!
+//! `from_u8` and `pack4` move RGBA8 pixels in and out (one pixel per `F4`): `pack4` rounds to
+//! nearest, ties to even (`f32::round_ties_even`), and saturates to 0..255, the same on every
+//! target.
 
 #[cfg(target_arch = "aarch64")]
 mod imp {
@@ -36,6 +40,24 @@ mod imp {
             let mut o = [0f32; 4];
             unsafe { vst1q_f32(o.as_mut_ptr(), self.0) };
             o
+        }
+        #[inline(always)]
+        pub fn from_u8(p: &[u8; 4]) -> Self {
+            F4::load(&p.map(f32::from))
+        }
+        #[inline(always)]
+        pub fn pack4(v: [F4; 4]) -> [u8; 16] {
+            unsafe {
+                let a = vqmovn_s32(vcvtnq_s32_f32(v[0].0));
+                let b = vqmovn_s32(vcvtnq_s32_f32(v[1].0));
+                let c = vqmovn_s32(vcvtnq_s32_f32(v[2].0));
+                let d = vqmovn_s32(vcvtnq_s32_f32(v[3].0));
+                let lo = vqmovun_s16(vcombine_s16(a, b));
+                let hi = vqmovun_s16(vcombine_s16(c, d));
+                let mut o = [0u8; 16];
+                vst1q_u8(o.as_mut_ptr(), vcombine_u8(lo, hi));
+                o
+            }
         }
     }
 }
@@ -76,6 +98,26 @@ mod imp {
             unsafe { v128_store(o.as_mut_ptr() as *mut v128, self.0) };
             o
         }
+        #[inline(always)]
+        pub fn from_u8(p: &[u8; 4]) -> Self {
+            let w = u32::from_le_bytes(*p);
+            let v = u32x4_splat(w);
+            // Byte k of the word into lane k, zero extended, then converted.
+            let b = i8x16_swizzle(
+                v,
+                i8x16(0, -1, -1, -1, 1, -1, -1, -1, 2, -1, -1, -1, 3, -1, -1, -1),
+            );
+            F4(f32x4_convert_i32x4(b))
+        }
+        #[inline(always)]
+        pub fn pack4(v: [F4; 4]) -> [u8; 16] {
+            let r = |x: F4| i32x4_trunc_sat_f32x4(f32x4_nearest(x.0));
+            let ab = i16x8_narrow_i32x4(r(v[0]), r(v[1]));
+            let cd = i16x8_narrow_i32x4(r(v[2]), r(v[3]));
+            let mut o = [0u8; 16];
+            unsafe { v128_store(o.as_mut_ptr() as *mut v128, u8x16_narrow_i16x8(ab, cd)) };
+            o
+        }
     }
 }
 
@@ -114,6 +156,20 @@ mod imp {
         #[inline(always)]
         pub fn to_array(self) -> [f32; 4] {
             self.0
+        }
+        #[inline(always)]
+        pub fn from_u8(p: &[u8; 4]) -> Self {
+            F4(p.map(f32::from))
+        }
+        #[inline(always)]
+        pub fn pack4(v: [F4; 4]) -> [u8; 16] {
+            let mut o = [0u8; 16];
+            for (k, x) in v.iter().enumerate() {
+                for (c, &f) in x.0.iter().enumerate() {
+                    o[k * 4 + c] = f.round_ties_even().clamp(0.0, 255.0) as u8;
+                }
+            }
+            o
         }
     }
 }

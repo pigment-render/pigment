@@ -47,6 +47,7 @@ use crate::render::{
     Bounds, Ctx, Error, Quality, Target, composite, draw_ops, fallback_box, layer_limit,
     region_bounds,
 };
+use crate::simd::F4;
 use crate::turb::{ExactParams, ExactTurbulence};
 
 /// Draw a noise layers op onto `tgt`.
@@ -87,6 +88,11 @@ pub(crate) fn noise_layers(
     };
     // Too big for the budget: cut to the canvas plus the blur's reach, as groups are.
     let b = if !pool.fits(need(b)) {
+        if tgt.scale > 1 {
+            // Cut to the budget: can differ from resvg at the cut, not for a cell grid.
+            ctx.bail.set(true);
+            return Ok(());
+        }
         let reach = i64::from(layer::effect_margin(&crate::cmd::GroupOpts {
             blur: max_blur,
             ..Default::default()
@@ -101,6 +107,10 @@ pub(crate) fn noise_layers(
     let (sx, sy) = user.get_scale();
     if sx.abs() <= f32::EPSILON || sy.abs() <= f32::EPSILON {
         // resvg: a degenerate scale gives a transparent turbulence image, so nothing shows.
+        return Ok(());
+    }
+    if tgt.scale > 1 && quality != Quality::Fast {
+        ctx.bail.set(true);
         return Ok(());
     }
     match quality {
@@ -162,6 +172,7 @@ pub(crate) fn exact_layers(
             pm: src.as_mut(),
             ox: b.x0 as i32,
             oy: b.y0 as i32,
+            scale: 1,
         };
         draw_ops(shape, &mut st, user, ctx, pool)?;
     }
@@ -281,24 +292,55 @@ pub(crate) fn grain(
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<(), Error> {
-    let _p = profile::span(Stage::Grain);
-    let opacity = draw::unit(opts.opacity);
+    grain_rows(opts, tgt, user, ctx, pool, None)
+}
+
+/// The grain tile's pixel size and the pattern transform (tile pixels to device), or `None` when
+/// the grain draws nothing.
+fn grain_geometry(opts: &GrainOpts, user: ts::Transform) -> Option<(u32, u32, ts::Transform)> {
     let positive = |v: f32| v > 0.0;
-    if opacity == 0.0 || !positive(opts.tile_w) || !positive(opts.tile_h) {
-        return Ok(());
+    if draw::unit(opts.opacity) == 0.0 || !positive(opts.tile_w) || !positive(opts.tile_h) {
+        return None;
     }
     let (sx, sy) = user.get_scale();
     // resvg's pattern pixmap: the tile at the user transform's scale, rounded to whole pixels.
     let tw = (opts.tile_w * sx).round();
     let th = (opts.tile_h * sy).round();
     if !(tw >= 1.0 && th >= 1.0 && tw <= 1e5 && th <= 1e5) {
-        return Ok(());
+        return None;
     }
-    let (tw, th) = (tw as u32, th as u32);
+    let (psx, psy) = (tw / opts.tile_w, th / opts.tile_h);
+    Some((tw as u32, th as u32, user.pre_scale(1.0 / psx, 1.0 / psy)))
+}
+
+/// Whether the grain draws nothing or is a plain blit of its tile on whole device pixels
+/// ([`blit_tile`]), so it can be applied to any rows on their own (`crate::coarse`'s bands).
+pub(crate) fn grain_blits(opts: &GrainOpts, user: ts::Transform) -> bool {
+    grain_geometry(opts, user).is_none_or(|(_, _, t)| whole_pixels(t))
+}
+
+/// An unscaled, unrotated transform that moves by whole pixels.
+fn whole_pixels(t: ts::Transform) -> bool {
+    let whole = |v: f32| v == v.trunc() && v.abs() < 1e7;
+    t.sx == 1.0 && t.sy == 1.0 && t.kx == 0.0 && t.ky == 0.0 && whole(t.tx) && whole(t.ty)
+}
+
+/// [`grain`] over device rows `rows` only (all of the target's when `None`).
+pub(crate) fn grain_rows(
+    opts: &GrainOpts,
+    tgt: &mut Target,
+    user: ts::Transform,
+    ctx: &Ctx,
+    pool: &mut Pool,
+    rows: Option<(i64, i64)>,
+) -> Result<(), Error> {
+    let _p = profile::span(Stage::Grain);
+    let opacity = draw::unit(opts.opacity);
+    let Some((tw, th, pattern)) = grain_geometry(opts, user) else {
+        return Ok(());
+    };
     let tile = grain_tile(opts, tw, th, pool)?;
-    let (psx, psy) = (tw as f32 / opts.tile_w, th as f32 / opts.tile_h);
-    let pattern = user.pre_scale(1.0 / psx, 1.0 / psy);
-    if blit_tile(&tile, pattern, opacity, tgt, ctx) {
+    if blit_tile(&tile, pattern, opacity, tgt, ctx, rows) {
         return Ok(());
     }
     let paint = ts::Paint {
@@ -326,17 +368,18 @@ pub(crate) fn grain(
 /// The grain fill without tiny-skia's pipeline when the pattern lands on whole pixels unscaled
 /// (the usual case): tiny-skia then samples the tile's nearest pixel and blends in f32 (its
 /// high precision pipeline), which this does the same way, per pixel, an order of magnitude
-/// faster. Returns false (nothing drawn) for any other transform.
+/// faster. Only device rows `rows` when given. Returns false (nothing drawn) for any other
+/// transform.
 fn blit_tile(
     tile: &ts::Pixmap,
     pattern: ts::Transform,
     opacity: f32,
     tgt: &mut Target,
     ctx: &Ctx,
+    rows: Option<(i64, i64)>,
 ) -> bool {
     let t = pattern.post_translate(-tgt.ox as f32, -tgt.oy as f32);
-    let whole = |v: f32| v == v.trunc() && v.abs() < 1e7;
-    if !(t.sx == 1.0 && t.sy == 1.0 && t.kx == 0.0 && t.ky == 0.0 && whole(t.tx) && whole(t.ty)) {
+    if !whole_pixels(t) {
         return false;
     }
     let (tx, ty) = (t.tx as i64, t.ty as i64);
@@ -344,49 +387,79 @@ fn blit_tile(
     let (pw, ph) = (i64::from(tgt.pm.width()), i64::from(tgt.pm.height()));
     // The canvas, in the target's pixels.
     let x0 = (-i64::from(tgt.ox)).max(0);
-    let y0 = (-i64::from(tgt.oy)).max(0);
+    let mut y0 = (-i64::from(tgt.oy)).max(0);
     let x1 = (i64::from(ctx.width) - i64::from(tgt.ox)).min(pw);
-    let y1 = (i64::from(ctx.height) - i64::from(tgt.oy)).min(ph);
+    let mut y1 = (i64::from(ctx.height) - i64::from(tgt.oy)).min(ph);
+    if let Some((r0, r1)) = rows {
+        y0 = y0.max(r0 - i64::from(tgt.oy));
+        y1 = y1.min(r1 - i64::from(tgt.oy));
+    }
     if x0 >= x1 || y0 >= y1 {
         return true;
     }
-    const FACTOR: f32 = 1.0 / 255.0;
     let src = tile.data();
     let stride = pw as usize * 4;
+    let tstride = tw as usize * 4;
     let data = tgt.pm.data_mut();
     for y in y0..y1 {
         let sy = (y - ty).rem_euclid(th) as usize;
-        let srow = &src[sy * tw as usize * 4..(sy + 1) * tw as usize * 4];
-        let drow = &mut data[y as usize * stride..(y as usize + 1) * stride];
+        let srow = &src[sy * tstride..(sy + 1) * tstride];
+        let drow =
+            &mut data[y as usize * stride + x0 as usize * 4..y as usize * stride + x1 as usize * 4];
+        // Runs of the row that do not wrap around the tile.
         let mut sx = (x0 - tx).rem_euclid(tw) as usize;
-        for px in drow[x0 as usize * 4..x1 as usize * 4]
-            .as_chunks_mut::<4>()
-            .0
-        {
-            let sp = &srow[sx * 4..sx * 4 + 4];
-            sx += 1;
-            if sx == tw as usize {
-                sx = 0;
-            }
-            if sp[3] == 0 && sp[0] == 0 && sp[1] == 0 && sp[2] == 0 {
-                continue;
-            }
-            let mut s = [0f32; 4];
-            for k in 0..4 {
-                s[k] = f32::from(sp[k]) * FACTOR;
-                if opacity != 1.0 {
-                    s[k] *= opacity;
-                }
-            }
-            let ia = 1.0 - s[3];
-            for k in 0..4 {
-                let d = f32::from(px[k]) * FACTOR;
-                let v = d * ia + s[k];
-                px[k] = (v.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
-            }
+        let mut rest = drow;
+        while !rest.is_empty() {
+            let n = (rest.len() / 4).min(tw as usize - sx);
+            let (run, tail) = rest.split_at_mut(n * 4);
+            blend_grain(run, &srow[sx * 4..(sx + n) * 4], opacity);
+            rest = tail;
+            sx = 0;
         }
     }
     true
+}
+
+/// `dst` (premultiplied RGBA) with the tile pixels `src` drawn over it source-over, as
+/// tiny-skia's high precision pipeline does: in f32, `d / 255 * (1 - sa) + s / 255`, back to
+/// 8 bits rounding to nearest even. Four pixels at a time in SIMD, the same arithmetic in the
+/// same order as one at a time (no fused multiply-add), so the bytes are the same.
+fn blend_grain(dst: &mut [u8], src: &[u8], opacity: f32) {
+    const FACTOR: f32 = 1.0 / 255.0;
+    let f = F4::splat(FACTOR);
+    let k255 = F4::splat(255.0);
+    let op = F4::splat(opacity);
+    let one = |d: &[u8; 4], sp: &[u8; 4]| -> F4 {
+        let mut s = F4::from_u8(sp).mul(f);
+        let mut sa = f32::from(sp[3]) * FACTOR;
+        if opacity != 1.0 {
+            s = s.mul(op);
+            sa *= opacity;
+        }
+        let ia = F4::splat(1.0 - sa);
+        F4::from_u8(d).mul(f).mul(ia).add(s).mul(k255)
+    };
+    let (d16, d_rest) = dst.as_chunks_mut::<16>();
+    let (s16, s_rest) = src.as_chunks::<16>();
+    for (d, sp) in d16.iter_mut().zip(s16) {
+        let dp = d.as_chunks::<4>().0;
+        let tp = sp.as_chunks::<4>().0;
+        *d = F4::pack4([
+            one(&dp[0], &tp[0]),
+            one(&dp[1], &tp[1]),
+            one(&dp[2], &tp[2]),
+            one(&dp[3], &tp[3]),
+        ]);
+    }
+    for (d, sp) in d_rest
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(s_rest.as_chunks::<4>().0)
+    {
+        let p = F4::pack4([one(d, sp); 4]);
+        d.copy_from_slice(&p[..4]);
+    }
 }
 
 /// Tiles up to this many pixels are cached across renders.

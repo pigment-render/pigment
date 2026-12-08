@@ -35,6 +35,8 @@ pub enum Stage {
     Composite,
     /// The grain tile and its fill.
     Grain,
+    /// Fast's coarse frame: the final pass's upsampling of the cell grid.
+    Upsample,
     /// PNG encoding: row packing, headers, the output buffer.
     Encode,
     /// PNG encoding: the zlib stream's Adler-32 ("speed").
@@ -44,7 +46,7 @@ pub enum Stage {
 }
 
 /// Number of stages.
-pub const COUNT: usize = 14;
+pub const COUNT: usize = 15;
 
 /// Each stage's label, indexed by `Stage as usize`.
 pub const NAMES: [&str; COUNT] = [
@@ -59,6 +61,7 @@ pub const NAMES: [&str; COUNT] = [
     "blur",
     "composite",
     "grain",
+    "upsample",
     "encode",
     "adler32",
     "crc32",

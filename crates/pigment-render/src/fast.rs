@@ -42,6 +42,7 @@ use crate::draw;
 use crate::layer::{self, Pool};
 use crate::profile::{self, Stage};
 use crate::render::{Bounds, Ctx, Error, Target, draw_ops};
+use crate::simd::F4;
 use crate::turb::{ExactParams, ExactTurbulence, Turbulence};
 
 /// Drawing pixels per cell side when content is drawn straight into a grid.
@@ -137,15 +138,15 @@ impl Tap {
     }
 }
 
-/// Catmull-Rom taps for device pixels `lo..hi` over `n` cell centres (cell `i` centred at
+/// Catmull-Rom taps at device positions `centres` over `n` cell centres (cell `i` centred at
 /// `origin + (i + 0.5) s`); cells past the ends repeat the end cell. A cubic, not bilinear: the
 /// grid is about one blur deviation per cell, where a straight line between cells is visibly
 /// off on blurred edges.
-fn taps(origin: f64, s: usize, n: usize, lo: i64, hi: i64) -> Vec<Tap> {
+fn taps(origin: f64, s: usize, n: usize, centres: impl Iterator<Item = f64>) -> Vec<Tap> {
     let last = n as i64 - 1;
-    (lo..hi)
-        .map(|p| {
-            let g = (p as f64 + 0.5 - origin) / s as f64 - 0.5;
+    centres
+        .map(|c| {
+            let g = (c - origin) / s as f64 - 0.5;
             let i = g.floor();
             let t = (g - i) as f32;
             let i = i as i64;
@@ -253,6 +254,7 @@ fn grid_planes(
                 pm: pm.as_mut(),
                 ox: 0,
                 oy: 0,
+                scale: 1,
             };
             draw_ops(ops, &mut tgt, t, ctx, pool)?;
         }
@@ -289,6 +291,7 @@ fn grid_planes(
             pm: pm.as_mut(),
             ox: b.x0 as i32,
             oy: b.y0 as i32,
+            scale: 1,
         };
         draw_ops(ops, &mut tgt, user, ctx, pool)?;
         if linear {
@@ -683,7 +686,14 @@ pub(crate) fn group_layer(
         merge_onto(tgt, &layers, b, false, opacity);
         return Ok(None);
     }
-    let mut pm = pool.pixmap(b.width(), b.height())?;
+    if tgt.scale > 1 && !strips.is_empty() {
+        // Cut strips are full-resolution detail: not for a cell grid.
+        ctx.bail.set(true);
+        return Ok(None);
+    }
+    // On a cell grid the layer is whole cells of it (the caller composites it over the same box).
+    let lb = crate::coarse::layer_box(tgt, b, ctx);
+    let mut pm = tgt.layer(lb, pool)?;
     {
         let layers = [Layer {
             grid: g,
@@ -693,8 +703,9 @@ pub(crate) fn group_layer(
         }];
         let mut lt = Target {
             pm: pm.as_mut(),
-            ox: b.x0 as i32,
-            oy: b.y0 as i32,
+            ox: lb.x0 as i32,
+            oy: lb.y0 as i32,
+            scale: tgt.scale,
         };
         // Into a transparent layer, so the merge's source-over is a plain write; flat layers keep
         // their colour through the colour space round trip, so only general ones convert.
@@ -778,7 +789,7 @@ const SPECK_LEVELS: f32 = 32.0;
 /// cells shrink against the falloff), and strips would cost a lot (they are about 6 sigma
 /// wide): a hard edge cut by a region measured 92.6 to 96.4% within 2 for sigma 16 to 28,
 /// 99.1% at 30 and 99.3% at 40 without strips; with strips 99.5% or more from sigma 6.
-const STRIP_MAX_SIGMA: f32 = 40.0;
+pub(crate) const STRIP_MAX_SIGMA: f32 = 40.0;
 
 /// Alpha in an edge cell above which the box edge counts as cutting content.
 const CUT_ALPHA: f32 = 1.0 / 255.0;
@@ -803,6 +814,7 @@ fn exact_strip(
             pm: e.as_mut(),
             ox: ext.x0 as i32,
             oy: ext.y0 as i32,
+            scale: 1,
         };
         draw_ops(children, &mut et, user, ctx, pool)?;
     }
@@ -866,26 +878,83 @@ struct Edge {
 }
 
 /// Upsample `layers` (Catmull-Rom), merge them source-over in order, convert to sRGB when `linear`,
-/// and composite the result with `opacity` onto `tgt` over the device box `b`.
+/// and composite the result with `opacity` onto `tgt` over the device box `b`. On a cell grid
+/// (`tgt.scale` above 1) each cell takes the value at its centre, and the cells one past `b`
+/// are written too (from the layers' extended edges), so the final upsampling near the box edge
+/// does not lean on cells the layer never reached (see `crate::coarse`).
 fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opacity: f32) {
     let _p = profile::span(Stage::Composite);
     let (tw, th) = (i64::from(tgt.pm.width()), i64::from(tgt.pm.height()));
     let (ox, oy) = (i64::from(tgt.ox), i64::from(tgt.oy));
-    let x_lo = b.x0.max(ox);
-    let x_hi = b.x1.min(ox + tw);
-    let y_lo = b.y0.max(oy);
-    let y_hi = b.y1.min(oy + th);
+    let k = i64::from(tgt.scale);
+    // The target pixels to write, as indices into the target.
+    let span = |lo: i64, hi: i64, o: i64, n: i64| {
+        if k == 1 {
+            ((lo - o).max(0), (hi - o).min(n))
+        } else {
+            (
+                (lo - k - o).div_euclid(k).max(0),
+                (hi + k - o + k - 1).div_euclid(k).min(n),
+            )
+        }
+    };
+    let (x_lo, x_hi) = span(b.x0, b.x1, ox, tw);
+    let (y_lo, y_hi) = span(b.y0, b.y1, oy, th);
     if x_lo >= x_hi || y_lo >= y_hi {
         return;
     }
     let nx = (x_hi - x_lo) as usize;
+    // The device position of target pixel `i`'s centre along an axis from `o`.
+    let centre = move |o: i64, i: i64| (o + i * k) as f64 + 0.5 * k as f64;
     let tx: Vec<Vec<Tap>> = layers
         .iter()
-        .map(|l| taps(l.grid.x0, l.grid.s, l.grid.gw, x_lo, x_hi))
+        .map(|l| {
+            let c = (x_lo..x_hi).map(|i| centre(ox, i));
+            taps(l.grid.x0, l.grid.s, l.grid.gw, c)
+        })
         .collect();
     let ty: Vec<Vec<Tap>> = layers
         .iter()
-        .map(|l| taps(l.grid.y0, l.grid.s, l.grid.gh, y_lo, y_hi))
+        .map(|l| {
+            let c = (y_lo..y_hi).map(|j| centre(oy, j));
+            taps(l.grid.y0, l.grid.s, l.grid.gh, c)
+        })
+        .collect();
+    // Per layer whose taps along x are all the identity on consecutive cells (its grid is the
+    // target's, as for a step-2 layer on the coarse frame's cells): the offset from target
+    // column to cell.
+    let shift: Vec<Option<usize>> = tx
+        .iter()
+        .map(|t| {
+            let off = t.first()?.i[1] as usize;
+            t.iter()
+                .enumerate()
+                .all(|(x, t)| t.w == IDENTITY && t.i[1] as usize == x + off)
+                .then_some(off)
+        })
+        .collect();
+    // Per layer with an edge: its profile per target column and row (the mean over a cell's
+    // pixels, the end values past the box).
+    let profile = |p: &[f32], p0: i64, o: i64, lo: i64, hi: i64| -> Vec<f32> {
+        let n = p.len() as i64;
+        (lo..hi)
+            .map(|i| {
+                let d0 = o + i * k - p0;
+                let sum: f32 = (d0..d0 + k).map(|d| p[d.clamp(0, n - 1) as usize]).sum();
+                sum / k as f32
+            })
+            .collect()
+    };
+    let edges: Vec<Option<(Vec<f32>, Vec<f32>)>> = layers
+        .iter()
+        .map(|l| {
+            l.edge.as_ref().map(|e| {
+                (
+                    profile(&e.x, e.x0, ox, x_lo, x_hi),
+                    profile(&e.y, e.y0, oy, y_lo, y_hi),
+                )
+            })
+        })
         .collect();
     // Per layer and plane, the current output row interpolated from the grid rows.
     let mut rows: Vec<Vec<Vec<f32>>> = layers
@@ -899,7 +968,7 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
         .map(|l| vec![vec![0f32; nx]; l.planes.len()])
         .collect();
     let colors: Vec<[f32; 3]> = layers.iter().map(|l| l.color.unwrap_or([0.0; 3])).collect();
-    let mut acc: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0f32; nx]);
+    let mut acc = vec![[0f32; 4]; nx];
     let stride = tw as usize * 4;
     let data = tgt.pm.data_mut();
     for (yy, y) in (y_lo..y_hi).enumerate() {
@@ -909,6 +978,11 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
             let gw = l.grid.gw;
             for (row, p) in rows[li].iter_mut().zip(&l.planes) {
                 let r = t.i.map(|j| &p[j as usize * gw..][..gw]);
+                if t.w == IDENTITY {
+                    // A cell centre on the target's centre: the sum below is exactly this row.
+                    row.copy_from_slice(r[1]);
+                    continue;
+                }
                 for (x, o) in row.iter_mut().enumerate() {
                     *o = r[0][x] * t.w[0] + r[1][x] * t.w[1] + r[2][x] * t.w[2] + r[3][x] * t.w[3];
                 }
@@ -933,13 +1007,18 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 x_min = x_min.min(s0);
                 x_max = x_max.max(s1);
                 for (u, r) in up[li].iter_mut().zip(&rows[li]) {
+                    if let Some(off) = shift[li] {
+                        // Identity taps on consecutive cells: a copy, exactly what `apply` gives.
+                        u[s0..s1].copy_from_slice(&r[s0 + off..s1 + off]);
+                        continue;
+                    }
                     for (o, t) in u[s0..s1].iter_mut().zip(&tx[li][s0..s1]) {
                         *o = t.apply(r);
                     }
                 }
-                if let Some(e) = &l.edge {
-                    let fy = e.y[(y - e.y0) as usize];
-                    let ex = &e.x[(x_lo + s0 as i64 - e.x0) as usize..][..s1 - s0];
+                if let Some((ex, ey)) = &edges[li] {
+                    let fy = ey[yy];
+                    let ex = &ex[s0..s1];
                     for u in up[li].iter_mut() {
                         for (o, &fx) in u[s0..s1].iter_mut().zip(ex) {
                             *o *= fx * fy;
@@ -952,9 +1031,7 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
             continue;
         }
         // Merge source-over, layer by layer over the row (premultiplied).
-        for a in acc.iter_mut() {
-            a[x_min..x_max].fill(0.0);
-        }
+        acc[x_min..x_max].fill([0.0; 4]);
         for (li, l) in layers.iter().enumerate() {
             let (s0, s1) = span[li];
             if s0 >= s1 {
@@ -962,43 +1039,39 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
             }
             let u = &up[li];
             let ua = &u[u.len() - 1][s0..s1];
-            let [ar, ag, ab, aa] = &mut acc;
-            let (ar, ag, ab, aa) = (
-                &mut ar[s0..s1],
-                &mut ag[s0..s1],
-                &mut ab[s0..s1],
-                &mut aa[s0..s1],
-            );
+            let acc = &mut acc[s0..s1];
             if l.color.is_some() {
-                let k = colors[li];
-                for i in 0..ua.len() {
-                    let a = ua[i].clamp(0.0, 1.0);
+                // Four channels at once: the same products and sums as one at a time.
+                let c = colors[li];
+                let k = F4::load(&[c[0], c[1], c[2], 1.0]);
+                for (o, &ua) in acc.iter_mut().zip(ua) {
+                    let a = ua.clamp(0.0, 1.0);
                     let ia = 1.0 - a;
-                    ar[i] = k[0] * a + ar[i] * ia;
-                    ag[i] = k[1] * a + ag[i] * ia;
-                    ab[i] = k[2] * a + ab[i] * ia;
-                    aa[i] = a + aa[i] * ia;
+                    *o = k
+                        .mul(F4::splat(a))
+                        .add(F4::load(o).mul(F4::splat(ia)))
+                        .to_array();
                 }
             } else {
                 let (ur, ug, ub) = (&u[0][s0..s1], &u[1][s0..s1], &u[2][s0..s1]);
-                for i in 0..ua.len() {
+                for (i, o) in acc.iter_mut().enumerate() {
                     let a = ua[i].clamp(0.0, 1.0);
                     let ia = 1.0 - a;
-                    ar[i] = ur[i].clamp(0.0, a) + ar[i] * ia;
-                    ag[i] = ug[i].clamp(0.0, a) + ag[i] * ia;
-                    ab[i] = ub[i].clamp(0.0, a) + ab[i] * ia;
-                    aa[i] = a + aa[i] * ia;
+                    o[0] = ur[i].clamp(0.0, a) + o[0] * ia;
+                    o[1] = ug[i].clamp(0.0, a) + o[1] * ia;
+                    o[2] = ub[i].clamp(0.0, a) + o[2] * ia;
+                    o[3] = a + o[3] * ia;
                 }
             }
         }
-        let line_start = (y - oy) as usize * stride + (x_lo - ox) as usize * 4;
+        let line_start = y as usize * stride + x_lo as usize * 4;
         let line = &mut data[line_start..line_start + nx * 4];
         for (x, px) in line.as_chunks_mut::<4>().0[x_min..x_max]
             .iter_mut()
             .enumerate()
             .map(|(i, p)| (i + x_min, p))
         {
-            let acc = [acc[0][x], acc[1][x], acc[2][x], acc[3][x]];
+            let acc = acc[x];
             let mut a = acc[3];
             if a <= 0.0 {
                 continue;
@@ -1028,6 +1101,9 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
         }
     }
 }
+
+/// Catmull-Rom's weights at a cell centre.
+const IDENTITY: [f32; 4] = [0.0, 1.0, 0.0, 0.0];
 
 /// `v` (0..1) truncated to 8 bits, as resvg stores it.
 fn trunc8(v: f32) -> f32 {
@@ -1339,6 +1415,11 @@ pub(crate) fn noise_layers(
     // Layers blurred by less than 2 (resvg's recursive blur, whose response a grid blur does not
     // copy) or not at all are drawn as Exact draws them.
     let exact_idx: Vec<usize> = (0..steps.len()).filter(|&i| steps[i] == 1).collect();
+    if tgt.scale > 1 && !exact_idx.is_empty() {
+        // Full-resolution layers: not for a cell grid (`coarse::smooth` keeps them off it).
+        ctx.bail.set(true);
+        return Ok(());
+    }
     let mut exact: Vec<(usize, Grid, Vec<Vec<f32>>)> = Vec::new();
     if !exact_idx.is_empty() {
         let g1 = Grid::covering(b, 1, ctx.anchor);
