@@ -8,6 +8,12 @@
 //! Turbo case below holding noise layers is pinned to round 5's output instead, marked so; the
 //! Exact hashes are still the commits' own. Every re-pinned case measured moved closer to Exact
 //! (nebula 1080p Fast 52.61 to 53.85 dB, 99.118% to 99.769% within 2).
+//!
+//! Task 11 round 6 evaluates the noise grid's turbulence row by row as a polynomial
+//! (`Turbulence::row_sums`), the same function as before to f32 rounding (within 3e-7 of
+//! `sum_at`). That moves a handful of noise values across an 8-bit rounding: of the cases here
+//! only the nebula at 3840x2160 in Fast changes, 17 of its 8,294,400 pixels by one level in one
+//! channel, and it is pinned to round 6's output, marked so.
 
 #[allow(dead_code)]
 mod cases {
@@ -76,7 +82,7 @@ const HEAD_8A21B19: &[(&str, u64)] = &[
     ("clear exact", 0xa186f4fb7092eafc),
     ("clear view 12.5,7.25 fast", 0x337ce6f541eeed63), // round 5
     ("clear view 12.5,7.25 exact", 0x00474fd60e13bd8b),
-    ("nebula 3840x2160 fast", 0x84f1c9a7a672463f), // round 5
+    ("nebula 3840x2160 fast", 0x64f9d2bfceb231cc), // round 6
 ];
 
 #[test]

@@ -1203,7 +1203,8 @@ fn trunc8(v: f32) -> f32 {
 
 /// The turbulence of `src` at every cell of `g` where `alpha` shows, normalised to 0..1 per
 /// channel (resvg's 8-bit values / 255). resvg samples a pixel at its top-left corner, so a cell
-/// is sampled half a pixel up and left of its centre.
+/// is sampled half a pixel up and left of its centre. The centre samples are made row by row as
+/// a polynomial where the lattice cells are wide enough ([`poly_rows`]), else one at a time.
 fn noise_grid(
     src: &NoiseSource,
     g: &Grid,
@@ -1311,6 +1312,17 @@ fn noise_grid(
     // as well (the matrix is applied to each and averaged).
     let a_min = gain * 128.0 / SPECK_LEVELS;
     let mut fine_cells = Vec::new();
+    // One cell's centre sample `sum` (the turbulence sums).
+    macro_rules! centre_cell {
+        ($k:expr, $sum:expr) => {
+            let k = $k;
+            let l = $sum.map(value);
+            centre[k] = unit(l);
+            if q > 1 && l[3] < a_min {
+                fine_cells.push(k);
+            }
+        };
+    }
     macro_rules! centre_pass {
         ($sample:expr) => {
             for j in 0..g.gh {
@@ -1319,11 +1331,7 @@ fn noise_grid(
                     if alpha[k] <= 0.0 {
                         continue;
                     }
-                    let l = $sample(i, j).map(value);
-                    centre[k] = unit(l);
-                    if q > 1 && l[3] < a_min {
-                        fine_cells.push(k);
-                    }
+                    centre_cell!(k, $sample(i, j));
                 }
             }
         };
@@ -1339,6 +1347,29 @@ fn noise_grid(
             )
             .map(|v| v as f32)
         });
+    } else if poly_rows(src, g.s, user) {
+        // Row by row as a polynomial (`Turbulence::row_sums`), over the span of the row whose
+        // cells show.
+        let mut sums = zeros::<[f32; 4]>(g.gw)?;
+        for j in 0..g.gh {
+            let row = &alpha[j * g.gw..(j + 1) * g.gw];
+            let (Some(i0), Some(i1)) = (
+                row.iter().position(|&a| a > 0.0),
+                row.iter().rposition(|&a| a > 0.0),
+            ) else {
+                continue;
+            };
+            if fractal {
+                t.row_sums::<true>(&cxa, &cya, j, i0..i1 + 1, &mut sums);
+            } else {
+                t.row_sums::<false>(&cxa, &cya, j, i0..i1 + 1, &mut sums);
+            }
+            for i in i0..=i1 {
+                if row[i] > 0.0 {
+                    centre_cell!(j * g.gw + i, sums[i]);
+                }
+            }
+        }
     } else if fractal {
         centre_pass!(|i, j| t.sum_at::<true>(&cxa, &cya, i, j));
     } else {
@@ -1366,6 +1397,29 @@ fn noise_grid(
         fine,
     })
 }
+
+/// Whether [`noise_grid`] evaluates `src` row by row as a polynomial (`Turbulence::row_sums`)
+/// on a grid of step `s` under `user`. `row_sums` pays a setup per run of samples in one lattice
+/// cell and saves per sample, so it wins when lattice cells are wide: when the lattice cells
+/// started per sample along x, averaged over the octaves (`f s / scale (2^octaves - 1) /
+/// octaves`), stay at most [`POLY_RUNS`]. The finer lattices (cells about a sample wide, as for a
+/// grain tile at base frequency near 1) keep the per-sample kernel.
+fn poly_rows(src: &NoiseSource, s: usize, user: ts::Transform) -> bool {
+    if src.octaves == 0 {
+        return false;
+    }
+    let (sx, _) = user.get_scale();
+    let octaves = f64::from(src.octaves.min(64));
+    let per_sample = f64::from(src.base_frequency[0]).abs() * s as f64 / f64::from(sx);
+    let runs = per_sample * (2f64.powf(octaves) - 1.0) / octaves;
+    runs <= POLY_RUNS
+}
+
+/// See [`poly_rows`]. Measured per sample with both kernels over a 960-sample row, one to four
+/// octaves, lattice cells 0.5 to 40 samples wide: `row_sums` breaks even at about 0.45 runs per
+/// sample and octave in WASM (cells 2.2 samples wide at one octave, 1.7 at two, 1 at four) and
+/// about 0.55 natively.
+const POLY_RUNS: f64 = 0.4;
 
 /// A noise grid: one sample per cell, and for some cells `qq` samples (see [`noise_grid`]).
 struct NoiseCells {

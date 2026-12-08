@@ -32,6 +32,9 @@ pub struct Axis {
     hi: Vec<u16>,
     r: Vec<f32>,
     s: Vec<f32>,
+    /// x only: where each run of samples in one lattice column (the same `lo` and `hi`) starts,
+    /// in order, from 0. For [`Turbulence::row_sums`].
+    starts: Vec<u32>,
 }
 
 pub struct Turbulence {
@@ -249,6 +252,7 @@ impl Turbulence {
                     hi: Vec::with_capacity(coords.len()),
                     r: Vec::with_capacity(coords.len()),
                     s: Vec::with_capacity(coords.len()),
+                    starts: Vec::new(),
                 };
                 for &c in coords {
                     let t = c * f + PERLIN_N;
@@ -264,6 +268,13 @@ impl Turbulence {
                     }
                     a.r.push(r);
                     a.s.push(r * r * (3.0 - 2.0 * r));
+                }
+                if is_x {
+                    for k in 0..a.lo.len() {
+                        if k == 0 || (a.lo[k], a.hi[k]) != (a.lo[k - 1], a.hi[k - 1]) {
+                            a.starts.push(k as u32);
+                        }
+                    }
                 }
                 a
             })
@@ -314,6 +325,82 @@ impl Turbulence {
             inv *= 0.5;
         }
         sum.to_array()
+    }
+
+    /// [`Self::sum_at`] for grid samples `range` of row `yj`, into `out[range]` (the rest of
+    /// `out` is left alone): the same function to f32 rounding (within 1e-5, checked by
+    /// `tests/turb_rows.rs`), evaluated as a piecewise polynomial along the row.
+    ///
+    /// Inside one lattice cell, with the row's `ry0` and fade `sy` fixed, the noise along x is
+    /// `n = P(rx) + sx Q(rx)`, `P` and `Q` linear in `rx` (the lerp across y of the two dot
+    /// products' lerp across x, regrouped): four coefficients per channel that stay the same over
+    /// the run of samples in that cell. They are made once per run and octave (in f64, with the
+    /// octave's weight `1 / 2^o` folded in, exact as a power of two), from the lattice hashes and
+    /// gradients `sum_at` looks up at every sample; then each sample costs three multiplies and
+    /// three adds for the four channels at once. Worth it where a lattice cell spans several
+    /// samples; where it spans about one the per-run setup costs more than it saves.
+    pub fn row_sums<const FRACTAL: bool>(
+        &self,
+        xa: &[Axis],
+        ya: &[Axis],
+        yj: usize,
+        range: std::ops::Range<usize>,
+        out: &mut [[f32; 4]],
+    ) {
+        use crate::simd::F4;
+        if range.is_empty() {
+            return;
+        }
+        out[range.clone()].fill([0.0; 4]);
+        let mut inv = 1.0f64;
+        for (xo, yo) in xa.iter().zip(ya) {
+            // Tables are built for these samples; lattice indices are < 511 < B_LEN.
+            let (by0, by1) = (yo.lo[yj] as usize, yo.hi[yj] as usize);
+            let ry0 = yo.r[yj];
+            let (ry1, ry0, sy) = (f64::from(ry0 - 1.0), f64::from(ry0), f64::from(yo.s[yj]));
+            let starts = &xo.starts;
+            // The run holding the range's first sample, and those after it.
+            let first = starts.partition_point(|&s| s as usize <= range.start) - 1;
+            for (k, &s0) in starts.iter().enumerate().skip(first) {
+                let s0 = (s0 as usize).max(range.start);
+                if s0 >= range.end {
+                    break;
+                }
+                let s1 = starts
+                    .get(k + 1)
+                    .map_or(range.end, |&e| (e as usize).min(range.end));
+                let (i, j) = (xo.lo[s0] as usize, xo.hi[s0] as usize);
+                let sel = |k: usize| self.sel[k] as usize;
+                let (b00, b10, b01, b11) = (sel(i + by0), sel(j + by0), sel(i + by1), sel(j + by1));
+                let (mut p0, mut p1, mut q0, mut q1) = ([0f32; 4], [0f32; 4], [0f32; 4], [0f32; 4]);
+                for c in 0..4 {
+                    let gx = |b: usize| f64::from(self.gx[b][c]);
+                    let gy = |b: usize| f64::from(self.gy[b][c]);
+                    let (gx00, gx10, gx01, gx11) = (gx(b00), gx(b10), gx(b01), gx(b11));
+                    let (gy00, gy10, gy01, gy11) = (gy(b00), gy(b10), gy(b01), gy(b11));
+                    // u = rx gx + ry gy at the cell's left corners, v at its right ones (rx - 1).
+                    let (d0, d1) = (gx10 - gx00, gx11 - gx01);
+                    let (e0, e1) = (
+                        ry0 * gy10 - gx10 - ry0 * gy00,
+                        ry1 * gy11 - gx11 - ry1 * gy01,
+                    );
+                    let (u0, u1) = (ry0 * gy00, ry1 * gy01);
+                    p1[c] = ((gx00 + sy * (gx01 - gx00)) * inv) as f32;
+                    p0[c] = ((u0 + sy * (u1 - u0)) * inv) as f32;
+                    q1[c] = ((d0 + sy * (d1 - d0)) * inv) as f32;
+                    q0[c] = ((e0 + sy * (e1 - e0)) * inv) as f32;
+                }
+                let (p0, p1, q0, q1) = (F4::load(&p0), F4::load(&p1), F4::load(&q0), F4::load(&q1));
+                let (r, s) = (&xo.r[s0..s1], &xo.s[s0..s1]);
+                for ((o, &rx), &sx) in out[s0..s1].iter_mut().zip(r).zip(s) {
+                    let (rx, sx) = (F4::splat(rx), F4::splat(sx));
+                    let n = p0.add(p1.mul(rx)).add(sx.mul(q0.add(q1.mul(rx))));
+                    let n = if FRACTAL { n } else { n.abs() };
+                    *o = F4::load(o).add(n).to_array();
+                }
+            }
+            inv *= 0.5;
+        }
     }
 
     /// Stitch setup and adjusted base frequency for a stitched tile, exactly as resvg does it.
