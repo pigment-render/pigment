@@ -1898,8 +1898,11 @@ fn merge_layer(blocks: &mut [[[f32; 4]; 4]], l: &RowLayer) {
                 .sub(F4::load(&loss).mul(F4::splat(255.0)))
                 .to_array()
                 .map(F4::splat);
+            // Alpha loses nothing (`trunc_loss`): its lane is `max(a - 0, 1 a, 0) + o (1 - a)`,
+            // which is `a + o (1 - a)` (for a negative zero `a` too, under the sum).
+            debug_assert_eq!(loss[3], 0.0);
             let loss = loss.map(F4::splat);
-            let over = |o: [F4; 4], a: F4, cut: [F4; 4]| {
+            let over = |o: [F4; 4], a: F4, cut: [F4; 3]| {
                 let a = a.clamp(zero, one);
                 let ia = one.sub(a);
                 let c = |i: usize| {
@@ -1909,25 +1912,27 @@ fn merge_layer(blocks: &mut [[[f32; 4]; 4]], l: &RowLayer) {
                         .max(zero)
                         .add(o[i].mul(ia))
                 };
-                [c(0), c(1), c(2), c(3)]
+                [c(0), c(1), c(2), a.add(o[3].mul(ia))]
             };
+            let rgb = [loss[0], loss[1], loss[2]];
             match edge {
                 Some((ex, fy)) => {
                     let fy = F4::splat(fy);
                     each_block(blocks, s0, s1, [l.ua, ex], |o, v| {
                         let f = v[1].mul(fy);
-                        over(o, v[0].mul(f), loss.map(|l| l.mul(f)))
+                        over(o, v[0].mul(f), rgb.map(|l| l.mul(f)))
                     })
                 }
-                None => each_block(blocks, s0, s1, [l.ua], |o, v| over(o, v[0], loss)),
+                None => each_block(blocks, s0, s1, [l.ua], |o, v| over(o, v[0], rgb)),
             }
         }
         (None, None, edge) => {
+            // Alpha's colour is 1: `1 a` is `a`.
             let over = |o: [F4; 4], a: F4| {
                 let a = a.clamp(zero, one);
                 let ia = one.sub(a);
                 let c = |i: usize| k[i].mul(a).add(o[i].mul(ia));
-                [c(0), c(1), c(2), c(3)]
+                [c(0), c(1), c(2), a.add(o[3].mul(ia))]
             };
             match edge {
                 Some((ex, fy)) => {
