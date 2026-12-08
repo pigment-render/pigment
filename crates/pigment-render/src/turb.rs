@@ -441,9 +441,11 @@ impl Turbulence {
     /// multiple of 4 values, and the tables come from [`Self::axis`], which pads them to that.
     ///
     /// A run of samples in one lattice cell covers groups of four from the one holding its first
-    /// sample; the groups it covers only in part take its value in those lanes alone.
+    /// sample; the groups it covers only in part take its value in those lanes alone. One copy
+    /// for both kinds of noise (`fractal`): turbulence's `abs` is the sign bit cleared, fractal
+    /// noise keeps every bit.
     #[allow(clippy::too_many_arguments)]
-    pub fn row_lanes<const FRACTAL: bool>(
+    pub fn row_lanes(
         &self,
         xa: &[Axis],
         ya: &[Axis],
@@ -452,8 +454,10 @@ impl Turbulence {
         chans: &[usize],
         out: &mut [Vec<f32>; 4],
         cache: &mut RowCache,
+        fractal: bool,
     ) {
         use crate::simd::lanes::{M4, V4};
+        let fold = M4::splat(if fractal { !0 } else { 0x7fff_ffff });
         if range.is_empty() || chans.is_empty() {
             return;
         }
@@ -530,7 +534,7 @@ impl Turbulence {
                     let n = |g: usize| {
                         let (rx, sx) = (V4::load(&rs[g]), V4::load(&ss[g]));
                         let n = p0.add(p1.mul(rx)).add(sx.mul(q0.add(q1.mul(rx))));
-                        if FRACTAL { n } else { n.abs() }
+                        n.keep(fold)
                     };
                     // A group the run covers in part: its lanes only.
                     let mut part = |g: usize| {
@@ -553,7 +557,7 @@ impl Turbulence {
                     for (o, (r, s)) in out[a..z].iter_mut().zip(rs[a..z].iter().zip(&ss[a..z])) {
                         let (rx, sx) = (V4::load(r), V4::load(s));
                         let n = p0.add(p1.mul(rx)).add(sx.mul(q0.add(q1.mul(rx))));
-                        let n = if FRACTAL { n } else { n.abs() };
+                        let n = n.keep(fold);
                         V4::load(o).add(n).store(o);
                     }
                 }

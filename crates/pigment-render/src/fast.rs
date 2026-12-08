@@ -49,7 +49,7 @@ use crate::layer::{self, Pool};
 use crate::profile::{self, Stage};
 use crate::render::{Bounds, Ctx, Error, Target, draw_ops};
 use crate::simd::F4;
-use crate::simd::lanes::V4;
+use crate::simd::lanes::{M4, V4};
 use crate::turb::{ExactParams, ExactTurbulence, Turbulence};
 
 /// Drawing pixels per cell side when content is drawn straight into a grid.
@@ -1791,7 +1791,8 @@ fn noise_planes(
     // levels; the shape's alpha; a flat layer's row. Padded to whole groups of four cells.
     let gw4 = g.gw.next_multiple_of(4);
     let mut v: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0.0; gw4]);
-    let mut lev3 = vec![0f32; gw4];
+    let (mut lev3, mut lev) = (vec![0f32; gw4], vec![0f32; gw4]);
+    let frac = M4::splat(if fractal { !0 } else { 0 });
     let mut sa_row = vec![0f32; gw4];
     let mut out_row = vec![0f32; gw4];
     let poly = !src.stitch && poly_rows(src, g.s, user);
@@ -1811,11 +1812,8 @@ fn noise_planes(
             continue;
         };
         if poly {
-            if fractal {
-                t.row_lanes::<true>(&cxa, &cya, j, i0..i1 + 1, &chans, &mut v, &mut cache);
-            } else {
-                t.row_lanes::<false>(&cxa, &cya, j, i0..i1 + 1, &chans, &mut v, &mut cache);
-            }
+            let range = i0..i1 + 1;
+            t.row_lanes(&cxa, &cya, j, range, &chans, &mut v, &mut cache, fractal);
         } else {
             for i in i0..=i1 {
                 if row[i] <= 0.0 {
@@ -1845,14 +1843,14 @@ fn noise_planes(
         let (g0, g1) = (i0 / 4, (i1 + 1).div_ceil(4));
         for &c in &chans {
             let vc = &mut v[c].as_chunks_mut::<4>().0[g0..g1];
-            let l3 = &mut lev3.as_chunks_mut::<4>().0[g0..g1];
-            for (x, l3) in vc.iter_mut().zip(l3) {
+            // Alpha's levels are kept, for the cells sampled `q` x `q` times.
+            let lv = if c == 3 { &mut lev3 } else { &mut lev };
+            let lv = &mut lv.as_chunks_mut::<4>().0[g0..g1];
+            for (x, lv) in vc.iter_mut().zip(lv) {
                 let s = V4::load(x).mul(v255);
-                let n = if fractal { s.add(v255).mul(half) } else { s };
+                let n = s.add(v255).mul(half).select(frac, s);
                 let l = n.clamp(v0, v255).add(half).floor();
-                if c == 3 {
-                    l.store(l3);
-                }
+                l.store(lv);
                 l.div(v255).store(x);
             }
         }

@@ -132,27 +132,16 @@ fn row_lanes_match_row_sums_bit_for_bit() {
                                     for g in got.iter_mut() {
                                         g.fill(f32::NAN);
                                     }
-                                    if fractal {
-                                        t.row_lanes::<true>(
-                                            &xa,
-                                            &ya,
-                                            j,
-                                            range.clone(),
-                                            chans,
-                                            &mut got,
-                                            cache,
-                                        );
-                                    } else {
-                                        t.row_lanes::<false>(
-                                            &xa,
-                                            &ya,
-                                            j,
-                                            range.clone(),
-                                            chans,
-                                            &mut got,
-                                            cache,
-                                        );
-                                    }
+                                    t.row_lanes(
+                                        &xa,
+                                        &ya,
+                                        j,
+                                        range.clone(),
+                                        chans,
+                                        &mut got,
+                                        cache,
+                                        fractal,
+                                    );
                                     for (c, g) in got.iter().enumerate() {
                                         for (i, v) in g.iter().enumerate() {
                                             if range.contains(&i) && chans.contains(&c) {

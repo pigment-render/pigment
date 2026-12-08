@@ -38,10 +38,6 @@ mod imp {
             unsafe { V4(vdivq_f32(self.0, o.0)) }
         }
         #[inline(always)]
-        pub fn abs(self) -> Self {
-            unsafe { V4(vabsq_f32(self.0)) }
-        }
-        #[inline(always)]
         pub fn floor(self) -> Self {
             unsafe { V4(vrndmq_f32(self.0)) }
         }
@@ -58,7 +54,8 @@ mod imp {
         pub fn gt0(self) -> M4 {
             unsafe { M4(vcgtq_f32(self.0, vdupq_n_f32(0.0))) }
         }
-        /// `self` where `m` is set, else `+0.0`.
+        /// `self` where `m` is set, else `+0.0`: the bits of `self` and `m` (so a mask of
+        /// `0x7fff_ffff` lanes is `abs`).
         #[inline(always)]
         pub fn keep(self, m: M4) -> Self {
             unsafe {
@@ -75,6 +72,11 @@ mod imp {
         }
     }
     impl M4 {
+        /// Every lane `bits`.
+        #[inline(always)]
+        pub fn splat(bits: u32) -> Self {
+            unsafe { M4(vdupq_n_u32(bits)) }
+        }
         /// Lanes `k` with `lo <= k < hi`.
         #[inline(always)]
         pub fn within(lo: i32, hi: i32) -> Self {
@@ -123,10 +125,6 @@ mod imp {
             V4(f32x4_div(self.0, o.0))
         }
         #[inline(always)]
-        pub fn abs(self) -> Self {
-            V4(f32x4_abs(self.0))
-        }
-        #[inline(always)]
         pub fn floor(self) -> Self {
             V4(f32x4_floor(self.0))
         }
@@ -141,7 +139,8 @@ mod imp {
         pub fn gt0(self) -> M4 {
             M4(f32x4_gt(self.0, f32x4_splat(0.0)))
         }
-        /// `self` where `m` is set, else `+0.0`.
+        /// `self` where `m` is set, else `+0.0`: the bits of `self` and `m` (so a mask of
+        /// `0x7fff_ffff` lanes is `abs`).
         #[inline(always)]
         pub fn keep(self, m: M4) -> Self {
             V4(v128_and(self.0, m.0))
@@ -153,6 +152,11 @@ mod imp {
         }
     }
     impl M4 {
+        /// Every lane `bits`.
+        #[inline(always)]
+        pub fn splat(bits: u32) -> Self {
+            M4(u32x4_splat(bits))
+        }
         /// Lanes `k` with `lo <= k < hi`.
         #[inline(always)]
         pub fn within(lo: i32, hi: i32) -> Self {
@@ -172,9 +176,9 @@ mod imp {
 mod imp {
     #[derive(Clone, Copy)]
     pub struct V4([f32; 4]);
-    /// A lane mask.
+    /// A lane mask (all ones or all zeros per lane).
     #[derive(Clone, Copy)]
-    pub struct M4([bool; 4]);
+    pub struct M4([u32; 4]);
     impl V4 {
         #[inline(always)]
         pub fn splat(v: f32) -> Self {
@@ -199,10 +203,6 @@ mod imp {
         #[inline(always)]
         pub fn div(self, o: Self) -> Self {
             V4(std::array::from_fn(|i| self.0[i] / o.0[i]))
-        }
-        #[inline(always)]
-        pub fn abs(self) -> Self {
-            V4(self.0.map(f32::abs))
         }
         #[inline(always)]
         pub fn floor(self) -> Self {
@@ -289,6 +289,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `keep` with the sign bit clear is `abs`, bit for bit.
+    #[test]
+    fn keep_sign_clear_is_abs() {
+        let a = [-0.0f32, -1.5, 2.0, f32::NEG_INFINITY];
+        let k = bits(V4::load(&a).keep(M4::splat(0x7fff_ffff)));
+        assert_eq!(k, a.map(|v| v.abs().to_bits()));
+        assert_eq!(bits(V4::load(&a).keep(M4::splat(!0))), a.map(f32::to_bits));
     }
 
     /// `keep` gives `+0.0` where the mask is clear; `within` and `select` pick lanes by index.
