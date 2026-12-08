@@ -173,6 +173,7 @@ pub(crate) fn exact_layers(
             ox: b.x0 as i32,
             oy: b.y0 as i32,
             scale: 1,
+            float: None,
         };
         draw_ops(shape, &mut st, user, ctx, pool)?;
     }

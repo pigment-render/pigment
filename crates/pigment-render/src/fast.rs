@@ -255,6 +255,7 @@ fn grid_planes(
                 ox: 0,
                 oy: 0,
                 scale: 1,
+                float: None,
             };
             draw_ops(ops, &mut tgt, t, ctx, pool)?;
         }
@@ -292,6 +293,7 @@ fn grid_planes(
             ox: b.x0 as i32,
             oy: b.y0 as i32,
             scale: 1,
+            float: None,
         };
         draw_ops(ops, &mut tgt, user, ctx, pool)?;
         if linear {
@@ -706,6 +708,7 @@ pub(crate) fn group_layer(
             ox: lb.x0 as i32,
             oy: lb.y0 as i32,
             scale: tgt.scale,
+            float: None,
         };
         // Into a transparent layer, so the merge's source-over is a plain write; flat layers keep
         // their colour through the colour space round trip, so only general ones convert.
@@ -815,6 +818,7 @@ fn exact_strip(
             ox: ext.x0 as i32,
             oy: ext.y0 as i32,
             scale: 1,
+            float: None,
         };
         draw_ops(children, &mut et, user, ctx, pool)?;
     }
@@ -970,6 +974,9 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
     let colors: Vec<[f32; 3]> = layers.iter().map(|l| l.color.unwrap_or([0.0; 3])).collect();
     let mut acc = vec![[0f32; 4]; nx];
     let stride = tw as usize * 4;
+    // On float cells: what the 8-bit writers left goes under this layer first.
+    tgt.flush();
+    let mut float = tgt.float.as_deref_mut();
     let data = tgt.pm.data_mut();
     for (yy, y) in (y_lo..y_hi).enumerate() {
         let (mut x_min, mut x_max) = (nx, 0);
@@ -1064,6 +1071,27 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 }
             }
         }
+        if let Some(f) = float.as_deref_mut() {
+            // The same source-over, unrounded.
+            let start = y as usize * tw as usize + x_lo as usize;
+            let line = &mut f[start..start + nx];
+            for (x, px) in line[x_min..x_max]
+                .iter_mut()
+                .enumerate()
+                .map(|(i, p)| (i + x_min, p))
+            {
+                let Some((c, a)) = merged(acc[x], linear) else {
+                    continue;
+                };
+                let a = a * opacity;
+                let ia = 1.0 - a;
+                for k in 0..3 {
+                    px[k] = c[k] * opacity + px[k] * ia;
+                }
+                px[3] = a + px[3] * ia;
+            }
+            continue;
+        }
         let line_start = y as usize * stride + x_lo as usize * 4;
         let line = &mut data[line_start..line_start + nx * 4];
         for (x, px) in line.as_chunks_mut::<4>().0[x_min..x_max]
@@ -1071,27 +1099,9 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
             .enumerate()
             .map(|(i, p)| (i + x_min, p))
         {
-            let acc = acc[x];
-            let mut a = acc[3];
-            if a <= 0.0 {
+            let Some((c, a)) = merged(acc[x], linear) else {
                 continue;
-            }
-            let mut c = [acc[0].min(a), acc[1].min(a), acc[2].min(a)];
-            if linear {
-                // resvg's 8-bit conversion of the premultiplied result (demultiply, table,
-                // multiply), whose steps show in dark colours.
-                let a8 = (a * 255.0 + 0.5).floor();
-                if a8 == 0.0 {
-                    continue;
-                }
-                let t = &layer::tables().to_srgb;
-                let af = a8 / 255.0;
-                c = c.map(|v| {
-                    let d = ((v * 255.0 + 0.5).floor() / af + 0.5).min(255.0) as usize;
-                    (f32::from(t[d]) * af + 0.5).floor() / 255.0
-                });
-                a = af;
-            }
+            };
             let a = a * opacity;
             let ia = 1.0 - a;
             for k in 0..3 {
@@ -1100,6 +1110,31 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
             px[3] = (a * 255.0 + f32::from(px[3]) * ia + 0.5) as u8;
         }
     }
+}
+
+/// A merged pixel (premultiplied, 0..1) as it is composited: colour at most alpha, and in
+/// linearRGB resvg's 8-bit conversion of the result (demultiply, table, multiply), whose steps
+/// show in dark colours. `None` when it is transparent.
+fn merged(acc: [f32; 4], linear: bool) -> Option<([f32; 3], f32)> {
+    let mut a = acc[3];
+    if a <= 0.0 {
+        return None;
+    }
+    let mut c = [acc[0].min(a), acc[1].min(a), acc[2].min(a)];
+    if linear {
+        let a8 = (a * 255.0 + 0.5).floor();
+        if a8 == 0.0 {
+            return None;
+        }
+        let t = &layer::tables().to_srgb;
+        let af = a8 / 255.0;
+        c = c.map(|v| {
+            let d = ((v * 255.0 + 0.5).floor() / af + 0.5).min(255.0) as usize;
+            (f32::from(t[d]) * af + 0.5).floor() / 255.0
+        });
+        a = af;
+    }
+    Some((c, a))
 }
 
 /// Catmull-Rom's weights at a cell centre.

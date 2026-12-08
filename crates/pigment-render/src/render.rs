@@ -232,6 +232,7 @@ pub(crate) fn draw_full(
         ox: 0,
         oy: 0,
         scale: 1,
+        float: None,
     };
     draw_ops(ops, &mut target, user, ctx, pool)?;
     Ok(pixmap.take())
@@ -280,9 +281,32 @@ pub(crate) struct Target<'p> {
     pub(crate) ox: i32,
     pub(crate) oy: i32,
     pub(crate) scale: u32,
+    /// The coarse frame's float cells (premultiplied RGBA, 0..1, one per pixel of `pm`): the
+    /// canvas proper. `pm` is then scratch for the 8-bit writers (tiny-skia fills, layer
+    /// composites), flushed onto the cells before any float write and at the end (see `flush`).
+    pub(crate) float: Option<&'p mut [[f32; 4]]>,
 }
 
 impl Target<'_> {
+    /// Composite what the 8-bit writers left in `pm` source-over onto the float cells, and clear
+    /// `pm`. Nothing to do without float cells.
+    pub(crate) fn flush(&mut self) {
+        let Some(f) = self.float.as_deref_mut() else {
+            return;
+        };
+        for (o, p) in f.iter_mut().zip(self.pm.data_mut().as_chunks_mut::<4>().0) {
+            if p[3] == 0 {
+                continue;
+            }
+            let s = p.map(|v| f32::from(v) / 255.0);
+            let ia = 1.0 - s[3];
+            for k in 0..4 {
+                o[k] = s[k] + o[k] * ia;
+            }
+            *p = [0; 4];
+        }
+    }
+
     /// `user` (user space to device) followed by the move into this pixmap.
     pub(crate) fn local(&self, user: ts::Transform) -> ts::Transform {
         let t = user.post_translate(-self.ox as f32, -self.oy as f32);
@@ -458,6 +482,7 @@ fn group(
             ox: lb.x0 as i32,
             oy: lb.y0 as i32,
             scale: tgt.scale,
+            float: None,
         };
         draw_ops(children, &mut lt, inner, ctx, pool)?;
         layer::effects(&mut pm, opts, pool)?;
@@ -470,6 +495,7 @@ fn group(
             ox: lb.x0 as i32,
             oy: lb.y0 as i32,
             scale: tgt.scale,
+            float: None,
         };
         draw_ops(mask_ops, &mut mt, user, ctx, pool)?;
         layer::mask(&mut pm, &mpm, pool)?;

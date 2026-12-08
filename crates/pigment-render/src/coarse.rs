@@ -29,7 +29,9 @@
 //! Cells are 2 x 2 device pixels with edges at even scene coordinates (the anchor rounded), so a
 //! crop computes the same cells as the full scene. The grid covers the canvas plus one cell on
 //! every side: the final pass reads one cell past the canvas edge. The prefix draws into it as a
-//! [`Target`] with scale 2 (premultiplied RGBA8, one value per cell, at the cell's centre):
+//! [`Target`] with scale 2 and float cells (premultiplied RGBA, f32, one value per cell, at the
+//! cell's centre; its 8-bit pixmap is only scratch for tiny-skia's fills and layer composites,
+//! flushed onto the float cells in order):
 //! tiny-skia fills under a halved transform, Fast's grid layers merged at cell centres
 //! (`fast::merge_onto`), group layers and masks on the same grid. A fill or layer that holds the
 //! whole canvas holds the margin cells too ([`grow_fill`], [`layer_box`]): a crop sees the scene
@@ -43,7 +45,7 @@
 //! Per output row ([`Upsampler`]): the cells sharpened by 0.115 per axis (`(1 + 2a) c - a (l +
 //! r)`, which undoes most of the softening of cell averaging plus bilinear), then bilinear with
 //! weights (3, 1) / 4 (the pixel centres sit a quarter of a cell from the nearest cell centre),
-//! rounded to 8 bits. Then, per band, the suffix ops drawn with today's code (each op wholly
+//! rounded to 8 bits: the only rounding of the cells' values. Then, per band, the suffix ops drawn with today's code (each op wholly
 //! inside the band's pixmap, so it rasterises as on the whole canvas), the grain blitted, and the
 //! rows handed to the sink: the PNG writer (`encode::SpeedPng`) or the output image.
 
@@ -76,11 +78,14 @@ pub(crate) const MAX_LEAF_ROWS: i64 = 96;
 /// The sharpen applied per axis before bilinear upsampling (round 2, research section 3.A).
 const SHARPEN: f32 = 0.115;
 
-/// The least blur (device pixels) for a blurred group on the cells. A group's content can have
-/// hard edges, so the blur alone sets how sharp its layer is. Measured by `tests/coarse_rule.rs`
-/// (bars 1 to 17 px wide, sRGB and linearRGB, with and without a background, against resvg):
-/// from 5 up the cells meet the bar wherever today's path does; at 4 one case did not.
-pub const MIN_SIGMA: f32 = 5.0;
+/// The least blur (device pixels) for a blurred group on the cells. Measured by
+/// `tests/coarse_rule.rs` on float cells (bars opaque and translucent in three colours at group
+/// opacities 0.5 to 1, a gradient with an ellipse and bars, colour matrices on the group, noise
+/// inside it, linearRGB, a soft mask over it, a blurred group nested in it; with and without a
+/// background; against resvg): at 12, 16 and 24 every case meets the bar wherever today's path
+/// does, within 3 levels of max error and 1.5 dB; at 6 to 8 some miss by a few tenths of a point
+/// within 2 levels, and masked content loses up to 1.9 dB.
+pub const MIN_SIGMA: f32 = 12.0;
 
 /// How a gradient may bend and still live on the cell grid: the largest change of slope at a
 /// stop, in 8-bit levels per pixel, times the step over 8 (the interpolation error at a kink)
@@ -94,34 +99,43 @@ pub enum Mode {
     Auto,
     /// Never: today's Fast.
     Off,
-    /// As `Every`, with the suffix always on a whole canvas.
+    /// As `Every`, with the suffix always on a whole canvas (the `measure` feature only).
+    #[cfg(feature = "measure")]
     Whole,
-    /// As `Auto`, but every blur Fast puts on a grid counts as smooth, whatever its size or
-    /// colour matrix (to measure the blur limits).
+    /// As `Auto`, but every blur Fast puts on a grid counts as smooth, whatever its size, and
+    /// noise layers go to the cells too (the `measure` feature only: to measure the limits).
+    #[cfg(feature = "measure")]
     Every,
+}
+
+impl Mode {
+    /// Whether the limits are lifted (`Every`, `Whole`).
+    fn measuring(self) -> bool {
+        #[cfg(feature = "measure")]
+        {
+            matches!(self, Mode::Every | Mode::Whole)
+        }
+        #[cfg(not(feature = "measure"))]
+        {
+            false
+        }
+    }
+
+    /// Whether the suffix always goes on a whole canvas (`Whole`).
+    fn whole(self) -> bool {
+        #[cfg(feature = "measure")]
+        {
+            self == Mode::Whole
+        }
+        #[cfg(not(feature = "measure"))]
+        {
+            false
+        }
+    }
 }
 
 thread_local! {
     static MODE: Cell<Mode> = const { Cell::new(Mode::Auto) };
-}
-
-/// How the final pass reconstructs pixels from the cells (for measurements).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Filter {
-    /// Sharpen 0.115 per axis, then bilinear (3, 1) / 4.
-    #[default]
-    SharpBilinear,
-    /// Catmull-Rom through the cell values (point samples at the cell centres).
-    CatmullRom,
-}
-
-thread_local! {
-    static FILTER: Cell<Filter> = const { Cell::new(Filter::SharpBilinear) };
-}
-
-/// Choose the final pass's filter on this thread.
-pub fn set_filter(f: Filter) {
-    FILTER.set(f);
 }
 
 /// Choose how Fast's coarse frame runs on this thread.
@@ -228,8 +242,8 @@ pub(crate) fn frame(
         let cells = Cells::new(&ctx);
         if let Some(grid) = prefix(&scene.ops[..p.prefix], &cells, user, &ctx, &mut pool)? {
             sink.begin(size.0, size.1)?;
-            let up = Upsampler::new(grid.data(), &cells, &ctx);
-            match l.filter(|_| m != Mode::Whole) {
+            let up = Upsampler::new(&grid, &cells, &ctx);
+            match l.filter(|_| !m.whole()) {
                 Some(l) => bands(up, &l, &ctx, &mut pool, sink)?,
                 None => {
                     let rest = &scene.ops[p.prefix..];
@@ -278,28 +292,33 @@ impl Cells {
     }
 }
 
-/// The prefix drawn on the cell grid, or `None` when it met content the grid cannot hold.
+/// The prefix drawn on the cell grid (float cells, premultiplied RGBA, 0..1), or `None` when it
+/// met content the grid cannot hold.
 fn prefix(
     ops: &[Op],
     cells: &Cells,
     user: ts::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
-) -> Result<Option<ts::Pixmap>, Error> {
-    let mut grid = pool.pixmap(cells.gw as u32, cells.gh as u32)?;
+) -> Result<Option<Vec<[f32; 4]>>, Error> {
+    let mut scratch = pool.pixmap(cells.gw as u32, cells.gh as u32)?;
+    let mut float = vec![[0f32; 4]; cells.gw * cells.gh];
     {
         let mut t = Target {
-            pm: grid.as_mut(),
+            pm: scratch.as_mut(),
             ox: cells.ox,
             oy: cells.oy,
             scale: STEP,
+            float: Some(&mut float),
         };
         draw_ops(ops, &mut t, user, ctx, pool)?;
+        t.flush();
     }
+    pool.give(scratch.take());
     if ctx.bail.get() {
         return Ok(None);
     }
-    Ok(Some(grid))
+    Ok(Some(float))
 }
 
 /// The final pass onto a whole canvas, then the suffix drawn on it as today.
@@ -328,6 +347,7 @@ fn whole(
         ox: 0,
         oy: 0,
         scale: 1,
+        float: None,
     };
     draw_ops(rest, &mut t, user, ctx, pool)?;
     Ok(pixmap.take())
@@ -494,6 +514,7 @@ fn bands(
             ox: 0,
             oy: e0 as i32,
             scale: 1,
+            float: None,
         };
         for &i in list {
             match &leaves[i] {
@@ -534,7 +555,8 @@ fn bands(
 /// The final pass's upsampling (see the module docs), one output row at a time, top to bottom.
 /// The sharpened cell rows it needs are made once each and kept in two small rings.
 pub(crate) struct Upsampler<'a> {
-    cells: &'a [u8],
+    /// Float cells, premultiplied RGBA, 0..1.
+    cells: &'a [[f32; 4]],
     gw: usize,
     gh: usize,
     ox: i64,
@@ -549,12 +571,12 @@ pub(crate) struct Upsampler<'a> {
 }
 
 impl<'a> Upsampler<'a> {
-    /// Over `cells`' grid (premultiplied RGBA8, `gw` x `gh`) for `ctx`'s canvas.
-    pub(crate) fn new(cells: &'a [u8], g: &Cells, ctx: &Ctx) -> Upsampler<'a> {
+    /// Over `cells`' grid (float, premultiplied RGBA, 0..1, `gw` x `gh`) for `ctx`'s canvas.
+    pub(crate) fn new(cells: &'a [[f32; 4]], g: &Cells, ctx: &Ctx) -> Upsampler<'a> {
         Self::with(cells, g, ctx.width as usize)
     }
 
-    fn with(cells: &'a [u8], g: &Cells, width: usize) -> Upsampler<'a> {
+    fn with(cells: &'a [[f32; 4]], g: &Cells, width: usize) -> Upsampler<'a> {
         let row = || (usize::MAX, vec![F4::splat(0.0); g.gw]);
         Upsampler {
             cells,
@@ -576,14 +598,13 @@ impl<'a> Upsampler<'a> {
             return;
         }
         slot.0 = j;
-        let row = &self.cells[j * self.gw * 4..(j + 1) * self.gw * 4];
-        let px = row.as_chunks::<4>().0;
+        let px = &self.cells[j * self.gw..(j + 1) * self.gw];
         let (c0, a) = (F4::splat(1.0 + 2.0 * SHARPEN), F4::splat(SHARPEN));
         let n = self.gw;
         for (i, o) in slot.1.iter_mut().enumerate() {
-            let c = F4::from_u8(&px[i]);
-            let l = F4::from_u8(&px[i.saturating_sub(1)]);
-            let r = F4::from_u8(&px[(i + 1).min(n - 1)]);
+            // In 8-bit units, as the output is packed.
+            let at = |k: usize| F4::load(&px[k]).mul(F4::splat(255.0));
+            let (c, l, r) = (at(i), at(i.saturating_sub(1)), at((i + 1).min(n - 1)));
             *o = c.mul(c0).sub(l.add(r).mul(a));
         }
     }
@@ -606,60 +627,8 @@ impl<'a> Upsampler<'a> {
         }
     }
 
-    /// Output row `y` by Catmull-Rom (cell indices clamped to the grid).
-    fn row_cubic(&mut self, y: usize, out: &mut [u8]) {
-        let (gw, gh) = (self.gw as i64, self.gh as i64);
-        let (k0, w) = cubic(y as i64 - self.oy);
-        let rows = [0, 1, 2, 3].map(|j| {
-            let r = (k0 + j).clamp(0, gh - 1) as usize;
-            self.cells[r * self.gw * 4..(r + 1) * self.gw * 4]
-                .as_chunks::<4>()
-                .0
-        });
-        let wv = w.map(F4::splat);
-        for (i, o) in self.v.iter_mut().enumerate() {
-            let mut acc = F4::from_u8(&rows[0][i]).mul(wv[0]);
-            for j in 1..4 {
-                acc = acc.add(F4::from_u8(&rows[j][i]).mul(wv[j]));
-            }
-            *o = acc;
-        }
-        let v = &self.v;
-        let w0 = cubic(0).1.map(F4::splat);
-        let w1 = cubic(1).1.map(F4::splat);
-        let px = |x: usize| -> F4 {
-            let (k, _) = cubic(x as i64 - self.ox);
-            let w = if (x as i64 - self.ox) & 1 == 0 {
-                &w0
-            } else {
-                &w1
-            };
-            let at = |j: i64| v[(k + j).clamp(0, gw - 1) as usize];
-            at(0)
-                .mul(w[0])
-                .add(at(1).mul(w[1]))
-                .add(at(2).mul(w[2]))
-                .add(at(3).mul(w[3]))
-        };
-        let out = &mut out[..self.width * 4];
-        let (o16, rest) = out.as_chunks_mut::<16>();
-        for (i, o) in o16.iter_mut().enumerate() {
-            let x = i * 4;
-            *o = F4::pack4([px(x), px(x + 1), px(x + 2), px(x + 3)]);
-        }
-        let done = o16.len() * 4;
-        for (i, o) in rest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let p = F4::pack4([px(done + i); 4]);
-            o.copy_from_slice(&p[..4]);
-        }
-        premultiplied(out);
-    }
-
     /// Output row `y` (device) into `out` (`width` premultiplied RGBA8 pixels).
     pub(crate) fn row(&mut self, y: usize, out: &mut [u8]) {
-        if FILTER.get() == Filter::CatmullRom {
-            return self.row_cubic(y, out);
-        }
         // The pixel centre sits a quarter cell from the nearer cell centre: weights (3, 1) / 4.
         let (ka, kb, wa, wb) = pair(y as i64 - self.oy);
         self.sharpen(ka);
@@ -705,19 +674,6 @@ fn premultiplied(rgba: &mut [u8]) {
         p[0] = p[0].min(a);
         p[1] = p[1].min(a);
         p[2] = p[2].min(a);
-    }
-}
-
-/// For the pixel `d` device pixels past the grid's origin along an axis: the first of the four
-/// cells Catmull-Rom reads and their weights. Cell `k` is centred at `2 k + 1`, so the pixel
-/// centre `d + 0.5` sits a quarter cell before cell `d / 2` (even `d`) or after it (odd `d`).
-fn cubic(d: i64) -> (i64, [f32; 4]) {
-    const NEAR: [f32; 4] = [-0.070_312_5, 0.867_187_5, 0.226_562_5, -0.023_437_5];
-    let k = d >> 1;
-    if d & 1 == 0 {
-        (k - 2, [NEAR[3], NEAR[2], NEAR[1], NEAR[0]])
-    } else {
-        (k - 1, NEAR)
     }
 }
 
@@ -896,23 +852,22 @@ pub(crate) fn smooth(op: &Op, user: ts::Transform, ctx: &Ctx) -> bool {
 
 /// Whether a blurred group's layer blurred by `sigma` (device pixels) is held by the cells.
 fn admits(sigma: f32) -> bool {
-    sigma
-        >= if matches!(mode(), Mode::Every | Mode::Whole) {
-            crate::blur::MIN_SIGMA
-        } else {
-            MIN_SIGMA
-        }
+    let min = if mode().measuring() {
+        crate::blur::MIN_SIGMA
+    } else {
+        MIN_SIGMA
+    };
+    sigma >= min
 }
 
-/// Whether noise layers go to the cells. Never, unless measuring (`Mode::Every`, `Mode::Whole`): over the sweep
-/// in `tests/coarse_rule.rs` (eight colour matrices, gains 2 to 20, cuts, opacities, base
-/// frequencies 0.003 to 0.04, one or two sources, one or four layers) no blur limit kept the
-/// cells within the bar wherever today's path meets it; even at blur 12 a gain 2.4 layer read
-/// 94.9% within 2 against today's 95.3%, and gain 4 (the nebula's) failed up to blur 6. A
-/// Catmull-Rom final pass ([`Filter::CatmullRom`]) measured the same, so the loss is in the cell
-/// values, not their reconstruction.
+/// Whether noise layers go to the cells: never, unless measuring. Over the sweep in
+/// `tests/coarse_rule.rs` on float cells (eight colour matrices, gains 2 to 20, cuts, opacities,
+/// base frequencies 0.003 to 0.04, one or two sources, one or four layers, blurs 2 to 24) no blur
+/// limit kept the cells within the bar wherever today's path meets it: a two-channel gain-2
+/// layer at blur 16 read 94.990% within 2 against today's 95.026%, and gain 4 (the nebula's)
+/// failed up to blur 5.
 fn noise_on_cells() -> bool {
-    matches!(mode(), Mode::Every | Mode::Whole)
+    mode().measuring()
 }
 
 /// A blurred group's region cuts nothing the grid cannot place. Fast cuts strips at full
@@ -1197,6 +1152,15 @@ mod tests {
         out
     }
 
+    /// 8-bit cells as float cells.
+    fn float(c: &[u8]) -> Vec<[f32; 4]> {
+        c.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p.map(|v| f32::from(v) / 255.0))
+            .collect()
+    }
+
     fn noise(n: usize, seed: u32) -> Vec<u8> {
         let mut s = seed | 1;
         (0..n)
@@ -1231,7 +1195,8 @@ mod tests {
                     .collect(),
             ] {
                 let want = reference(&cells, &g, w, h);
-                let mut up = Upsampler::with(&cells, &g, w);
+                let fc = float(&cells);
+                let mut up = Upsampler::with(&fc, &g, w);
                 let mut got = vec![0u8; w * h * 4];
                 for (y, row) in got.chunks_exact_mut(w * 4).enumerate() {
                     up.row(y, row);
@@ -1258,7 +1223,8 @@ mod tests {
         let ctx = Ctx::new(Quality::Fast, &[], 40, 30, (0.0, 0.0));
         let g = Cells::new(&ctx);
         let flat: Vec<u8> = [10u8, 200, 77, 255].repeat(g.gw * g.gh);
-        let mut up = Upsampler::with(&flat, &g, 40);
+        let fc = float(&flat);
+        let mut up = Upsampler::with(&fc, &g, 40);
         let mut row = vec![0u8; 160];
         for y in 0..30 {
             up.row(y, &mut row);
@@ -1268,7 +1234,8 @@ mod tests {
         let ramp: Vec<u8> = (0..g.gw * g.gh)
             .flat_map(|k| [(8 * (k % g.gw)) as u8, 0, 0, 255])
             .collect();
-        let mut up = Upsampler::with(&ramp, &g, 40);
+        let fc = float(&ramp);
+        let mut up = Upsampler::with(&fc, &g, 40);
         up.row(10, &mut row);
         for x in 2..38 {
             // Pixel x's centre is at grid coordinate (x + 0.5 - ox) / 2 - 0.5 cells.

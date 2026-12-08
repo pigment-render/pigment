@@ -446,7 +446,7 @@ fn fallback_rule() {
             Some((2, Suffix::Whole)),
         ),
         (
-            "steep noise layer blurred under coarse::MIN_SIGMA_STEEP",
+            "steep noise layer (noise layers stay off the cells)",
             Box::new(move |b| {
                 bg(b);
                 let mut g = gas(wf, hf);
@@ -672,7 +672,7 @@ fn coarse_output_on_a_transparent_canvas_is_premultiplied() {
     let cmds = build(w, h, (0.0, 0.0), |b| {
         b.group(
             GroupOpts {
-                blur: 5.0,
+                blur: 12.0,
                 color_space: ColorSpace::Srgb,
                 ..GroupOpts::default()
             },
