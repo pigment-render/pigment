@@ -2,6 +2,7 @@
 
 pub(crate) mod checksum;
 mod f4;
+pub(crate) mod fixed;
 pub(crate) mod pack;
 
 pub(crate) use f4::F4;
