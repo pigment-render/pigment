@@ -297,8 +297,8 @@ impl Turbulence {
                 }
                 // Room for whole groups of four samples: `row_lanes` reads `r` and `s` four at a
                 // time.
-                a.r.resize(coords.len() + 3, 0.0);
-                a.s.resize(coords.len() + 3, 0.0);
+                a.r.extend_from_slice(&[0.0; 3]);
+                a.s.extend_from_slice(&[0.0; 3]);
                 if is_x {
                     for k in 0..a.lo.len() {
                         if k == 0 || (a.lo[k], a.hi[k]) != (a.lo[k - 1], a.hi[k - 1]) {
@@ -544,16 +544,19 @@ impl Turbulence {
                     };
                     // Whole groups `a..z`.
                     let (a, z) = (s0.div_ceil(4), s1 / 4);
-                    if a > z {
-                        part(z);
-                        continue;
+                    let ends = if a > z {
+                        [Some(z), None]
+                    } else {
+                        [
+                            (!s0.is_multiple_of(4)).then(|| a - 1),
+                            (!s1.is_multiple_of(4)).then_some(z),
+                        ]
+                    };
+                    for g in ends.into_iter().flatten() {
+                        part(g);
                     }
-                    if !s0.is_multiple_of(4) {
-                        part(a - 1);
-                    }
-                    if !s1.is_multiple_of(4) {
-                        part(z);
-                    }
+                    // Whole groups `a..z` (none when the run is inside one group).
+                    let a = a.min(z);
                     for (o, (r, s)) in out[a..z].iter_mut().zip(rs[a..z].iter().zip(&ss[a..z])) {
                         let (rx, sx) = (V4::load(r), V4::load(s));
                         let n = p0.add(p1.mul(rx)).add(sx.mul(q0.add(q1.mul(rx))));

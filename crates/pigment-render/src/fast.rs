@@ -1741,21 +1741,21 @@ fn noise_planes(
         }
     };
     let (cxa, cya) = tables(&ucx, &ucy);
-    // Sample i, j of the positions (dx, dy) / (ux, uy) / tables (xa, ya).
-    let sample = |xa: &[crate::turb::Axis],
-                  ya: &[crate::turb::Axis],
-                  pos: (&[f64], &[f64], &[f64], &[f64]),
-                  i: usize,
-                  j: usize| {
+    // The turbulence sums at sample i, j of the positions (dx, dy) / (ux, uy) / tables
+    // (xa, ya). Called through `dyn`, so its kernels are compiled once for both callers below.
+    type Pos<'a> = (&'a [f64], &'a [f64], &'a [f64], &'a [f64]);
+    type Sums<'a> =
+        dyn Fn(&[crate::turb::Axis], &[crate::turb::Axis], Pos, usize, usize) -> [f32; 4] + 'a;
+    let sums: &Sums = &|xa, ya, pos, i, j| {
         let (dx, dy, ux, uy) = pos;
         if src.stitch {
             // resvg's stitch wrap depends on the pixel's place in the region.
             let s = te.sums(ux[i], uy[j], dx[i] - b.x0 as f64, dy[j] - b.y0 as f64, &pe);
-            s.map(|v| value(v as f32))
+            s.map(|v| v as f32)
         } else if fractal {
-            t.sum_at::<true>(xa, ya, i, j).map(value)
+            t.sum_at::<true>(xa, ya, i, j)
         } else {
-            t.sum_at::<false>(xa, ya, i, j).map(value)
+            t.sum_at::<false>(xa, ya, i, j)
         }
     };
     let qq = q * q;
@@ -1768,15 +1768,15 @@ fn noise_planes(
     // `q` times, and any whose gradients are not finite (a NaN times a 0 coefficient is NaN).
     // Every other channel reads as 0 at every cell: the matrices multiply it by 0 and so do
     // they the samples it stands for (0 or more), to the same signed zero.
-    let chans: Vec<usize> = (0..4)
-        .filter(|&c| {
-            (c == 3 && q > 1)
-                || !t.finite(c)
-                || layers
-                    .iter()
-                    .any(|l| (0..4).any(|r| l.matrix[r * 5 + c] != 0.0))
-        })
-        .collect();
+    let mut chans = Vec::with_capacity(4);
+    for c in 0..4 {
+        let read = layers
+            .iter()
+            .any(|l| (0..4).any(|r| l.matrix[r * 5 + c] != 0.0));
+        if read || (c == 3 && q > 1) || !t.finite(c) {
+            chans.push(c);
+        }
+    }
     let flat: Vec<bool> = layers.iter().map(|l| flat_matrix(&l.matrix)).collect();
     let mut planes = Vec::with_capacity(layers.len());
     for &f in &flat {
@@ -1819,20 +1819,7 @@ fn noise_planes(
                 if row[i] <= 0.0 {
                     continue;
                 }
-                let sum = if src.stitch {
-                    te.sums(
-                        ucx[i],
-                        ucy[j],
-                        cx[i] - b.x0 as f64,
-                        cy[j] - b.y0 as f64,
-                        &pe,
-                    )
-                    .map(|v| v as f32)
-                } else if fractal {
-                    t.sum_at::<true>(&cxa, &cya, i, j)
-                } else {
-                    t.sum_at::<false>(&cxa, &cya, i, j)
-                };
+                let sum = sums(&cxa, &cya, (&cx, &cy, &ucx, &ucy), i, j);
                 for &c in &chans {
                     v[c][i] = sum[c];
                 }
@@ -1887,27 +1874,14 @@ fn noise_planes(
                 }
                 p[0][base + i0..=base + i1].copy_from_slice(&out_row[i0..=i1]);
             } else {
-                let row = |v: &[f32; 4], k: usize| {
-                    trunc8(
-                        v[0] * m[k]
-                            + v[1] * m[k + 1]
-                            + v[2] * m[k + 2]
-                            + v[3] * m[k + 3]
-                            + m[k + 4],
-                    )
-                };
                 for i in i0..=i1 {
                     let sa = sa_row[i];
-                    if sa <= 0.0 {
-                        continue;
+                    if sa > 0.0 {
+                        let o = cell_matrix(m, k1, &[v[0][i], v[1][i], v[2][i], v[3][i]], sa);
+                        for (pc, o) in p.iter_mut().zip(o) {
+                            pc[base + i] = o;
+                        }
                     }
-                    let vi = [v[0][i], v[1][i], v[2][i], v[3][i]];
-                    let ca = row(&vi, 15);
-                    let a = trunc8(k1 * ca * sa);
-                    for (c, k) in [0, 5, 10].into_iter().enumerate() {
-                        p[c][base + i] = trunc8(k1 * row(&vi, k) * ca * sa).min(a);
-                    }
-                    p[3][base + i] = a;
                 }
             }
         }
@@ -1923,7 +1897,7 @@ fn noise_planes(
         let (i, j) = (k % g.gw, k / g.gw);
         for c in 0..q {
             for a in 0..q {
-                let l = sample(&qxa, &qya, (&qx, &qy, &uqx, &uqy), i * q + a, j * q + c);
+                let l = sums(&qxa, &qya, (&qx, &qy, &uqx, &uqy), i * q + a, j * q + c).map(value);
                 fine.push(unit(round_trip(l)));
             }
         }
@@ -1931,25 +1905,21 @@ fn noise_planes(
     // Cells sampled several times: the mean of the samples' results.
     for ((l, &f), p) in layers.iter().zip(&flat).zip(planes.iter_mut()) {
         let (m, k1) = (&l.matrix, l.opacity);
-        // resvg's colour matrix output (truncated to 8 bits) for one cell.
-        let row = |v: &[f32; 4], k: usize| {
-            trunc8(v[0] * m[k] + v[1] * m[k + 1] + v[2] * m[k + 2] + v[3] * m[k + 3] + m[k + 4])
-        };
         for (&k, vs) in fine_cells.iter().zip(fine.chunks_exact(qq)) {
             let sa = alpha[k];
             if f {
-                let sum: f32 = vs.iter().map(|v| trunc8(k1 * row(v, 15) * sa)).sum();
+                let ca = |v: &[f32; 4]| {
+                    trunc8(v[0] * m[15] + v[1] * m[16] + v[2] * m[17] + v[3] * m[18] + m[19])
+                };
+                let sum: f32 = vs.iter().map(|v| trunc8(k1 * ca(v) * sa)).sum();
                 p[0][k] = sum / vs.len() as f32;
                 continue;
             }
             let mut sum = [0f32; 4];
             for v in vs {
-                let ca = row(v, 15);
-                let a = trunc8(k1 * ca * sa);
-                for (c, k) in [0, 5, 10].into_iter().enumerate() {
-                    sum[c] += trunc8(k1 * row(v, k) * ca * sa).min(a);
+                for (s, o) in sum.iter_mut().zip(cell_matrix(m, k1, v, sa)) {
+                    *s += o;
                 }
-                sum[3] += a;
             }
             let inv = 1.0 / vs.len() as f32;
             for (pc, v) in p.iter_mut().zip(sum) {
@@ -1958,6 +1928,20 @@ fn noise_planes(
         }
     }
     Ok(planes)
+}
+
+/// resvg's colour matrix `m` (outputs truncated to 8 bits) on one noise sample `v`, times the
+/// layer's opacity `k1` and the shape's alpha `sa`: the colour, each at most the alpha, and the
+/// alpha (the alpha alone for a flat colour).
+#[inline(never)]
+fn cell_matrix(m: &[f32; 20], k1: f32, v: &[f32; 4], sa: f32) -> [f32; 4] {
+    let row = |k: usize| {
+        trunc8(v[0] * m[k] + v[1] * m[k + 1] + v[2] * m[k + 2] + v[3] * m[k + 3] + m[k + 4])
+    };
+    let ca = row(15);
+    let a = trunc8(k1 * ca * sa);
+    let c = |k: usize| trunc8(k1 * row(k) * ca * sa).min(a);
+    [c(0), c(5), c(10), a]
 }
 
 /// Whether a colour matrix's colour rows are constant (only alpha follows the noise).
