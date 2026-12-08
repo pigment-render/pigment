@@ -223,25 +223,36 @@ mod imp {
         }
         #[inline(always)]
         pub fn gt0(self) -> M4 {
-            M4(self.0.map(|v| v > 0.0))
+            M4(self.0.map(|v| if v > 0.0 { !0 } else { 0 }))
         }
         #[inline(always)]
         pub fn keep(self, m: M4) -> Self {
-            V4(std::array::from_fn(
-                |i| if m.0[i] { self.0[i] } else { 0.0 },
-            ))
+            V4(std::array::from_fn(|i| {
+                f32::from_bits(self.0[i].to_bits() & m.0[i])
+            }))
         }
         #[inline(always)]
         pub fn select(self, m: M4, o: Self) -> Self {
-            V4(std::array::from_fn(
-                |i| if m.0[i] { self.0[i] } else { o.0[i] },
-            ))
+            V4(std::array::from_fn(|i| {
+                let (a, b) = (self.0[i].to_bits(), o.0[i].to_bits());
+                f32::from_bits((a & m.0[i]) | (b & !m.0[i]))
+            }))
         }
     }
     impl M4 {
         #[inline(always)]
+        pub fn splat(bits: u32) -> Self {
+            M4([bits; 4])
+        }
+        #[inline(always)]
         pub fn within(lo: i32, hi: i32) -> Self {
-            M4(std::array::from_fn(|k| lo <= k as i32 && (k as i32) < hi))
+            M4(std::array::from_fn(|k| {
+                if lo <= k as i32 && (k as i32) < hi {
+                    !0
+                } else {
+                    0
+                }
+            }))
         }
     }
 }
