@@ -93,3 +93,21 @@ fn fast_and_exact_match_head_8a21b19() {
     }
     assert!(bad.is_empty(), "differ from HEAD 8a21b19: {bad:?}");
 }
+
+/// Turbo on the nebula violet at 1080p (the mode Seedwall ships for nebula), pinned to its round
+/// 4 output (HEAD cf1dbee), so a later change to Turbo's plan or cells shows up here.
+const TURBO_NEBULA_1080P: u64 = 0x5d2e760009443964;
+
+#[test]
+fn turbo_nebula_matches_round_4_and_is_deterministic() {
+    coarse::set_mode(Mode::Auto);
+    let s = pigment_render::scenes::nebula_violet(1920, 1080);
+    let a = render(&s.cmds, pigment_render::Quality::Turbo, &[]).expect("renders");
+    let b = render(&s.cmds, pigment_render::Quality::Turbo, &[]).expect("renders");
+    assert!(a == b, "two Turbo renders in one build differ");
+    let got = cases::fnv(&a.rgba);
+    assert_eq!(
+        got, TURBO_NEBULA_1080P,
+        "Turbo nebula 1080p: {got:016x}, want {TURBO_NEBULA_1080P:016x}"
+    );
+}
