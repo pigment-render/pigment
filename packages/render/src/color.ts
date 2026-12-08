@@ -8,9 +8,21 @@ export function checkColor(c: string): string {
   return c;
 }
 
+/** Colours parsed before, by string. A scene repeats a few colours over thousands of shapes. */
+const parsed = new Map<string, readonly [number, number, number]>();
+/** The most colours `parsed` keeps: past it, it starts over. */
+const PARSED_MAX = 256;
+
 /** "#rgb" / "#rrggbb" to straight RGBA channels 0..1 (channel / 255), alpha `alpha`. */
 export function parseColor(c: string, alpha: number): [number, number, number, number] {
-  checkColor(c);
-  const h = c.length === 4 ? [...c.slice(1)].map((d) => d + d).join("") : c.slice(1);
-  return [parseInt(h.slice(0, 2), 16) / 255, parseInt(h.slice(2, 4), 16) / 255, parseInt(h.slice(4, 6), 16) / 255, alpha];
+  let rgb = parsed.get(c);
+  if (rgb === undefined) {
+    // Only a valid colour gets in.
+    checkColor(c);
+    const h = c.length === 4 ? [...c.slice(1)].map((d) => d + d).join("") : c.slice(1);
+    rgb = [parseInt(h.slice(0, 2), 16) / 255, parseInt(h.slice(2, 4), 16) / 255, parseInt(h.slice(4, 6), 16) / 255];
+    if (parsed.size >= PARSED_MAX) parsed.clear();
+    parsed.set(c, rgb);
+  }
+  return [rgb[0], rgb[1], rgb[2], alpha];
 }

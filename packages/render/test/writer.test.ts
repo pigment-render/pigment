@@ -196,6 +196,27 @@ describe("PigmentCanvas", () => {
     expect(() => new PigmentCanvas(8, 8).group({ colorMatrix: [1, 2] }, () => {})).toThrow(/20/);
   });
 
+  it("a colour seen before writes the same bytes as a fresh one, and a bad colour still throws after good ones", () => {
+    const colors = ["#336699", "#abc", "#ABC", "#aabbcc", "#000", "#ffffff"];
+    // Enough distinct colours to fill any cache several times over, each used twice.
+    for (let i = 0; i < 1500; i++) colors.push(`#${(i * 2654435761 % 0xffffff).toString(16).padStart(6, "0")}`);
+    const c = new PigmentCanvas(8, 8);
+    const w = new CommandWriter(8, 8);
+    for (const round of [0, 1]) {
+      for (const [i, color] of colors.entries()) {
+        const opacity = ((i + round) % 4) / 4;
+        c.fill({ kind: "rect", x: 0, y: 0, w: 1, h: 1 }, { kind: "solid", color, opacity });
+        const h = color.length === 4 ? [...color.slice(1)].map((d) => d + d).join("") : color.slice(1);
+        const rgb = [0, 2, 4].map((k) => parseInt(h.slice(k, k + 2), 16) / 255);
+        w.fill({ kind: "rect", x: 0, y: 0, w: 1, h: 1, rx: 0 }, { kind: "solid", color: [rgb[0]!, rgb[1]!, rgb[2]!, opacity] }, 1);
+      }
+    }
+    expect(finish(c)).toEqual(w.finish());
+    for (const bad of ["#33669", "336699", "#33669g", "#ABCD", "", "#abc ", 0x336699, undefined]) {
+      expect(() => new PigmentCanvas(8, 8).fill({ kind: "rect", x: 0, y: 0, w: 1, h: 1 }, { kind: "solid", color: bad as string })).toThrow(/colour/);
+    }
+  });
+
   it("a PathBuilder callback writes the same bytes as the equivalent d string", () => {
     const a = new PigmentCanvas(32, 32);
     a.fill({ kind: "path", path: "M1 2L10 2Q12 4 10 8C8 9 4 9 2 8Z", fillRule: "evenodd" }, { kind: "solid", color: "#123" });

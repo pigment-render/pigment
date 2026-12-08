@@ -424,8 +424,17 @@ mod tests {
         let mut v = vec![
             0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 31, 33, 255, 4095, 4096, 4097,
         ];
-        // Around the fold's threshold (300 vectors of history) and the ring size (512 vectors).
-        for base in [300 * 16, 302 * 16, 512 * 16, 812 * 16, 65536] {
+        // Around the fold's threshold (300 vectors of history), 512 vectors, and the fold's
+        // segments of 4096 vectors (one and two whole segments before the last 300).
+        for base in [
+            300 * 16,
+            302 * 16,
+            512 * 16,
+            812 * 16,
+            65536,
+            (4096 + 300) * 16,
+            (8192 + 300) * 16,
+        ] {
             v.extend([base - 1, base, base + 1, base + 7, base + 15, base + 17]);
         }
         v.extend([100_003, 1 << 20, FRAME_1080P]);
