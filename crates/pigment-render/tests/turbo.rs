@@ -54,7 +54,8 @@ fn turbo_nebula_meets_the_bar() {
     }
 }
 
-/// With nothing for Turbo to add (no noise layers), Turbo draws Fast's bytes.
+/// With nothing for Turbo to add (no noise layers), Turbo plans as Fast and draws Fast's picture,
+/// within a level: since round 14 (TC) its final pass is in fixed point.
 #[test]
 fn turbo_without_noise_layers_is_fast() {
     let (w, h) = (320u32, 200u32);
@@ -97,7 +98,26 @@ fn turbo_without_noise_layers_is_fast() {
     assert_eq!(plan(&cmds, Quality::Turbo), plan(&cmds, Quality::Fast));
     let fast = render(&cmds, Quality::Fast, &[]).unwrap();
     let turbo = render(&cmds, Quality::Turbo, &[]).unwrap();
-    assert!(fast == turbo, "Turbo differs from Fast");
+    // Turbo's final pass is in fixed point (round 14 TC): every byte within a level of Fast's,
+    // and most the same.
+    let off = fast
+        .rgba
+        .iter()
+        .zip(&turbo.rgba)
+        .filter(|(a, b)| a != b)
+        .count();
+    let max = fast
+        .rgba
+        .iter()
+        .zip(&turbo.rgba)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    println!("{off} of {} bytes off, max {max}", fast.rgba.len());
+    assert!(
+        max <= 1 && off * 20 <= fast.rgba.len(),
+        "Turbo against Fast: {off} off, max {max}"
+    );
 }
 
 /// `render_png` in "speed" mode writes Turbo's rows straight into the PNG: the same bytes as
