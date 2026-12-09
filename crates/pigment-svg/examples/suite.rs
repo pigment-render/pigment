@@ -7,7 +7,8 @@
 //! Each file is rendered by resvg (the oracle, at the document's size) and by pigment-svg +
 //! Pigment (Fast), and compared over the whole image with the stage 1 fidelity bar: PSNR at
 //! least 45 dB, at least 95% of pixels within ±2, at least 99.5% within ±4, max error 16 or
-//! less. A file both readers reject counts as a pass. Prints a table by category (the first two
+//! less. A file both readers reject counts as a pass. The last column counts the files that pass
+//! when Pigment draws in Exact, to tell the reader's misses from Fast's approximations. Prints a table by category (the first two
 //! path components) and, with a second argument, writes one line per file.
 
 use std::fmt::Write as _;
@@ -61,6 +62,8 @@ struct Tally {
     error: usize,
     warned: usize,
     panics: usize,
+    /// Files that pass when Pigment draws in Exact instead of Fast.
+    exact: usize,
 }
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -109,7 +112,8 @@ fn main() {
         let got = std::panic::catch_unwind(|| {
             let c = pigment_svg::convert(&text).map_err(|e| e.to_string())?;
             let img = render(&c.commands, Quality::Fast, &[]).map_err(|e| format!("{e:?}"))?;
-            Ok::<_, String>((img.width, img.height, img.rgba, c.warnings))
+            let exact = render(&c.commands, Quality::Exact, &[]).map_err(|e| format!("{e:?}"))?;
+            Ok::<_, String>((img.width, img.height, img.rgba, c.warnings, exact.rgba))
         });
         let t = match tallies.iter_mut().find(|(c, _)| *c == cat) {
             Some((_, t)) => t,
@@ -127,17 +131,18 @@ fn main() {
             }
             (Ok(Err(_)), None) => {
                 t.pass += 1;
+                t.exact += 1;
                 ("pass", "both reject".to_string())
             }
             (Ok(Err(e)), Some(_)) => {
                 t.error += 1;
                 ("error", e)
             }
-            (Ok(Ok((_, _, _, w))), None) => {
+            (Ok(Ok((_, _, _, w, _))), None) => {
                 t.fail += 1;
                 ("fail", format!("resvg rejects; warnings: {}", w.join("; ")))
             }
-            (Ok(Ok((w, h, rgba, warnings))), Some((rw, rh, want))) => {
+            (Ok(Ok((w, h, rgba, warnings, exact))), Some((rw, rh, want))) => {
                 if !warnings.is_empty() {
                     t.warned += 1;
                 }
@@ -145,8 +150,13 @@ fn main() {
                     t.fail += 1;
                     ("fail", format!("size {w}x{h} vs {rw}x{rh}"))
                 } else {
+                    let bar = |f: (f64, f64, f64, u8)| {
+                        f.0 >= 45.0 && f.1 >= 0.95 && f.2 >= 0.995 && f.3 <= 16
+                    };
                     let f = fidelity(&rgba, &want);
-                    let ok = f.0 >= 45.0 && f.1 >= 0.95 && f.2 >= 0.995 && f.3 <= 16;
+                    let ok = bar(f);
+                    let exact_ok = bar(fidelity(&exact, &want));
+                    t.exact += usize::from(exact_ok);
                     if ok {
                         t.pass += 1;
                     } else {
@@ -155,11 +165,12 @@ fn main() {
                     (
                         if ok { "pass" } else { "fail" },
                         format!(
-                            "psnr {:.1} w2 {:.4} w4 {:.4} max {} | {}",
+                            "psnr {:.1} w2 {:.4} w4 {:.4} max {} exact {} | {}",
                             f.0,
                             f.1,
                             f.2,
                             f.3,
+                            if exact_ok { "pass" } else { "fail" },
                             warnings.join("; ")
                         ),
                     )
@@ -173,8 +184,10 @@ fn main() {
     }
     let mut scope = Tally::default();
     let mut all = Tally::default();
-    println!("| Category | In scope | Files | Pass | Fail | Error | Warned | Pass rate |");
-    println!("|---|---|---|---|---|---|---|---|");
+    println!(
+        "| Category | In scope | Files | Pass | Fail | Error | Warned | Pass rate | Exact pass |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|");
     for (cat, t) in &tallies {
         let s = IN_SCOPE.contains(&cat.as_str());
         for acc in [&mut all].into_iter().chain(s.then_some(&mut scope)) {
@@ -184,27 +197,30 @@ fn main() {
             acc.error += t.error;
             acc.warned += t.warned;
             acc.panics += t.panics;
+            acc.exact += t.exact;
         }
         println!(
-            "| {cat} | {} | {} | {} | {} | {} | {} | {:.0}% |",
+            "| {cat} | {} | {} | {} | {} | {} | {} | {:.0}% | {} |",
             if s { "yes" } else { "" },
             t.total,
             t.pass,
             t.fail,
             t.error,
             t.warned,
-            100.0 * t.pass as f64 / t.total.max(1) as f64
+            100.0 * t.pass as f64 / t.total.max(1) as f64,
+            t.exact
         );
     }
     for (name, t) in [("In scope", scope), ("All", all)] {
         println!(
-            "| **{name}** | | {} | {} | {} | {} | {} | {:.1}% |",
+            "| **{name}** | | {} | {} | {} | {} | {} | {:.1}% | {} |",
             t.total,
             t.pass,
             t.fail,
             t.error,
             t.warned,
-            100.0 * t.pass as f64 / t.total.max(1) as f64
+            100.0 * t.pass as f64 / t.total.max(1) as f64,
+            t.exact
         );
     }
     println!("panics: {}", all.panics);

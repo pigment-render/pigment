@@ -1307,7 +1307,7 @@ impl<'d, 'a> Converter<'d, 'a> {
         {
             return None;
         }
-        let source = turbulence(doc, turb)?;
+        let source = turbulence(doc, turb);
         let matrix = match matrix {
             Some(m) => self.color_matrix(m)?,
             None => IDENTITY_MATRIX,
@@ -1711,10 +1711,16 @@ impl<'d, 'a> Converter<'d, 'a> {
             // An empty filter: the element is not rendered.
             return Some(Filter::Invisible);
         }
-        if prim_bbox {
-            self.warn("unsupported filter primitiveUnits=objectBoundingBox");
-            return None;
-        }
+        // primitiveUnits=objectBoundingBox scales lengths (the blur's deviation) by the box,
+        // as usvg does; turbulence frequencies are not scaled.
+        let prim_scale = if prim_bbox {
+            match bbox {
+                Some(bb) if bb.w() > 0.0 && bb.h() > 0.0 => (bb.w(), bb.h()),
+                _ => return Some(Filter::Invisible),
+            }
+        } else {
+            (1.0, 1.0)
+        };
         for &p in &prims {
             if ["x", "y", "width", "height"]
                 .iter()
@@ -1776,7 +1782,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                             (sx, sy)
                         };
                         let (kx, ky) = ctm.scales();
-                        let (dx, dy) = (sx * kx, sy * ky);
+                        let (dx, dy) = (sx * prim_scale.0 * kx, sy * prim_scale.1 * ky);
                         if (dx - dy).abs() > 1e-3 * dx.max(dy) {
                             self.warn("unsupported anisotropic blur (averaged)");
                         }
@@ -1801,7 +1807,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             });
         }
         if names.contains(&"feTurbulence") {
-            return self.noise_filter(&prims, &names, region, &fstyle);
+            return self.noise_filter(&prims, &names, region, &fstyle, prim_scale);
         }
         let unsupported: Vec<&str> = names
             .iter()
@@ -1913,6 +1919,7 @@ impl<'d, 'a> Converter<'d, 'a> {
         names: &[&str],
         region: Rect,
         fstyle: &Style,
+        prim_scale: (f64, f64),
     ) -> Option<Filter> {
         let doc = self.doc;
         let mut sources: Vec<(Option<&str>, NoiseSource)> = Vec::new();
@@ -1948,10 +1955,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             };
             let out = match names[k] {
                 "feTurbulence" => {
-                    let Some(src) = turbulence(doc, p) else {
-                        // An error in the filter: nothing is drawn (resvg).
-                        return Some(Filter::Invisible);
-                    };
+                    let src = turbulence(doc, p);
                     sources.push((doc.attr(p, "result"), src));
                     Res::Source(sources.len() - 1)
                 }
@@ -2032,7 +2036,10 @@ impl<'d, 'a> Converter<'d, 'a> {
                         self.warn("unsupported turbulence filter graph");
                         return None;
                     }
-                    layers[l].0.blur = s.max(0.0) as f32;
+                    if prim_scale.0 != prim_scale.1 {
+                        self.warn("unsupported anisotropic blur (averaged)");
+                    }
+                    layers[l].0.blur = (s.max(0.0) * (prim_scale.0 * prim_scale.1).sqrt()) as f32;
                     Res::Layer(l)
                 }
                 "feMerge" => {
@@ -2140,6 +2147,8 @@ impl<'d, 'a> Converter<'d, 'a> {
                 if n.with_shape {
                     body(c, b, Tf::IDENTITY);
                 } else {
+                    // The filter region (SVG: in user space; resvg differs under skew or
+                    // rotation, where it filters in a scale-only space).
                     let r = n.region;
                     b.fill(
                         Shape::Rect {
@@ -2405,23 +2414,27 @@ struct NoiseFilter {
     region: Rect,
 }
 
-/// An `feTurbulence` primitive's noise source; `None` for a negative base frequency (an error).
-fn turbulence(doc: &Document, p: NodeId) -> Option<NoiseSource> {
+/// An `feTurbulence` primitive's noise source, read as usvg does: a negative base frequency
+/// counts as 0, `numOctaves` is rounded and at least 0.
+fn turbulence(doc: &Document, p: NodeId) -> NoiseSource {
     let bf = values::number_list(doc.attr(p, "baseFrequency").unwrap_or("0")).unwrap_or_default();
     let (fx, fy) = match bf.as_slice() {
         [a] => (*a, *a),
         [a, b] => (*a, *b),
         _ => (0.0, 0.0),
     };
-    if fx < 0.0 || fy < 0.0 {
-        return None;
-    }
+    let (fx, fy) = if fx < 0.0 || fy < 0.0 {
+        (0.0, 0.0)
+    } else {
+        (fx, fy)
+    };
     let octaves = doc
         .attr(p, "numOctaves")
         .and_then(values::number)
-        .unwrap_or(1.0);
+        .unwrap_or(1.0)
+        .round();
     let seed = doc.attr(p, "seed").and_then(values::number).unwrap_or(0.0);
-    Some(NoiseSource {
+    NoiseSource {
         kind: if doc.attr(p, "type") == Some("fractalNoise") {
             NoiseKind::FractalNoise
         } else {
@@ -2431,7 +2444,7 @@ fn turbulence(doc: &Document, p: NodeId) -> Option<NoiseSource> {
         octaves: octaves.clamp(0.0, f64::from(u32::MAX)) as u32,
         seed: seed.trunc() as i32,
         stitch: doc.attr(p, "stitchTiles") == Some("stitch"),
-    })
+    }
 }
 
 /// The pixel box resvg gives a layer for content bounded by `r` (device space): rounded out
