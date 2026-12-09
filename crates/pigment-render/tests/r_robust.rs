@@ -1,14 +1,16 @@
 //! Track R: the minimal input of every panic the fuzz test (`r_fuzz.rs`) found, each rendered in
-//! every quality, with what it now draws.
+//! every quality, with what it now draws, and the far paths where Pigment deliberately draws
+//! nothing although tiny-skia draws (without a panic).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use pigment_render::builder::SceneBuilder;
 use pigment_render::cmd::{
-    ColorSpace, DrawOpts, GrainOpts, GroupOpts, MAX_NOISE_DEPTH, MAX_OCTAVES, NoiseKind,
-    NoiseLayer, NoiseLayersOpts, NoiseSource, Op, Paint, Region, Shape, decode,
+    ColorSpace, DrawOpts, FillRule, GrainOpts, GroupOpts, MAX_NOISE_DEPTH, MAX_OCTAVES, NoiseKind,
+    NoiseLayer, NoiseLayersOpts, NoiseSource, Op, Paint, Region, Segment, Shape, decode,
 };
 use pigment_render::{Error, Image, Quality, render};
+use tiny_skia as ts;
 
 const QUALITIES: [Quality; 3] = [Quality::Fast, Quality::Turbo, Quality::Exact];
 
@@ -206,4 +208,83 @@ fn noise_nested_past_the_limit_is_refused() {
             assert!(matches!(r, Ok(Err(Error::Invalid(_)))), "{q:?} {n}");
         }
     }
+}
+
+/// `segments` filled solid white with the identity on a transparent `w` x `h` canvas: Pigment's
+/// pixels in every quality, and the count of non-zero bytes tiny-skia's own fill writes.
+fn far_fill(segments: Vec<Segment>, w: u32, h: u32) -> (Vec<Image>, usize) {
+    let mut b = SceneBuilder::new(w, h);
+    let mut pb = ts::PathBuilder::new();
+    for s in &segments {
+        match *s {
+            Segment::MoveTo(x, y) => pb.move_to(x, y),
+            Segment::LineTo(x, y) => pb.line_to(x, y),
+            Segment::Close => pb.close(),
+            _ => unreachable!(),
+        }
+    }
+    let shape = Shape::Path {
+        fill_rule: FillRule::NonZero,
+        segments,
+    };
+    b.fill(shape, Paint::Solid([1.0; 4]), DrawOpts::default());
+    let cmds = b.finish();
+    let ours = QUALITIES.map(|q| draw(&cmds, q)).to_vec();
+    let mut pm = ts::Pixmap::new(w, h).unwrap();
+    let mut paint = ts::Paint::default();
+    paint.set_color_rgba8(255, 255, 255, 255);
+    let path = pb.finish().unwrap();
+    pm.fill_path(
+        &path,
+        &paint,
+        ts::FillRule::Winding,
+        ts::Transform::identity(),
+        None,
+    );
+    (ours, pm.data().iter().filter(|&&v| v != 0).count())
+}
+
+/// A deliberate deviation (docs/command-buffer.md, "Far paths"). The path's box runs from
+/// x = -3e9 to 500, wider than `i32::MAX`, so tiny-skia saturates it to end at column 127. Its
+/// rows on this pixmap reach only x = 59, so tiny-skia draws 4,412 non-zero bytes without a
+/// panic; when they reach past column 127 it indexes past its coverage runs and aborts. Telling
+/// the two apart takes tiny-skia's own scan conversion, so Pigment declines every such box and
+/// draws nothing.
+#[test]
+fn far_wide_triangle_draws_nothing() {
+    use Segment::*;
+    let segs = vec![
+        MoveTo(-3e9, 10.0),
+        LineTo(50.0, 20.0),
+        LineTo(500.0, 1000.0),
+        Close,
+    ];
+    let (ours, theirs) = far_fill(segs, 300, 40);
+    for img in ours {
+        assert!(img.rgba.iter().all(|&v| v == 0));
+    }
+    assert_eq!(theirs, 4412);
+}
+
+/// A deliberate deviation (docs/command-buffer.md, "Far paths"). The rect's top, y =
+/// -1073741760, times tiny-skia's four supersampled rows overflows `i32` and wraps to row 256,
+/// so tiny-skia starts its walk 64 pixels down, with edges from rows it never walked. Here it
+/// draws one row of 10 pixels (40 non-zero bytes) where the rect covers 20 rows; on other
+/// paths the same wrap aborts. Pigment declines every walk whose rows wrap and draws nothing.
+#[test]
+fn far_wrapped_rect_draws_nothing() {
+    use Segment::*;
+    let top = -1_073_741_760.0;
+    let segs = vec![
+        MoveTo(5.0, top),
+        LineTo(15.0, top),
+        LineTo(15.0, 20.0),
+        LineTo(5.0, 20.0),
+        Close,
+    ];
+    let (ours, theirs) = far_fill(segs, 40, 100);
+    for img in ours {
+        assert!(img.rgba.iter().all(|&v| v == 0));
+    }
+    assert_eq!(theirs, 40);
 }

@@ -7,7 +7,10 @@
 //! offsets are clamped to 0..1. Nothing here panics: a path so large that tiny-skia's fill would
 //! index past the pixmap (it numbers rows and sizes its coverage runs in `i32` from the path's
 //! box, which wraps or saturates for a box reaching about 2^29 pixels out) draws nothing
-//! ([`in_range`]). tiny-skia, and so resvg, panics on every such path we have found.
+//! ([`in_range`]). tiny-skia, and so resvg, panics on many such paths and draws wrong coverage
+//! on the rest (one row of a 20-row rect, say); telling the two apart would take its own scan
+//! conversion, so declining all of them is a deliberate deviation (docs/command-buffer.md, "Far
+//! paths").
 
 use tiny_skia as ts;
 
@@ -128,7 +131,10 @@ const TILE: u32 = 8191;
 /// moved onto it (the bounds move as the points do, since rounding is monotonic), the box
 /// (`round_out`), the clip, the shift and the clamp to the tile. `false` when on some tile the
 /// wrapped rows differ from the true ones (and do not end the fill before the walk), or the box
-/// ends left of the path on the tile.
+/// ends left of the path on the tile. This is wider than "tiny-skia would panic": a wrapped walk
+/// whose stale edges stay on the runs, or a saturated box whose spans on the pixmap's rows stay
+/// left of its end, draws (wrong coverage, or the right pixels) where this declines
+/// (`tests/r_robust.rs`, `far_*`). Exactness would need tiny-skia's edge builder and walk.
 fn in_range(b: ts::Rect, w: u32, h: u32) -> bool {
     let tiled = w > TILE || h > TILE;
     let (mut l, mut t, mut r, mut bt) = (b.left(), b.top(), b.right(), b.bottom());
@@ -1091,7 +1097,8 @@ mod tests {
                 }
             }
         }
-        // 709 drawn, 331 declined, every one a panic in tiny-skia.
+        // 709 drawn, 331 declined, every one a panic in tiny-skia. On other paths a declined fill
+        // is one tiny-skia draws (the deliberate deviation `tests/r_robust.rs` pins, `far_*`).
         assert!(
             drawn > 700 && declined > 300 && panics == declined,
             "{drawn} {declined} {panics}"
