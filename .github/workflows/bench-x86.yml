@@ -20,6 +20,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The nebula scenes use Seedwall's params and rng (public repo, main). Its pigment-nebula branch
+      # is local only, so bench/scenes/nebula.ts falls back to docs/contract-check/nebula.draw.ts,
+      # which draws the same picture; it expects Seedwall beside this checkout.
+      - uses: actions/checkout@v4
+        with:
+          repository: Suryansh-Codes2209/Seedwall
+          path: seedwall-src
+      - name: Put Seedwall beside the checkout
+        run: ln -s "$GITHUB_WORKSPACE/seedwall-src" "$GITHUB_WORKSPACE/../Seedwall"
+
       - name: Rust toolchain (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
 
