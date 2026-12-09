@@ -158,6 +158,10 @@ struct Style {
     mask: Option<String>,
     clip_path: Option<String>,
     transform: Option<Tf>,
+    /// `transform-origin` as written (applied by [`Converter::local_transform`]).
+    transform_origin: Option<String>,
+    /// `background-color` (the root element only).
+    background: Option<Rgba>,
 }
 
 impl Default for Style {
@@ -187,6 +191,8 @@ impl Default for Style {
             mask: None,
             clip_path: None,
             transform: None,
+            transform_origin: None,
+            background: None,
         }
     }
 }
@@ -204,6 +210,8 @@ impl Style {
             mask: None,
             clip_path: None,
             transform: None,
+            transform_origin: None,
+            background: None,
             ..self.clone()
         }
     }
@@ -259,7 +267,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             }
             if doc.name(id) == "style" {
                 let ty = doc.attr(id, "type").unwrap_or("text/css");
-                if ty.is_empty() || ty == "text/css" {
+                if ty.is_empty() || ty.eq_ignore_ascii_case("text/css") {
                     let (mut r, skipped) = css::sheet(&doc.text(id));
                     let base = rules.len();
                     for rule in &mut r {
@@ -337,8 +345,23 @@ impl<'d, 'a> Converter<'d, 'a> {
             ctm = view_box_tf(v, par, w, h);
             self.viewport = (v.w(), v.h());
         }
-        if let Some(t) = style.transform {
-            ctm = ctm.mul(&t);
+        // The root's own transform applies outside its viewBox mapping, about the centre of
+        // its box unless `transform-origin` says otherwise (CSS box rules).
+        if let Some(t) = self.local_transform(&style, (w, h), (w / 2.0, h / 2.0)) {
+            ctm = t.mul(&ctm);
+        }
+        if let Some(bg) = style.background {
+            b.fill(
+                Shape::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: pw as f32,
+                    h: ph as f32,
+                    rx: 0.0,
+                },
+                Paint::Solid(bg),
+                DrawOpts::default(),
+            );
         }
         if style.display {
             self.group_effects(&mut b, root, &style, ctm, &|c, b, ctm| {
@@ -358,6 +381,72 @@ impl<'d, 'a> Converter<'d, 'a> {
     }
 
     // ---- Style -------------------------------------------------------------------------
+
+    /// The element's computed style, cascaded from the document root (for elements reached by
+    /// reference, such as gradient stops).
+    fn style_of(&mut self, id: NodeId) -> Style {
+        let parent = self.doc.node(id).parent;
+        let ps = if parent != u32::MAX && self.doc.is_element(parent) {
+            self.style_of(parent)
+        } else {
+            Style::default()
+        };
+        self.style(id, &ps)
+    }
+
+    /// The element's own transform with its `transform-origin` applied. Percentages refer to
+    /// `base` (the viewport); `default` is the origin when none is given.
+    fn local_transform(&self, s: &Style, base: (f64, f64), default: (f64, f64)) -> Option<Tf> {
+        let t = s.transform?;
+        let (ox, oy) = match &s.transform_origin {
+            None => default,
+            Some(o) => self.origin(o, base, s.font_size).unwrap_or(default),
+        };
+        if ox == 0.0 && oy == 0.0 {
+            return Some(t);
+        }
+        Some(Tf::translate(ox, oy).mul(&t).mul(&Tf::translate(-ox, -oy)))
+    }
+
+    /// A `transform-origin` value: one or two of keywords, lengths and percentages.
+    fn origin(&self, v: &str, base: (f64, f64), fs: f64) -> Option<(f64, f64)> {
+        let mut x = None;
+        let mut y = None;
+        let items: Vec<&str> = v.split_ascii_whitespace().take(2).collect();
+        let one = |c: &Self, it: &str, b: f64| -> Option<f64> {
+            let l = values::length(it)?;
+            Some(if l.unit == Unit::Percent {
+                b * l.value / 100.0
+            } else {
+                c.abs_len(l, fs)
+            })
+        };
+        for (i, it) in items.iter().enumerate() {
+            match *it {
+                "left" => x = Some(0.0),
+                "right" => x = Some(base.0),
+                "top" => y = Some(0.0),
+                "bottom" => y = Some(base.1),
+                "center" => {
+                    if i == 0 && items.len() == 2 && matches!(items[1], "left" | "right") {
+                        y = Some(base.1 / 2.0);
+                    } else if x.is_none() && i == 0 {
+                        x = Some(base.0 / 2.0);
+                    } else {
+                        y = Some(base.1 / 2.0);
+                    }
+                }
+                _ => {
+                    if i == 0 {
+                        x = Some(one(self, it, base.0)?);
+                    } else {
+                        y = Some(one(self, it, base.1)?);
+                    }
+                }
+            }
+        }
+        Some((x.unwrap_or(base.0 / 2.0), y.unwrap_or(base.1 / 2.0)))
+    }
 
     /// The element's computed style, from its parent's.
     fn style(&mut self, id: NodeId, parent: &Style) -> Style {
@@ -474,7 +563,8 @@ impl<'d, 'a> Converter<'d, 'a> {
                 }
             }
             "stroke-width" => {
-                if let Some(l) = values::length(v).filter(|l| l.value >= 0.0) {
+                if let Some(l) = values::length(v) {
+                    // A negative width is kept and draws nothing (as resvg does).
                     s.stroke_width = l;
                 }
             }
@@ -565,6 +655,8 @@ impl<'d, 'a> Converter<'d, 'a> {
                 self.warn("unsupported markers")
             }
             "mask-type" if v == "alpha" => self.warn("unsupported mask-type `alpha`"),
+            "transform-origin" => s.transform_origin = Some(v.to_string()),
+            "background-color" => s.background = values::color(v),
             _ => {}
         }
     }
@@ -663,7 +755,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                 return;
             }
             _ => {
-                if !name.contains(':') {
+                if name != crate::xml::FOREIGN {
                     self.warn(format!("unknown element <{name}>"));
                 }
                 return;
@@ -677,7 +769,8 @@ impl<'d, 'a> Converter<'d, 'a> {
         if !style.display {
             return;
         }
-        let ctm = match style.transform {
+        let vp = self.viewport;
+        let ctm = match self.local_transform(&style, vp, (0.0, 0.0)) {
             Some(t) => ctm.mul(&t),
             None => ctm,
         };
@@ -735,16 +828,30 @@ impl<'d, 'a> Converter<'d, 'a> {
         let clip = !matches!(overflow, "visible" | "auto");
         self.group_effects(b, id, style, ctm, &|c, b, _| {
             if clip {
-                if !ctm.is_axis_aligned() {
-                    c.warn("viewport clip under rotation is approximated by its bounding box");
-                }
-                let region = vp.transformed(&ctm).region();
+                // An antialiased clip, as resvg's clip path for a viewport.
+                let rect = Shape::Rect {
+                    x: vp.x0 as f32,
+                    y: vp.y0 as f32,
+                    w: vp.w() as f32,
+                    h: vp.h() as f32,
+                    rx: 0.0,
+                };
+                let opts = DrawOpts {
+                    opacity: 1.0,
+                    transform: (!ctm.is_identity()).then(|| ctm.to_matrix()),
+                };
+                let mask = |b: &mut SceneBuilder| {
+                    b.fill(rect.clone(), Paint::Solid([1.0, 1.0, 1.0, 1.0]), opts);
+                };
+                // The layer is the clip's box grown by 2 pixels, as resvg's: tiny-skia
+                // antialiases a curve cut at a layer edge differently from a whole one.
+                let region = layer_region(vp.transformed(&ctm));
                 b.group(
                     GroupOpts {
                         region: Some(region),
                         ..GroupOpts::default()
                     },
-                    None,
+                    Some(&mask),
                     |b| c.children(b, src, style, inner),
                 );
             } else {
@@ -800,7 +907,9 @@ impl<'d, 'a> Converter<'d, 'a> {
                     } else {
                         (0.0, 0.0)
                     };
-                    let t = tstyle.transform.map_or(inner, |t| inner.mul(&t));
+                    let t = self
+                        .local_transform(&tstyle, self.viewport, (0.0, 0.0))
+                        .map_or(inner, |t| inner.mul(&t));
                     self.group_effects(b, id, style, ctm, &|c, b, _| {
                         c.viewport_children(b, target, &tstyle, t, Rect::new(sx, sy, w, h), None);
                     });
@@ -905,7 +1014,9 @@ impl<'d, 'a> Converter<'d, 'a> {
         }
         let f = clip
             .as_ref()
-            .map(|m| move |b: &mut SceneBuilder| b.raw_ops(m));
+            .map(|m| move |b: &mut SceneBuilder| b.raw_ops(&m.0));
+        // resvg's layer for a clipped group is the clip's box (grown by 2 pixels).
+        let clip_region = clip.as_ref().and_then(|c| c.1).map(layer_region);
         // With both a filter and a mask, the mask goes on the filter group; with only a mask, it
         // can share the outer group when there is no clip.
         if filter.is_none()
@@ -926,6 +1037,7 @@ impl<'d, 'a> Converter<'d, 'a> {
         b.group(
             GroupOpts {
                 opacity: opacity as f32,
+                region: clip_region,
                 ..GroupOpts::default()
             },
             f.as_ref().map(|f| f as &dyn Fn(&mut SceneBuilder)),
@@ -1142,7 +1254,13 @@ impl<'d, 'a> Converter<'d, 'a> {
                 let target = self.ids.get(id.as_str()).copied();
                 match target.map(|t| (t, self.doc.name(t))) {
                     Some((t, "linearGradient" | "radialGradient")) => {
-                        self.gradient(t, opacity, style, bbox)
+                        match self.gradient(t, opacity, style, bbox) {
+                            Ok(p) => p,
+                            // An unusable gradient (no stops, an empty box): the fallback.
+                            Err(()) => fallback
+                                .as_ref()
+                                .and_then(|f| self.paint(f, opacity, style, bbox)),
+                        }
                     }
                     Some((_, name)) => {
                         self.warn(format!("unsupported paint server <{name}>"));
@@ -1170,7 +1288,7 @@ impl<'d, 'a> Converter<'d, 'a> {
         opacity: f64,
         style: &Style,
         bbox: Option<Rect>,
-    ) -> Option<Paint> {
+    ) -> Result<Option<Paint>, ()> {
         let doc = self.doc;
         // The href chain, cycle-safe.
         let mut chain = vec![id];
@@ -1190,11 +1308,14 @@ impl<'d, 'a> Converter<'d, 'a> {
             chain.push(next);
             cur = next;
         }
-        let stops_from = chain
+        let Some(stops_from) = chain
             .iter()
             .copied()
-            .find(|&g| doc.children(g).any(|c| doc.name(c) == "stop"))?;
-        let gstyle = self.style(stops_from, &Style::default());
+            .find(|&g| doc.children(g).any(|c| doc.name(c) == "stop"))
+        else {
+            return Err(());
+        };
+        let gstyle = self.style_of(stops_from);
         let mut stops: Vec<Stop> = Vec::new();
         let mut last = 0.0f32;
         for c in doc.children(stops_from) {
@@ -1205,12 +1326,11 @@ impl<'d, 'a> Converter<'d, 'a> {
             let offset = doc
                 .attr(c, "offset")
                 .and_then(values::length)
-                .map_or(0.0, |l| {
-                    if l.unit == Unit::Percent {
-                        l.value / 100.0
-                    } else {
-                        l.value
-                    }
+                .map_or(0.0, |l| match l.unit {
+                    Unit::Percent => l.value / 100.0,
+                    Unit::None => l.value,
+                    // Only numbers and percentages are valid.
+                    _ => 0.0,
                 });
             let offset = (offset.clamp(0.0, 1.0) as f32).max(last);
             last = offset;
@@ -1229,21 +1349,28 @@ impl<'d, 'a> Converter<'d, 'a> {
             });
         }
         match stops.len() {
-            0 => return None,
-            1 => return Some(Paint::Solid(stops[0].color)),
+            0 => return Err(()),
+            1 => return Ok(Some(Paint::Solid(stops[0].color))),
             _ => {}
         }
+        // Geometry attributes come only from gradients of the same kind.
+        let geo: Vec<NodeId> = chain
+            .iter()
+            .copied()
+            .filter(|&g| doc.name(g) == doc.name(id))
+            .collect();
         let bbox_units = self.grad_attr(&chain, "gradientUnits") != Some("userSpaceOnUse");
-        let gt = match self.grad_attr(&chain, "gradientTransform") {
-            Some(t) => values::transform(t)?,
-            None => Tf::IDENTITY,
-        };
+        // A malformed or singular gradientTransform counts as none (resvg).
+        let gt = self
+            .grad_attr(&chain, "gradientTransform")
+            .and_then(values::transform)
+            .filter(|t| t.det() != 0.0 && t.det().is_finite())
+            .unwrap_or(Tf::IDENTITY);
         let mut transform = gt;
         if bbox_units {
-            let bb = bbox?;
-            if bb.w() <= 0.0 || bb.h() <= 0.0 {
-                return None;
-            }
+            let Some(bb) = bbox.filter(|b| b.w() > 0.0 && b.h() > 0.0) else {
+                return Err(());
+            };
             transform = Tf([bb.w(), 0.0, 0.0, bb.h(), bb.x0, bb.y0]).mul(&gt);
         }
         let spread = match self.grad_attr(&chain, "spreadMethod") {
@@ -1253,7 +1380,7 @@ impl<'d, 'a> Converter<'d, 'a> {
         };
         let fs = style.font_size;
         let coord = |c: &Self, name: &str, dir: Dir, default: f64| -> f64 {
-            match c.grad_attr(&chain, name).and_then(values::length) {
+            match c.grad_attr(&geo, name).and_then(values::length) {
                 None => default,
                 Some(l) if bbox_units => match l.unit {
                     Unit::Percent => l.value / 100.0,
@@ -1276,7 +1403,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             let y1 = coord(self, "y1", Dir::Y, pct(self, 0.0, Dir::Y));
             let x2 = coord(self, "x2", Dir::X, pct(self, 1.0, Dir::X));
             let y2 = coord(self, "y2", Dir::Y, pct(self, 0.0, Dir::Y));
-            Some(Paint::Linear {
+            Ok(Some(Paint::Linear {
                 x1: f(x1),
                 y1: f(y1),
                 x2: f(x2),
@@ -1284,7 +1411,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                 spread,
                 transform: matrix,
                 stops,
-            })
+            }))
         } else {
             let cx = coord(self, "cx", Dir::X, pct(self, 0.5, Dir::X));
             let cy = coord(self, "cy", Dir::Y, pct(self, 0.5, Dir::Y));
@@ -1296,9 +1423,9 @@ impl<'d, 'a> Converter<'d, 'a> {
             }
             if r <= 0.0 {
                 // SVG: the last stop's colour.
-                return stops.last().map(|s| Paint::Solid(s.color));
+                return Ok(stops.last().map(|s| Paint::Solid(s.color)));
             }
-            Some(Paint::Radial {
+            Ok(Some(Paint::Radial {
                 cx: f(cx),
                 cy: f(cy),
                 r: f(r),
@@ -1307,7 +1434,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                 spread,
                 transform: matrix,
                 stops,
-            })
+            }))
         }
     }
 
@@ -1323,7 +1450,9 @@ impl<'d, 'a> Converter<'d, 'a> {
         if !style.display {
             return None;
         }
-        let tf = style.transform.map_or(tf, |t| tf.mul(&t));
+        let tf = self
+            .local_transform(&style, self.viewport, (0.0, 0.0))
+            .map_or(tf, |t| tf.mul(&t));
         match doc.name(id) {
             "g" | "a" | "svg" | "symbol" => {
                 let mut r = None;
@@ -1491,9 +1620,15 @@ impl<'d, 'a> Converter<'d, 'a> {
                             [a, b] => (*a, *b),
                             _ => (0.0, 0.0),
                         };
-                        if sx < 0.0 || sy < 0.0 {
-                            return Some(Filter::Invisible);
-                        }
+                        // A negative or zero deviation passes the input through.
+                        let (sx, sy) = if sx <= 0.0 || sy <= 0.0 {
+                            if sx > 0.0 || sy > 0.0 {
+                                self.warn("unsupported one-axis blur");
+                            }
+                            (0.0, 0.0)
+                        } else {
+                            (sx, sy)
+                        };
                         let (kx, ky) = ctm.scales();
                         let (dx, dy) = (sx * kx, sy * ky);
                         if (dx - dy).abs() > 1e-3 * dx.max(dy) {
@@ -1675,8 +1810,8 @@ impl<'d, 'a> Converter<'d, 'a> {
                         _ => (0.0, 0.0),
                     };
                     if fx < 0.0 || fy < 0.0 {
-                        self.warn("invalid feTurbulence baseFrequency");
-                        return None;
+                        // An error in the filter: nothing is drawn (resvg).
+                        return Some(Filter::Invisible);
                     }
                     let octaves = doc
                         .attr(p, "numOctaves")
@@ -1915,7 +2050,15 @@ impl<'d, 'a> Converter<'d, 'a> {
 
     /// The ops of a clip-path's mask. `None`: not supported (draw unclipped). `Some(None)`:
     /// clips everything away.
-    fn clip_mask(&mut self, id: NodeId, value: &str, ctm: Tf) -> Option<Option<Vec<u8>>> {
+    /// The ops of a clip path's mask and the device box of its shapes. `None`: not supported
+    /// (draw unclipped). `Some(None)`: clips everything away.
+    #[allow(clippy::type_complexity)]
+    fn clip_mask(
+        &mut self,
+        id: NodeId,
+        value: &str,
+        ctm: Tf,
+    ) -> Option<Option<(Vec<u8>, Option<Rect>)>> {
         let doc = self.doc;
         let cid = func_iri(value)?;
         let Some(&c) = self.ids.get(cid) else {
@@ -1929,7 +2072,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             self.warn("unsupported clip-path on clipPath");
         }
         let mut tf = ctm;
-        if let Some(t) = cstyle.transform {
+        if let Some(t) = self.local_transform(&cstyle, self.viewport, (0.0, 0.0)) {
             tf = tf.mul(&t);
         }
         if doc.attr(c, "clipPathUnits") == Some("objectBoundingBox") {
@@ -1939,13 +2082,14 @@ impl<'d, 'a> Converter<'d, 'a> {
             tf = tf.mul(&Tf([bb.w(), 0.0, 0.0, bb.h(), bb.x0, bb.y0]));
         }
         let mut mb = SceneBuilder::new(1, 1);
+        let mut bounds = None;
         for ch in doc.children(c) {
             if !doc.is_element(ch) {
                 continue;
             }
-            self.clip_child(&mut mb, ch, &cstyle, tf, 0);
+            self.clip_child(&mut mb, ch, &cstyle, tf, 0, &mut bounds);
         }
-        Some(Some(mb.finish()))
+        Some(Some((mb.finish(), bounds)))
     }
 
     fn clip_child(
@@ -1955,6 +2099,7 @@ impl<'d, 'a> Converter<'d, 'a> {
         parent: &Style,
         tf: Tf,
         depth: usize,
+        bounds: &mut Option<Rect>,
     ) {
         let doc = self.doc;
         if depth > MAX_USE_DEPTH {
@@ -1964,7 +2109,9 @@ impl<'d, 'a> Converter<'d, 'a> {
         if !style.display || !style.visible {
             return;
         }
-        let tf = style.transform.map_or(tf, |t| tf.mul(&t));
+        let tf = self
+            .local_transform(&style, self.viewport, (0.0, 0.0))
+            .map_or(tf, |t| tf.mul(&t));
         if style.clip_path.is_some() {
             self.warn("unsupported clip-path on a clip path child");
         }
@@ -1982,13 +2129,23 @@ impl<'d, 'a> Converter<'d, 'a> {
                         "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
                     )
                 {
-                    self.clip_child(b, t, &style, tf.mul(&Tf::translate(x, y)), depth + 1);
+                    self.clip_child(
+                        b,
+                        t,
+                        &style,
+                        tf.mul(&Tf::translate(x, y)),
+                        depth + 1,
+                        bounds,
+                    );
                 }
             }
             "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
-                let Some((mut shape, _)) = self.geometry(id, style.font_size) else {
+                let Some((mut shape, segs)) = self.geometry(id, style.font_size) else {
                     return;
                 };
+                if let Some(r) = segment_bounds(&segs, &tf) {
+                    *bounds = Some(Rect::union(*bounds, r));
+                }
                 if let Shape::Path { fill_rule, .. } = &mut shape {
                     *fill_rule = style.clip_rule;
                 }
@@ -2125,6 +2282,18 @@ struct NoiseFilter {
     region: Rect,
 }
 
+/// The pixel box resvg gives a layer for content bounded by `r` (device space): rounded out
+/// and grown by 2 pixels each side.
+fn layer_region(r: Rect) -> Region {
+    let (x, y) = (r.x0.floor() - 2.0, r.y0.floor() - 2.0);
+    Region {
+        x: x as f32,
+        y: y as f32,
+        w: (r.w().ceil() + 4.0) as f32,
+        h: (r.h().ceil() + 4.0) as f32,
+    }
+}
+
 /// The id in `url(#id)` (quotes allowed), or `None`.
 fn func_iri(v: &str) -> Option<&str> {
     let inner = v.trim().strip_prefix("url(")?.strip_suffix(')')?.trim();
@@ -2181,6 +2350,8 @@ fn is_property(name: &str) -> bool {
             | "marker-mid"
             | "marker-end"
             | "mask-type"
+            | "transform-origin"
+            | "background-color"
     )
 }
 

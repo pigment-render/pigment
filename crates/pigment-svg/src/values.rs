@@ -281,6 +281,12 @@ fn func_color(func: &str, inner: &str) -> Option<Rgba> {
     }) as f32;
     match func {
         "rgb" | "rgba" => {
+            // The three channels must all be numbers or all percentages, and a percentage alpha
+            // goes only with percentage channels (resvg 0.50's svgtypes).
+            let pct = items[0].1;
+            if items[..3].iter().any(|i| i.1 != pct) || items.get(3).is_some_and(|a| a.1 && !pct) {
+                return None;
+            }
             let ch = |(v, pct): (f64, bool)| {
                 let v = if pct { v * 255.0 / 100.0 } else { v };
                 (v.round().clamp(0.0, 255.0) / 255.0) as f32
@@ -888,13 +894,16 @@ mod tests {
         assert_eq!(color("#0f0"), Some([0.0, 1.0, 0.0, 1.0]));
         assert_eq!(color("#00800080").map(|c| c[3]), Some(128.0 / 255.0));
         assert_eq!(color("green"), Some([0.0, 128.0 / 255.0, 0.0, 1.0]));
-        assert_eq!(color("RGB(0, 100%, 0)"), Some([0.0, 1.0, 0.0, 1.0]));
+        assert_eq!(color("RGB(0%, 100%, 0%)"), Some([0.0, 1.0, 0.0, 1.0]));
         assert_eq!(color("rgba(0,0,255,0.5)"), Some([0.0, 0.0, 1.0, 0.5]));
         assert_eq!(
             color("hsl(120, 100%, 25%)"),
             Some([0.0, 128.0 / 255.0, 0.0, 1.0])
         );
         assert_eq!(color("nope"), None);
+        assert_eq!(color("rgba(0, 127, 0, 50%)"), None);
+        assert_eq!(color("rgba(0%, 50%, 0%, 0.5)").map(|c| c[3]), Some(0.5));
+        assert_eq!(color("rgb(0, 50%, 0)"), None);
         assert_eq!(color("#12"), None);
     }
 

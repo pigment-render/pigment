@@ -16,6 +16,8 @@ use std::fmt;
 
 pub const SVG_NS: &str = "http://www.w3.org/2000/svg";
 pub const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+/// The name given to elements outside the SVG namespace.
+pub const FOREIGN: &str = "#foreign";
 
 /// Entities expand inside entities at most this deep (guards against "billion laughs").
 const MAX_ENTITY_DEPTH: u32 = 4;
@@ -537,7 +539,8 @@ impl<'a> Parser<'a> {
             Some(SVG_NS) => local,
             // No namespace at all: treat as SVG (resvg does the same for a bare `<svg>`).
             None if prefix.is_empty() => local,
-            _ => qname,
+            // Another namespace: a name no SVG element has.
+            _ => FOREIGN,
         };
         let id = self.push_node(Kind::Element {
             name,
@@ -773,11 +776,11 @@ mod tests {
         .unwrap();
         let root = doc.root_element().unwrap();
         assert_eq!(doc.name(root), "svg");
-        assert_eq!(elements(&doc, root), ["use", "o:rect"]);
+        assert_eq!(elements(&doc, root), ["use", FOREIGN]);
         let u = doc.children(root).next().unwrap();
         assert_eq!(doc.attr(u, "xlink:href"), Some("#a"));
         let doc = Document::parse(r#"<svg xmlns="urn:other"><rect/></svg>"#).unwrap();
-        assert_eq!(doc.name(doc.root_element().unwrap()), "svg");
+        assert_eq!(doc.name(doc.root_element().unwrap()), FOREIGN);
     }
 
     #[test]
