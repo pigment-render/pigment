@@ -71,32 +71,39 @@ pub(crate) fn fill(
         && let Some(rect) = ts::Rect::from_xywh(x, y, w, h)
         && raster::covers(rect, ts, canvas.width(), canvas.height())
         && near(rect, ts)
-        && let Some(raster::Paint::Radial(g)) = raster_paint(paint, opts.opacity, ts)
+        && let Some(mine) = raster_paint(paint, opts.opacity, ts)
     {
-        // A radial gradient over the whole canvas (the nebula's sky): tiny-skia's bytes, the
-        // colour straight per pixel (`crate::raster::fill_cover`). A rect reaching past
-        // `PAIR_EXTENT` goes to tiny-skia, which drops one reaching about 5.4e8 pixels out.
-        raster::fill_cover(canvas, &g, None);
+        // A rect over the whole canvas (the nebula's sky, a mask's white): tiny-skia's bytes,
+        // every pixel at full coverage (`crate::raster::fill_cover`, `fill_cover_solid`). A rect
+        // reaching past `PAIR_EXTENT` goes to tiny-skia, which drops one reaching about 5.4e8
+        // pixels out.
+        match mine {
+            raster::Paint::Radial(g) => raster::fill_cover(canvas, &g, None),
+            raster::Paint::Solid(c) => raster::fill_cover_solid(canvas, c),
+        }
         return;
     }
     let Some(path) = path(shape) else {
         return;
     };
+    let mine = raster_paint(paint, opts.opacity, ts);
     let Some(paint) = ts_paint(paint, opts.opacity) else {
         return;
     };
     profile::retag(&p, || path_stage(&path, ts));
-    fill_path(canvas, &path, paint, fill_rule(shape), ts);
+    fill_path(canvas, &path, paint, mine.as_ref(), fill_rule(shape), ts);
 }
 
 /// tiny-skia's anti-aliased `fill_path`, except that a path it would walk past the pixmap with
 /// draws nothing (see [`in_range`]). The steps it takes for a transform are taken here
 /// (the path and the shader moved to device space, then filled with the identity), so the bytes
-/// are its own and nothing is done twice.
+/// are its own and nothing is done twice. With `mine` (the same paint for `crate::raster`), a
+/// path inside the pixmap is filled by `crate::raster::fill_path`, with the same bytes.
 fn fill_path(
     canvas: &mut ts::PixmapMut,
     path: &ts::Path,
     mut paint: ts::Paint,
+    mine: Option<&raster::Paint>,
     rule: ts::FillRule,
     ts: ts::Transform,
 ) {
@@ -107,10 +114,25 @@ fn fill_path(
         let Some(p) = path.clone().transform(ts) else {
             return;
         };
-        paint.shader.transform(ts);
+        if mine.is_none() {
+            paint.shader.transform(ts);
+        }
         moved = p;
         &moved
     };
+    if let Some(m) = mine {
+        let max_side = match m {
+            raster::Paint::Solid(_) => raster::MAX_SOLID_SIDE,
+            raster::Paint::Radial(_) => raster::MAX_RADIAL_SIDE,
+        };
+        let even_odd = rule == ts::FillRule::EvenOdd;
+        if raster::fill_path(canvas, path, even_odd, m, max_side) {
+            return;
+        }
+        if !ts.is_identity() {
+            paint.shader.transform(ts);
+        }
+    }
     if !in_range(path.bounds(), canvas.width(), canvas.height()) {
         return;
     }
@@ -334,6 +356,7 @@ pub(crate) fn stroke(
     let Some(path) = path(shape) else {
         return;
     };
+    let mine = raster_paint(paint, opts.opacity, ts);
     let Some(paint) = ts_paint(paint, opts.opacity) else {
         return;
     };
@@ -358,7 +381,14 @@ pub(crate) fn stroke(
     let Some(outline) = path.stroke(&stroke, res_scale) else {
         return;
     };
-    fill_path(canvas, &outline, paint, ts::FillRule::Winding, ts);
+    fill_path(
+        canvas,
+        &outline,
+        paint,
+        mine.as_ref(),
+        ts::FillRule::Winding,
+        ts,
+    );
 }
 
 /// Whether tiny-skia draws an anti-aliased stroke of positive width as a hairline (its
@@ -446,7 +476,7 @@ fn fill_rule(shape: &Shape) -> ts::FillRule {
 }
 
 /// The outline of `shape` in user space, or `None` when it has nothing to draw.
-fn path(shape: &Shape) -> Option<ts::Path> {
+pub(crate) fn path(shape: &Shape) -> Option<ts::Path> {
     let mut pb = ts::PathBuilder::new();
     match *shape {
         Shape::Rect { x, y, w, h, rx } => {
@@ -576,7 +606,7 @@ fn dash(array: &[f32], offset: f32) -> Option<ts::StrokeDash> {
 }
 
 /// tiny-skia's paint for `paint` at `opacity`, or `None` when it paints nothing.
-fn ts_paint(paint: &Paint, opacity: f32) -> Option<ts::Paint<'static>> {
+pub(crate) fn ts_paint(paint: &Paint, opacity: f32) -> Option<ts::Paint<'static>> {
     let opacity = unit(opacity);
     if opacity == 0.0 {
         return None;
@@ -1055,6 +1085,8 @@ mod tests {
             anti_alias: true,
             ..ts::Paint::default()
         };
+        // The same colour for `crate::raster`, which declines every far path.
+        let mine = raster::Paint::Solid(ts::Color::from_rgba8(200, 10, 10, 200));
         let exe = std::env::current_exe().unwrap();
         let (mut drawn, mut declined, mut panics) = (0, 0, 0);
         for kind in 0..FAR_KINDS {
@@ -1066,6 +1098,7 @@ mod tests {
                         &mut got.as_mut(),
                         &path,
                         paint.clone(),
+                        Some(&mine),
                         ts::FillRule::Winding,
                         ts,
                     );
