@@ -307,7 +307,6 @@ pub(crate) enum Paint {
 /// The storage a fill works in, kept for every fill on this thread: clearing or allocating a
 /// fresh edge list cost each star more than the rest of its setup (round 13). A fill writes
 /// every entry it reads, so what an earlier fill left is never read.
-#[derive(Default)]
 struct Scratch {
     /// The edges, the list's head at 0 and its tail last.
     edges: Vec<Edge>,
@@ -319,7 +318,19 @@ struct Scratch {
 }
 
 thread_local! {
-    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+    static SCRATCH: std::cell::RefCell<Scratch> = const {
+        std::cell::RefCell::new(Scratch {
+            edges: Vec::new(),
+            order: Vec::new(),
+            tmp: Vec::new(),
+            rows: Rows {
+                held: Vec::new(),
+                full: Vec::new(),
+                line: Vec::new(),
+                both: Vec::new(),
+            },
+        })
+    };
 }
 
 /// Fill `o` with `paint`, anti-aliased, source-over onto `pm`: the bytes tiny-skia's
@@ -433,6 +444,7 @@ pub(crate) fn fill_path(
 
 /// Sort and link `s.edges` (after its head at 0), add the tail, and walk them over the pixel box
 /// `ir` (`left`, `top`, `width`, `height`), blending `paint`.
+#[inline(always)]
 fn fill_edges(
     pm: &mut ts::PixmapMut,
     s: &mut Scratch,
@@ -447,23 +459,44 @@ fn fill_edges(
         return;
     }
     // tiny-skia's stable `sort_by` on (first_y, x). The walk follows the links only, so the
-    // edges stay where they are and are linked in that order.
-    sort_edges(edges, &mut s.order, &mut s.tmp);
-    let order = &s.order;
-    for (k, &i) in order.iter().enumerate() {
-        let e = &mut edges[i as usize];
-        e.prev = Some(if k == 0 { 0 } else { order[k - 1] });
-        e.next = Some(order.get(k + 1).copied().unwrap_or(n as u32));
+    // edges stay where they are and are linked in that order: `order[1..n]` sorts their
+    // indices, between the head (0) and the tail (`n`). A short list (an ellipse's, at most
+    // 25) is sorted on the stack.
+    let mut small = [0u32; SMALL_EDGES + 1];
+    let order = if n <= SMALL_EDGES {
+        let key = |i: u32| (edges[i as usize].first_y, edges[i as usize].x);
+        for i in 1..n {
+            small[i] = i as u32;
+            let mut j = i;
+            while j > 1 && key(small[j - 1]) > key(small[j]) {
+                small.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        &mut small[..=n]
+    } else {
+        let order = &mut s.order;
+        sort_edges(edges, order, &mut s.tmp);
+        // The head before, the tail's slot after.
+        order.insert(0, 0);
+        order.push(0);
+        &mut order[..]
+    };
+    order[n] = n as u32;
+    for k in 1..n {
+        let e = &mut edges[order[k] as usize];
+        e.prev = Some(order[k - 1]);
+        e.next = Some(order[k + 1]);
     }
     edges[0] = Edge {
         prev: None,
-        next: Some(order[0]),
+        next: Some(order[1]),
         x: i32::MIN,
         first_y: i32::MIN,
         ..Edge::NONE
     };
     edges.push(Edge {
-        prev: Some(order[n - 2]),
+        prev: Some(order[n - 1]),
         next: None,
         first_y: i32::MAX,
         ..Edge::NONE
@@ -497,9 +530,12 @@ fn fill_edges(
     blitter.flush();
 }
 
+/// Edge lists up to this long (with the head) are sorted on the stack.
+const SMALL_EDGES: usize = 32;
+
 /// A stable sort of the edges after the head by (`first_y`, `x`) into `order`, as tiny-skia's
-/// `sort_by`: insertion sorts of short runs, then merges (std's stable sort would add kilobytes
-/// to the WASM).
+/// `sort_by`: insertion sorts of short runs, then merges
+/// (std's stable sort would add kilobytes to the WASM).
 fn sort_edges(edges: &[Edge], order: &mut Vec<u32>, tmp: &mut Vec<u32>) {
     const RUN: usize = 16;
     let key = |i: u32| (edges[i as usize].first_y, edges[i as usize].x);
@@ -827,6 +863,7 @@ fn push_quad(edges: &mut Vec<Edge>, points: &[Point; 3]) {
 }
 
 /// `BasicEdgeBuilder::build` for a cubic: chopped at its y extrema, an edge per piece.
+#[inline(always)]
 fn push_cubic(edges: &mut Vec<Edge>, points: &[Point; 4]) {
     let mut mono = [Point::zero(); 10];
     let k = chop_cubic_at_y_extrema(points, &mut mono);
@@ -1298,8 +1335,14 @@ fn walk_edges(
             let next_idx = edges[curr_idx].next.unwrap_or(0);
             if edges[curr_idx].last_y == curr_y as i32 {
                 let more = match edges[curr_idx].curve {
-                    Some(c) if c.quad => c.curve_count > 0 && quad_update(&mut edges[curr_idx]),
-                    Some(c) => c.curve_count < 0 && cubic_update(&mut edges[curr_idx]),
+                    Some(Curve {
+                        quad: true,
+                        curve_count,
+                        ..
+                    }) => curve_count > 0 && quad_update(&mut edges[curr_idx]),
+                    Some(Curve { curve_count, .. }) => {
+                        curve_count < 0 && cubic_update(&mut edges[curr_idx])
+                    }
                     None => false,
                 };
                 if more {
@@ -1801,11 +1844,12 @@ impl<'a, 'p> SuperBlitter<'a, 'p> {
             // `lo..hi` pixel by pixel, except the full ranges in bulk.
             let (src, left) = (&self.src, self.left as usize);
             let mut k = lo;
-            for &(l, r) in rows.full.iter().chain([&(hi, hi)]) {
+            for &(l, r) in &rows.full {
                 partial(src, self.runs, left, &mut px[k..l], k, row);
                 bulk(src, left, &mut px[l..r], l, row);
                 k = r;
             }
+            partial(src, self.runs, left, &mut px[k..hi], k, row);
         }
         // A stop past the box's last pixel (never blended, as in `AlphaRuns`).
         self.runs[w] = 0;
@@ -1815,6 +1859,7 @@ impl<'a, 'p> SuperBlitter<'a, 'p> {
 
 /// Blend `px`, the pixels from `l` of the box's row `row` (pixmap row), at their coverage in
 /// `runs` (from the box's left, `left` in the pixmap), clearing it.
+#[inline(always)]
 fn partial(src: &Src, runs: &mut [u8], left: usize, px: &mut [[u8; 4]], l: usize, row: usize) {
     let runs = &mut runs[l..l + px.len()];
     match *src {
@@ -1871,6 +1916,24 @@ fn full_ranges(rows: &mut Rows, w: usize) {
         both,
     } = rows;
     full.clear();
+    // One span on each sub-scanline (a convex shape's row): the overlap of their full pixels.
+    if let [a, b, c, d] = held[..]
+        && a.1 != b.1
+        && b.1 != c.1
+        && c.1 != d.1
+    {
+        let (mut l, mut r) = (0, w);
+        for (x, y, width) in [a, b, c, d] {
+            let (i, start_alpha, n, _, _) = SuperBlitter::parts(x, y, width);
+            let i = i + usize::from(start_alpha != 0);
+            l = l.max(i);
+            r = r.min(i + n);
+        }
+        if l < r {
+            full.push((l, r));
+        }
+        return;
+    }
     let mut lines = 0;
     let mut k = 0;
     while k < held.len() {
@@ -1943,13 +2006,15 @@ fn add(runs: &mut [u8], x: u32, y: u32, width: u32, skip: &[(usize, usize)]) {
         }
     };
     let mut k = i;
-    let first = skip.partition_point(|&(_, r)| r <= i);
-    for &(l, r) in &skip[first..] {
-        if l >= end {
-            break;
+    if !skip.is_empty() {
+        let first = skip.partition_point(|&(_, r)| r <= i);
+        for &(l, r) in &skip[first..] {
+            if l >= end {
+                break;
+            }
+            sat(k, l.max(k));
+            k = r.max(k);
         }
-        sat(k, l.max(k));
-        k = r.max(k);
     }
     sat(k, end.max(k));
     i = end;
