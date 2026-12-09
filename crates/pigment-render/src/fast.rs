@@ -145,17 +145,20 @@ impl Tap {
     }
 }
 
-/// Taps that repeat with a period of `period` outputs (a layer whose step is a multiple of the
-/// target's): for each phase, the longest run of outputs `p + m period` whose taps are the same
-/// weights, bit for bit, on cells one further along per step of `m`. Over such a run four
-/// outputs read four consecutive cells per tap, so they are made with contiguous loads.
+/// Taps that repeat with a period of `period` outputs (a layer whose step `s` is a whole number
+/// of the target's `k`, period `s / k`; or an odd step on 2 pixel cells, period `s`): for each
+/// phase, the longest run of outputs `p + m period` whose taps are the same weights, bit for bit,
+/// on cells `adv` further along per step of `m` (1, or 2 for an odd step). Over such a run four
+/// outputs read four consecutive cells per tap (every other one of eight when `adv` is 2), so
+/// they are made with vector loads.
 struct Phases {
     period: usize,
+    adv: usize,
     runs: Vec<Run>,
 }
 
 /// One phase's run (see [`Phases`]): outputs `p + m period` for `m` in `m0..m1`, whose tap `k`
-/// reads cell `i[k] + m - m0` with weight `w[k]`.
+/// reads cell `i[k] + (m - m0) adv` with weight `w[k]`.
 struct Run {
     p: usize,
     m0: usize,
@@ -165,7 +168,15 @@ struct Run {
 }
 
 impl Phases {
-    fn new(taps: &[Tap], period: usize) -> Phases {
+    /// The phases of `taps` for a layer of step `s` on a target of `k` pixels a value, when they
+    /// repeat (see [`Phases`]).
+    fn of(taps: &[Tap], s: usize, k: usize) -> Option<Phases> {
+        let g = gcd(s, k);
+        let (period, adv) = (s / g, k / g);
+        (adv <= 2).then(|| Phases::new(taps, period, adv))
+    }
+
+    fn new(taps: &[Tap], period: usize, adv: usize) -> Phases {
         let mut runs = Vec::with_capacity(period);
         for p in 0..period.min(taps.len()) {
             let n = (taps.len() - p).div_ceil(period);
@@ -174,7 +185,10 @@ impl Phases {
             for m in 1..=n {
                 let next = m < n && {
                     let (a, b) = (at(m - 1), at(m));
-                    (0..4).all(|k| b.i[k] == a.i[k] + 1 && b.w[k].to_bits() == a.w[k].to_bits())
+                    (0..4).all(|k| {
+                        b.i[k] as usize == a.i[k] as usize + adv
+                            && b.w[k].to_bits() == a.w[k].to_bits()
+                    })
                 };
                 if !next {
                     if m - start > best.1 - best.0 {
@@ -192,7 +206,7 @@ impl Phases {
                 w: t.w.map(F4::splat),
             });
         }
-        Phases { period, runs }
+        Phases { period, adv, runs }
     }
 
     /// `out[x] = taps[x].apply(row)` for `x` in `s0..s1`, bit for bit: the runs four outputs at
@@ -219,22 +233,39 @@ impl Phases {
             if a >= b {
                 continue;
             }
-            // Four outputs at a time: tap `k` reads cells `i[k] + m - m0` on, four at a time,
-            // and the outputs are `pd` apart from `p + a pd`.
-            let n = (b - a) / 4 * 4;
-            let cells = |k: usize| row[r.i[k] + a - r.m0..][..n].as_chunks::<4>().0;
+            // Four outputs at a time: tap `k` reads cells `i[k] + (m - m0) adv` on, four at a
+            // time, and the outputs are `pd` apart from `p + a pd`.
             let mut dst = out[r.p + a * pd..].iter_mut().step_by(pd);
-            for (((c0, c1), c2), c3) in cells(0).iter().zip(cells(1)).zip(cells(2)).zip(cells(3)) {
-                let v = F4::load(c0)
-                    .mul(r.w[0])
-                    .add(F4::load(c1).mul(r.w[1]))
-                    .add(F4::load(c2).mul(r.w[2]))
-                    .add(F4::load(c3).mul(r.w[3]));
+            let mut store = |v: F4| {
                 // The lanes first: `zip` stops on them without taking a fifth output.
                 for (v, o) in v.to_array().into_iter().zip(&mut dst) {
                     *o = v;
                 }
-            }
+            };
+            let sum = |c: [F4; 4]| {
+                c[0].mul(r.w[0])
+                    .add(c[1].mul(r.w[1]))
+                    .add(c[2].mul(r.w[2]))
+                    .add(c[3].mul(r.w[3]))
+            };
+            let first = r.i.map(|i| i + (a - r.m0) * self.adv);
+            let n = if self.adv == 1 {
+                let n = (b - a) / 4 * 4;
+                let cells = first.map(|f| row[f..][..n].as_chunks::<4>().0);
+                for j in 0..n / 4 {
+                    store(sum(cells.map(|c| F4::load(&c[j]))));
+                }
+                n
+            } else {
+                // Eight cells per four outputs, all inside the row.
+                let room = first.iter().map(|&f| row.len() - f).min().unwrap_or(0);
+                let n = ((b - a) / 4).min(room / 8) * 4;
+                let cells = first.map(|f| row[f..][..2 * n].as_chunks::<8>().0);
+                for j in 0..n / 4 {
+                    store(sum(cells.map(|c| F4::evens(&c[j]))));
+                }
+                n
+            };
             for m in a + n..b {
                 one(m, out);
             }
@@ -1427,14 +1458,17 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 .then_some(off)
         })
         .collect();
-    // Per layer whose step is a whole number of target pixels: its taps by phase.
+    // Per layer whose taps repeat (see `Phases::of`): its taps by phase.
     let phases: Vec<Option<Phases>> = layers
         .iter()
         .zip(&tx)
         .zip(&shift)
         .map(|((l, t), sh)| {
             let k = k as usize;
-            (sh.is_none() && l.grid.s % k == 0).then(|| Phases::new(t, l.grid.s / k))
+            if sh.is_some() {
+                return None;
+            }
+            Phases::of(t, l.grid.s, k)
         })
         .collect();
     // Per layer with an edge: its profile per target column and row (the mean over a cell's
@@ -1499,6 +1533,7 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
         }
         for (li, l) in layers.iter().enumerate() {
             let t = ty[li][yy];
+            let flat = l.color.is_some();
             let gw = l.grid.gw;
             // A cell centre on the target's centre: the interpolated row is exactly this one.
             let at = t.i[1] as usize * gw;
@@ -1509,49 +1544,23 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                     &rows[li][pi]
                 }
             };
-            // The alpha plane is the last one; only pixels whose taps reach a cell with alpha
-            // are computed.
-            let last = l.planes.len() - 1;
-            let alpha = row(last);
-            span[li] = match (
-                alpha.iter().position(|&v| v > 0.0),
-                alpha.iter().rposition(|&v| v > 0.0),
-            ) {
-                (Some(c0), Some(c1)) => {
-                    let taps = &tx[li];
-                    let s0 = taps.partition_point(|t| (t.i[3] as usize) < c0);
-                    let s1 = taps.partition_point(|t| (t.i[0] as usize) <= c1);
-                    (s0, s1.max(s0))
+            // The alpha plane is the last one; only pixels whose taps reach a cell with
+            // alpha are computed.
+            let (s0, s1) = reach(row(l.planes.len() - 1), &tx[li]);
+            // A flat layer's identity taps are read in place by the merge, and its edge
+            // profile is applied there.
+            if s0 < s1 && !(flat && shift[li].is_some()) {
+                for (pi, u) in up[li].iter_mut().enumerate() {
+                    let ph = phases[li].as_ref();
+                    upsample_x(row(pi), u, &tx[li], shift[li], ph, s0, s1);
                 }
-                _ => (0, 0),
-            };
-            let (s0, s1) = span[li];
+            }
+            span[li] = (s0, s1);
             if s0 >= s1 {
                 continue;
             }
             x_min = x_min.min(s0);
             x_max = x_max.max(s1);
-            // A flat layer's identity taps are read in place by the merge, and its edge profile
-            // is applied there.
-            let flat = l.color.is_some();
-            if flat && shift[li].is_some() {
-                continue;
-            }
-            for (pi, u) in up[li].iter_mut().enumerate() {
-                let r = row(pi);
-                if let Some(off) = shift[li] {
-                    // Identity taps on consecutive cells: a copy, exactly what `apply` gives.
-                    u[s0..s1].copy_from_slice(&r[s0 + off..s1 + off]);
-                    continue;
-                }
-                if let Some(ph) = &phases[li] {
-                    ph.apply(&tx[li], r, u, s0, s1);
-                    continue;
-                }
-                for (o, t) in u[s0..s1].iter_mut().zip(&tx[li][s0..s1]) {
-                    *o = t.apply(r);
-                }
-            }
             if !flat && let Some((ex, ey)) = &edges[li] {
                 let fy = ey[yy];
                 let ex = &ex[s0..s1];
@@ -1667,6 +1676,46 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 px[k] = (c[k] * opacity * 255.0 + f32::from(px[k]) * ia + 0.5) as u8;
             }
             px[3] = (a * 255.0 + f32::from(px[3]) * ia + 0.5) as u8;
+        }
+    }
+}
+
+/// The target pixels (by their taps along x, `tx`) whose taps reach a cell where `alpha` is
+/// above 0.
+#[inline(never)]
+fn reach(alpha: &[f32], tx: &[Tap]) -> (usize, usize) {
+    match (
+        alpha.iter().position(|&v| v > 0.0),
+        alpha.iter().rposition(|&v| v > 0.0),
+    ) {
+        (Some(c0), Some(c1)) => {
+            let s0 = tx.partition_point(|t| (t.i[3] as usize) < c0);
+            let s1 = tx.partition_point(|t| (t.i[0] as usize) <= c1);
+            (s0, s1.max(s0))
+        }
+        _ => (0, 0),
+    }
+}
+
+/// Row `r` upsampled along x (taps `tx`) into `u` over `s0..s1`: a copy for identity taps on
+/// consecutive cells (from cell `shift`, exactly what the taps give), by phase (`ph`), else tap
+/// by tap.
+fn upsample_x(
+    r: &[f32],
+    u: &mut [f32],
+    tx: &[Tap],
+    shift: Option<usize>,
+    ph: Option<&Phases>,
+    s0: usize,
+    s1: usize,
+) {
+    if let Some(off) = shift {
+        u[s0..s1].copy_from_slice(&r[s0 + off..s1 + off]);
+    } else if let Some(ph) = ph {
+        ph.apply(tx, r, u, s0, s1);
+    } else {
+        for (o, t) in u[s0..s1].iter_mut().zip(&tx[s0..s1]) {
+            *o = t.apply(r);
         }
     }
 }
@@ -3292,18 +3341,33 @@ mod tests {
     #[test]
     fn phases_match_one_tap_at_a_time() {
         let mut rng = crate::rng::Rng::new(5.0);
-        let mut vector = 0;
-        for case in 0..400 {
+        let (mut vector, mut odd) = (0, 0);
+        for case in 0..600 {
             let k = [1usize, 2][case % 2];
-            let s = k * (1 + case / 2 % 8);
-            let n = [1usize, 2, 3, 5, 40, 173][case % 6];
+            // Every third case on 2 pixel cells: an odd step (cells two further per period).
+            let s = if k == 2 && case % 3 == 0 {
+                [3, 5, 7][case / 6 % 3]
+            } else {
+                k * (1 + case / 2 % 8)
+            };
+            let n = if s % k != 0 {
+                [40usize, 173, 9][case / 18 % 3]
+            } else {
+                [1usize, 2, 3, 5, 40, 173][case % 6]
+            };
             let origin = -(s as f64) * 2.0 + [0.0, 0.5, 0.25, 1.0 / 3.0][case % 4] * k as f64;
             let nx = (n * s / k + 8).max(1);
             let centres = (0..nx).map(|i| (i * k) as f64 + 0.5 * k as f64);
             let t = taps(origin, s, n, centres);
             let row: Vec<f32> = (0..n).map(|_| rng.next() as f32 * 2.0 - 0.5).collect();
-            let ph = Phases::new(&t, s / k);
-            vector += ph.runs.iter().filter(|r| r.m1 - r.m0 >= 4).count();
+            let Some(ph) = Phases::of(&t, s, k) else {
+                panic!("case {case}: no phases for step {s} on {k}");
+            };
+            let long = ph.runs.iter().filter(|r| r.m1 - r.m0 >= 4).count();
+            vector += long;
+            if s % k != 0 {
+                odd += long;
+            }
             let s0 = (rng.next() * nx as f64) as usize % nx;
             let s1 = s0 + (rng.next() * (nx - s0 + 1) as f64) as usize % (nx - s0 + 1);
             let mut got = vec![f32::NAN; nx];
@@ -3321,6 +3385,7 @@ mod tests {
             }
         }
         assert!(vector > 100, "runs four or more long: {vector}");
+        assert!(odd > 20, "odd steps' runs four or more long: {odd}");
     }
 
     /// Bilinear onto another grid keeps a constant and a linear ramp.

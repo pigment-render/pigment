@@ -9,7 +9,7 @@
 //! where `self` is NaN, on every target (`o` must not be NaN). `clamp` is `f32::clamp` lane by
 //! lane, on every target: `lo` where `self < lo`, then `hi` where above `hi`, so a NaN or a
 //! negative zero passes through. `lt` gives the lanes where `self < o` as bits 0 to 3 (lane 0
-//! in bit 0); a NaN lane is not less.
+//! in bit 0); a NaN lane is not less. `evens` loads lanes 0, 2, 4 and 6 of eight values.
 
 #[cfg(target_arch = "aarch64")]
 mod imp {
@@ -69,6 +69,15 @@ mod imp {
         #[inline(always)]
         pub fn div(self, o: Self) -> Self {
             unsafe { F4(vdivq_f32(self.0, o.0)) }
+        }
+        #[inline(always)]
+        pub fn evens(a: &[f32; 8]) -> Self {
+            unsafe {
+                F4(vuzp1q_f32(
+                    vld1q_f32(a.as_ptr()),
+                    vld1q_f32(a.as_ptr().add(4)),
+                ))
+            }
         }
         #[inline(always)]
         pub fn lt(self, o: Self) -> u32 {
@@ -186,6 +195,14 @@ mod imp {
         #[inline(always)]
         pub fn div(self, o: Self) -> Self {
             F4(f32x4_div(self.0, o.0))
+        }
+        #[inline(always)]
+        pub fn evens(a: &[f32; 8]) -> Self {
+            let (lo, hi) = (
+                F4::load(&[a[0], a[1], a[2], a[3]]),
+                F4::load(&[a[4], a[5], a[6], a[7]]),
+            );
+            F4(i32x4_shuffle::<0, 2, 4, 6>(lo.0, hi.0))
         }
         #[inline(always)]
         pub fn lt(self, o: Self) -> u32 {
@@ -313,6 +330,10 @@ mod imp {
         #[inline(always)]
         pub fn div(self, o: Self) -> Self {
             F4(std::array::from_fn(|i| self.0[i] / o.0[i]))
+        }
+        #[inline(always)]
+        pub fn evens(a: &[f32; 8]) -> Self {
+            F4([a[0], a[2], a[4], a[6]])
         }
         #[inline(always)]
         pub fn lt(self, o: Self) -> u32 {
