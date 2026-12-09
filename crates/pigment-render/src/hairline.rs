@@ -998,7 +998,7 @@ impl Blit<'_, '_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use tiny_skia as ts;
 
     use crate::cmd::{
@@ -1026,9 +1026,10 @@ mod tests {
     }
 
     /// A random paint: opaque and translucent solids, linear and radial gradients (focus on
-    /// and off the centre, every spread, 1 to 6 stops, opaque or not, some with a transform,
-    /// some degenerate), in a box of `size` pixels.
-    fn random_paint(rng: &mut Rng, size: f32) -> Paint {
+    /// and off the centre, every spread, 1 to 6 stops or 15 to 64, opaque or not, some with a
+    /// transform, a few with one too small to invert finitely, some degenerate), in a box of
+    /// `size` pixels.
+    pub(crate) fn random_paint(rng: &mut Rng, size: f32) -> Paint {
         let kind = rng.next();
         random_paint_of(rng, size, kind)
     }
@@ -1050,7 +1051,12 @@ mod tests {
             return Paint::Solid(colour(rng, opaque));
         }
         let opaque = rng.next() < 0.4;
-        let n = 1 + (rng.next() * 6.0) as usize;
+        // Past `crate::gradient::INLINE_STOPS` now and then, up to 64.
+        let n = if rng.next() < 0.15 {
+            15 + (rng.next() * 50.0) as usize
+        } else {
+            1 + (rng.next() * 6.0) as usize
+        };
         let stops = (0..n)
             .map(|_| Stop {
                 offset: r(rng, -0.2, 1.2),
@@ -1058,16 +1064,23 @@ mod tests {
             })
             .collect();
         let spread = rng.pick(&[Spread::Pad, Spread::Reflect, Spread::Repeat]);
-        let transform = (rng.next() < 0.3).then(|| {
-            [
+        let transform = match rng.next() {
+            v if v < 0.3 => Some([
                 r(rng, 0.5, 1.5),
                 r(rng, -0.4, 0.4),
                 r(rng, -0.4, 0.4),
                 r(rng, 0.5, 1.5),
                 r(rng, -10.0, 10.0),
                 r(rng, -10.0, 10.0),
-            ]
-        });
+            ]),
+            // A scale so small that the device-to-gradient transform is not finite once the
+            // drawing transform moves it (tiny-skia then skips its `transform` stage).
+            v if v < 0.36 => {
+                let k = 10f32.powf(r(rng, -38.0, -35.0));
+                Some([k, 0.0, 0.0, k * r(rng, 0.5, 2.0), 0.0, 0.0])
+            }
+            _ => None,
+        };
         let p = |rng: &mut Rng| r(rng, -0.3, 1.3) * size;
         if kind < 0.65 {
             let (x1, y1) = (p(rng), p(rng));
@@ -1256,6 +1269,7 @@ mod tests {
 
     fn sweep(seed: f64, cases: usize, min_drawn: usize, radial: bool) {
         let mut rng = Rng::new(seed);
+        crate::gradient::tests::SKIPPED.set(0);
         let r = |rng: &mut Rng, a: f64, b: f64| rng.range(a, b) as f32;
         let mut drawn = 0;
         for i in 0..cases {
@@ -1323,6 +1337,9 @@ mod tests {
             drawn += usize::from(did);
         }
         assert!(drawn > min_drawn, "{drawn}");
+        // Gradients whose device-to-gradient transform is not finite (no `transform` stage).
+        let skipped = crate::gradient::tests::SKIPPED.get();
+        assert!(skipped > cases / 400, "{skipped}");
     }
 
     /// The highp mask blend (`blit_v`'s `scale_u8`, which divides by 255) is tiny-skia's to

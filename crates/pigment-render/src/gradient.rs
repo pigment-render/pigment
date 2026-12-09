@@ -34,8 +34,10 @@
 //! which saturates on aarch64 and gives `i32::MIN` with SSE). Those only matter for a `t` that is
 //! NaN or past 2^31, as far from a gradient as a fill can reach.
 //!
-//! Anything else (a non-finite gradient transform, more than [`MAX_STOPS`] stops) is declined
-//! and the caller draws with tiny-skia.
+//! Any number of stops is taken (tiny-skia's are a `Vec` too), and a device-to-gradient
+//! transform that is not finite skips the `transform` stage, as `push_transform` skips it. A
+//! factory returns `None` only where tiny-skia makes no shader or draws nothing (round 17,
+//! track S5b closed the two cases that were declined before).
 //!
 //! Adapted from tiny-skia 0.12.0 (`shaders/gradient.rs`, `shaders/linear_gradient.rs`,
 //! `shaders/radial_gradient.rs`, `pipeline/mod.rs`, `pipeline/blitter.rs`, `pipeline/lowp.rs`,
@@ -51,8 +53,8 @@ use crate::raster;
 use crate::raster::{blend, div255};
 use crate::simd::F4;
 
-/// The most stops after tiny-skia adds its dummy first and last.
-pub(crate) const MAX_STOPS: usize = 16;
+/// How many stops callers keep on the stack before they spill to the heap.
+pub(crate) const INLINE_STOPS: usize = 16;
 
 /// tiny-skia's `DEGENERATE_THRESHOLD`.
 const DEGENERATE: f32 = 1.0 / (1 << 15) as f32;
@@ -102,18 +104,14 @@ pub(crate) struct Gradient {
     highp: bool,
     /// `apply_vector_mask` runs: masked pixels get a transparent colour.
     masked: bool,
-    /// Intervals: `t_values` (the first unused), factors and biases (straight RGBA).
-    len: usize,
-    t: [f32; MAX_STOPS + 1],
-    f: [[f32; 4]; MAX_STOPS + 1],
-    b: [[f32; 4]; MAX_STOPS + 1],
+    /// Intervals: `t_values`, factors and biases (straight RGBA), as many as the stops make.
+    t: Vec<f32>,
+    f: Vec<[f32; 4]>,
+    b: Vec<[f32; 4]>,
 }
 
 /// What a gradient factory makes: a solid colour (a degenerate gradient, or one stop), or a
-/// shader. `None` from a factory: tiny-skia makes no shader (the fill draws nothing), or this
-/// module declines it.
-// Made once per fill on the stack and moved into `crate::raster::Paint`: the size costs nothing.
-#[allow(clippy::large_enum_variant)]
+/// shader. `None` from a factory: tiny-skia makes no shader (the fill draws nothing).
 pub(crate) enum Shader {
     Solid(Color),
     Gradient(Gradient),
@@ -307,8 +305,7 @@ impl Gradient {
     /// `Gradient::new` and `push_stages` for `stops` and `mode` under the gradient transform
     /// `gt`, moved by the fill's `device` (`Shader::transform`, when it is not the identity),
     /// with `points_to_unit` and the stages of `kind`. `None` when tiny-skia draws nothing (a
-    /// singular transform) or this module declines (more than [`MAX_STOPS`] stops with the
-    /// dummies, a non-finite transform).
+    /// singular transform).
     fn new(
         stops: &[(f32, Color)],
         mode: SpreadMode,
@@ -318,25 +315,17 @@ impl Gradient {
         kind: Kind,
     ) -> Option<Gradient> {
         // Dummy first and last stops, so the positions span 0..1.
-        let mut st = [(0f32, Color::TRANSPARENT); MAX_STOPS];
-        let mut n = 0;
-        let mut push = |s: (f32, Color)| {
-            *st.get_mut(n)? = s;
-            n += 1;
-            Some(())
-        };
+        let mut st = Vec::with_capacity(stops.len() + 2);
         let dummy_first = stops[0].0 != 0.0;
         let dummy_last = stops[stops.len() - 1].0 != 1.0;
         if dummy_first {
-            push((0.0, stops[0].1))?;
+            st.push((0.0, stops[0].1));
         }
-        for &s in stops {
-            push(s)?;
-        }
+        st.extend_from_slice(stops);
         if dummy_last {
-            push((1.0, stops[stops.len() - 1].1))?;
+            st.push((1.0, stops[stops.len() - 1].1));
         }
-        let st = &mut st[..n];
+        let n = st.len();
         let colors_are_opaque = st.iter().all(|s| s.1.is_opaque());
         // The last position pinned to 1, the others monotonic (`bound(prev, 1)`).
         let start_index = if dummy_first { 0 } else { 1 };
@@ -369,17 +358,16 @@ impl Gradient {
             opaque: matches!(kind, Kind::Linear) && colors_are_opaque,
             highp,
             masked,
-            len: 0,
-            t: [0.0; MAX_STOPS + 1],
-            f: [[0.0; 4]; MAX_STOPS + 1],
-            b: [[0.0; 4]; MAX_STOPS + 1],
+            t: Vec::with_capacity(n),
+            f: Vec::with_capacity(n),
+            b: Vec::with_capacity(n),
         };
         if n == 2 {
             // `evenly_spaced_2_stop_gradient`: one interval.
             let (c0, c1) = (rgba(st[0].1), rgba(st[1].1));
-            g.f[0] = std::array::from_fn(|k| c1[k] - c0[k]);
-            g.b[0] = c0;
-            g.len = 1;
+            g.t.push(0.0);
+            g.f.push(std::array::from_fn(|k| c1[k] - c0[k]));
+            g.b.push(c0);
         } else {
             // The dummies are folded into the colours before the first and after the last.
             let first = if st[0].1 != st[1].1 { 0 } else { 1 };
@@ -390,12 +378,10 @@ impl Gradient {
             };
             let mut t_l = st[first].0;
             let mut c_l = rgba(st[first].1);
-            let mut len = 0;
             let mut push_interval = |t: f32, f: [f32; 4], b: [f32; 4]| {
-                g.t[len] = t;
-                g.f[len] = f;
-                g.b[len] = b;
-                len += 1;
+                g.t.push(t);
+                g.f.push(f);
+                g.b.push(b);
             };
             push_interval(0.0, [0.0; 4], c_l);
             for i in first..last {
@@ -410,22 +396,23 @@ impl Gradient {
                 c_l = c_r;
             }
             push_interval(t_l.clamp(0.0, 1.0), [0.0; 4], c_l);
-            g.len = len;
         }
 
         // `Shader::transform` (the painter's, for a fill with a transform), then
-        // `push_stages`: the inverse, then `points_to_unit`. A non-finite result skips the
-        // `transform` stage in tiny-skia; that is declined here.
+        // `push_stages`: the inverse, then `points_to_unit`. `push_transform` skips the
+        // `transform` stage for a non-finite result (`t` then reads the device point itself),
+        // as for the identity.
         let gt = if device.is_identity() {
             gt
         } else {
             gt.post_concat(device)
         };
         let ts = gt.invert()?.post_concat(points_to_unit);
+        #[cfg(test)]
         if !ts.is_finite() {
-            return None;
+            tests::SKIPPED.set(tests::SKIPPED.get() + 1);
         }
-        g.ts = (!ts.is_identity()).then_some(ts);
+        g.ts = (ts.is_finite() && !ts.is_identity()).then_some(ts);
         Some(g)
     }
 
@@ -489,7 +476,7 @@ impl Gradient {
     #[inline(always)]
     fn interval(&self, t: f32) -> usize {
         let mut idx = 0;
-        for &tt in &self.t[1..self.len] {
+        for &tt in &self.t[1..] {
             idx += usize::from(t >= tt);
         }
         idx
@@ -733,9 +720,14 @@ fn floor_highp(v: f32) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::rng::Rng;
+
+    thread_local! {
+        /// How many gradients skipped the `transform` stage (not finite), in this thread.
+        pub(crate) static SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     impl Gradient {
         /// The kind's name, and the pipeline, for the tests' tallies.
@@ -770,13 +762,15 @@ mod tests {
         pm
     }
 
-    /// 1 to 14 stops (mostly 2 to 5): offsets inside 0..1 or on its ends, some equal (hard
-    /// stops), colours repeated now and then, alphas opaque, random or zero.
+    /// 1 to 64 stops (mostly 2 to 5; 15 to 64, past the stack's [`INLINE_STOPS`], 8% of the
+    /// time): offsets inside 0..1 or on its ends, some equal (hard stops), colours repeated now
+    /// and then, alphas opaque, random or zero.
     fn random_stops(rng: &mut Rng) -> Vec<(f32, Color)> {
         let n = match rng.next() {
             v if v < 0.05 => 1,
-            v if v < 0.8 => 2 + (rng.next() * 4.0) as usize,
-            _ => 6 + (rng.next() * 9.0) as usize,
+            v if v < 0.74 => 2 + (rng.next() * 4.0) as usize,
+            v if v < 0.92 => 6 + (rng.next() * 9.0) as usize,
+            _ => 15 + (rng.next() * 50.0) as usize,
         };
         let mut offsets: Vec<f32> = (0..n)
             .map(|_| match rng.next() {
@@ -817,11 +811,12 @@ mod tests {
     }
 
     /// A random affine transform: identity, translate, scale, mirror, rotate with skew, or (for
-    /// gradients) near singular or huge.
+    /// gradients) near singular, huge, or so small or large that the device-to-gradient
+    /// transform overflows (tiny-skia then skips its `transform` stage).
     fn random_transform(rng: &mut Rng, wild: bool) -> Transform {
         let (s1, s2, a) = (r(rng, 0.3, 2.5), r(rng, 0.3, 2.5), r(rng, 0.0, 6.3));
         let (tx, ty) = (r(rng, -20.0, 20.0), r(rng, -20.0, 20.0));
-        match (rng.next() * if wild { 8.0 } else { 6.0 }) as u32 {
+        match (rng.next() * if wild { 10.0 } else { 6.0 }) as u32 {
             0 => Transform::identity(),
             1 => Transform::from_translate(tx, ty),
             2 => Transform::from_row(s1, 0.0, 0.0, s2, tx, ty),
@@ -838,9 +833,28 @@ mod tests {
                 let k = 10f32.powf(r(rng, -13.0, -2.0));
                 Transform::from_row(k, 0.0, r(rng, -1.0, 1.0) * k, k, tx, ty)
             }
-            _ => {
+            7 => {
                 let k = 10f32.powf(r(rng, 2.0, 7.0));
                 Transform::from_row(k, r(rng, -1.0, 1.0), 0.0, k * 0.5, tx * k, ty)
+            }
+            8 => {
+                // A scale and translate so small that its inverse (which tiny-skia takes
+                // without a determinant test) or that inverse after `points_to_unit` is not
+                // finite: no `transform` stage.
+                let k = 10f32.powf(r(rng, -38.0, -33.0));
+                Transform::from_row(k, 0.0, 0.0, k * r(rng, 0.5, 2.0), tx, ty)
+            }
+            _ => {
+                // Huge, with a translation that overflows when composed.
+                let k = 10f32.powf(r(rng, 17.0, 19.0));
+                Transform::from_row(
+                    k,
+                    0.0,
+                    r(rng, -1.0, 1.0) * k,
+                    k,
+                    r(rng, -1.0, 1.0) * 3e38,
+                    ty,
+                )
             }
         }
     }
@@ -897,9 +911,10 @@ mod tests {
     #[derive(Default, Debug)]
     struct Tally {
         drawn: std::collections::BTreeMap<&'static str, usize>,
-        declined: usize,
         not_contained: usize,
         nothing: usize,
+        /// Drawn gradients with more than [`INLINE_STOPS`] intervals.
+        many_stops: usize,
         /// Drawn, with the path's box leaving the pixmap (clipped: `crate::clip`).
         clipped: usize,
     }
@@ -928,7 +943,21 @@ mod tests {
             return;
         };
         let Some(mine) = mine else {
-            t.declined += 1;
+            // No shader here: tiny-skia's must draw nothing either (its `push_stages` fails on
+            // a singular device-to-gradient transform).
+            let bg = background(w, h, rng);
+            let mut want = bg.clone();
+            let ts_paint = ts::Paint {
+                shader,
+                anti_alias: true,
+                ..ts::Paint::default()
+            };
+            want.fill_path(path, &ts_paint, ts::FillRule::Winding, device, None);
+            assert!(
+                want.data() == bg.data(),
+                "{case}: tiny-skia draws a shader this module makes nothing of"
+            );
+            t.nothing += 1;
             return;
         };
         let (paint, name) = match mine {
@@ -941,6 +970,7 @@ mod tests {
             }
             Shader::Gradient(g) => {
                 let name = g.name();
+                t.many_stops += usize::from(g.t.len() > INLINE_STOPS);
                 (raster::Paint::Gradient(g), name)
             }
         };
@@ -1149,8 +1179,11 @@ mod tests {
     /// shapes under random device transforms.
     #[test]
     fn linear_matches_tiny_skia() {
+        SKIPPED.set(0);
         let t = linear_cases(3.0, 6000, 60.0);
-        println!("{t:?}");
+        println!("{t:?} skipped transform: {}", SKIPPED.get());
+        assert!(t.many_stops > 200, "{t:?}");
+        assert!(SKIPPED.get() > 25, "{}", SKIPPED.get());
         assert!(t.drawn["linear"] > 3000, "{t:?}");
         assert!(t.drawn["solid"] > 100, "{t:?}");
         assert!(t.clipped > 1000, "{t:?}");
@@ -1161,8 +1194,11 @@ mod tests {
     /// and the focus inside, on and outside the circle, zero and tiny radii, every spread.
     #[test]
     fn radial_matches_tiny_skia() {
+        SKIPPED.set(0);
         let t = radial_cases(5.0, 8000, 60.0);
-        println!("{t:?}");
+        println!("{t:?} skipped transform: {}", SKIPPED.get());
+        assert!(t.many_stops > 200, "{t:?}");
+        assert!(SKIPPED.get() > 25, "{}", SKIPPED.get());
         for kind in [
             "radial",
             "strip",
