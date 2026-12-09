@@ -1940,7 +1940,8 @@ fn noise_planes(
     };
     let unit = |l: [f32; 4]| l.map(|c| c / 255.0);
     let t = Turbulence::new(src.seed);
-    let te = ExactTurbulence::new(src.seed);
+    // resvg's own lattice, for stitched tiles only.
+    let te = src.stitch.then(|| ExactTurbulence::new(src.seed));
     let (fx, fy) = (
         f64::from(src.base_frequency[0]),
         f64::from(src.base_frequency[1]),
@@ -1971,7 +1972,7 @@ fn noise_planes(
         dyn Fn(&[crate::turb::Axis], &[crate::turb::Axis], Pos, usize, usize) -> [f32; 4] + 'a;
     let sums: &Sums = &|xa, ya, pos, i, j| {
         let (dx, dy, ux, uy) = pos;
-        if src.stitch {
+        if let Some(te) = &te {
             // resvg's stitch wrap depends on the pixel's place in the region.
             let s = te.sums(ux[i], uy[j], dx[i] - b.x0 as f64, dy[j] - b.y0 as f64, &pe);
             s.map(|v| v as f32)
