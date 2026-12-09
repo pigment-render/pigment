@@ -70,8 +70,8 @@
 //! OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 //! POSSIBILITY OF SUCH DAMAGE.
 
-use tiny_skia as ts;
-use ts::Point;
+use crate::geom;
+use geom::Point;
 
 use crate::clip::{Clip, Piece, clip_edge};
 use crate::gradient::Gradient;
@@ -139,7 +139,7 @@ impl Outline {
         cy: f32,
         rx: f32,
         ry: f32,
-        ts: ts::Transform,
+        ts: geom::Transform,
         width: u32,
         height: u32,
     ) -> Option<Outline> {
@@ -155,7 +155,7 @@ impl Outline {
         cy: f32,
         rx: f32,
         ry: f32,
-        ts: ts::Transform,
+        ts: geom::Transform,
         width: u32,
         height: u32,
         max_side: u32,
@@ -267,7 +267,7 @@ impl Outline {
     }
 
     /// tiny-skia-path's `Transform::map_points`, branch for branch.
-    fn map(&mut self, ts: ts::Transform) {
+    fn map(&mut self, ts: geom::Transform) {
         let f: &dyn Fn(Point) -> Point = if ts.is_identity() {
             return;
         } else if ts.is_translate() {
@@ -310,7 +310,7 @@ impl Outline {
 // Made once per fill on the stack, never stored in bulk: the size difference costs nothing.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Paint {
-    Solid(ts::Color),
+    Solid(geom::Color),
     Radial(Radial),
     Gradient(Gradient),
 }
@@ -372,7 +372,7 @@ thread_local! {
 
 /// Fill `o` with `paint`, anti-aliased, source-over onto `pm`: the bytes tiny-skia's
 /// `fill_path` writes for the same path and paint.
-pub(crate) fn fill(pm: &mut ts::PixmapMut, o: &Outline, paint: &Paint) {
+pub(crate) fn fill(pm: &mut geom::PixmapMut, o: &Outline, paint: &Paint) {
     SCRATCH.with_borrow_mut(|s| {
         let edges = &mut s.edges;
         edges.clear();
@@ -413,11 +413,11 @@ const TOO_BIG: f32 = f32::MAX * 0.25;
 /// far-path guard (`draw::in_range`) declines first every path whose box tiny-skia's 32-bit
 /// arithmetic would walk wrongly; on the rest, the box here is tiny-skia's own ([`fill_tile`]).
 pub(crate) fn fill_path(
-    pm: &mut ts::PixmapMut,
-    path: &ts::Path,
+    pm: &mut geom::PixmapMut,
+    path: &geom::Path,
     even_odd: bool,
     paint: &Paint,
-    tile_paint: &mut dyn FnMut(&[ts::Transform]) -> Option<Paint>,
+    tile_paint: &mut dyn FnMut(&[geom::Transform]) -> Option<Paint>,
 ) {
     let (w, h) = (pm.width(), pm.height());
     // The painter's checks: empty paths and horizontal or vertical lines draw nothing, nor does
@@ -445,7 +445,7 @@ pub(crate) fn fill_path(
     for y in (0..h).step_by(MAX_PIXMAP as usize) {
         for x in (0..w).step_by(MAX_PIXMAP as usize) {
             let tile = (x, y, (w - x).min(MAX_PIXMAP), (h - y).min(MAX_PIXMAP));
-            let to = ts::Transform::from_translate(-(x as f32), -(y as f32));
+            let to = geom::Transform::from_translate(-(x as f32), -(y as f32));
             let Some(moved) = path.transform(to) else {
                 return;
             };
@@ -455,7 +455,7 @@ pub(crate) fn fill_path(
             } else if let Some(p) = tile_paint(&moves) {
                 fill_tile(pm, &moved, tile, even_odd, &p);
             }
-            let back = ts::Transform::from_translate(x as f32, y as f32);
+            let back = geom::Transform::from_translate(x as f32, y as f32);
             let Some(back_path) = moved.transform(back) else {
                 return;
             };
@@ -470,8 +470,8 @@ pub(crate) fn fill_path(
 /// (`path_contained_in_clip`) the edges are built as they are; otherwise each is clipped to the
 /// tile first, and only the box's part on the tile is walked.
 fn fill_tile(
-    pm: &mut ts::PixmapMut,
-    path: &ts::Path,
+    pm: &mut geom::PixmapMut,
+    path: &geom::Path,
     tile: (u32, u32, u32, u32),
     even_odd: bool,
     paint: &Paint,
@@ -480,7 +480,7 @@ fn fill_tile(
     // path_aa's `ir`, as tiny-skia makes it in `i32`: rounded out (saturating), at least one
     // pixel a side, then its part on the tile. A box it cannot make draws nothing.
     let b = path.bounds();
-    let Some(ir) = ts::Rect::from_ltrb(
+    let Some(ir) = geom::Rect::from_ltrb(
         b.left().floor(),
         b.top().floor(),
         b.right().ceil(),
@@ -489,7 +489,7 @@ fn fill_tile(
     .and_then(|r| r.round_out()) else {
         return;
     };
-    let Some(clip) = ts::IntRect::from_xywh(0, 0, tw, th) else {
+    let Some(clip) = geom::IntRect::from_xywh(0, 0, tw, th) else {
         return;
     };
     let Some(on) = ir.intersect(&clip) else {
@@ -561,34 +561,34 @@ fn push_clipped(edges: &mut Vec<Edge>, piece: Piece) -> bool {
 /// `PathEdgeIter`: each line, quad and cubic of `path` from the point before it, every contour
 /// closed with a line back to its start.
 #[inline(always)]
-fn path_edges(path: &ts::Path, mut f: impl FnMut(Piece)) {
+fn path_edges(path: &geom::Path, mut f: impl FnMut(Piece)) {
     let (mut last, mut start, mut open) = (Point::zero(), Point::zero(), false);
     for seg in path.segments() {
         match seg {
-            ts::PathSegment::MoveTo(p) => {
+            geom::PathSegment::MoveTo(p) => {
                 if open {
                     f(Piece::Line(last, start));
                     open = false;
                 }
                 (start, last) = (p, p);
             }
-            ts::PathSegment::Close => {
+            geom::PathSegment::Close => {
                 if open {
                     f(Piece::Line(last, start));
                     open = false;
                 }
             }
-            ts::PathSegment::LineTo(p) => {
+            geom::PathSegment::LineTo(p) => {
                 open = true;
                 f(Piece::Line(last, p));
                 last = p;
             }
-            ts::PathSegment::QuadTo(p1, p) => {
+            geom::PathSegment::QuadTo(p1, p) => {
                 open = true;
                 f(Piece::Quad([last, p1, p]));
                 last = p;
             }
-            ts::PathSegment::CubicTo(p1, p2, p) => {
+            geom::PathSegment::CubicTo(p1, p2, p) => {
                 open = true;
                 f(Piece::Cubic([last, p1, p2, p]));
                 last = p;
@@ -605,7 +605,7 @@ fn path_edges(path: &ts::Path, mut f: impl FnMut(Piece)) {
 /// `origin` of `pm`), blending `paint`. `right_clip` is the tile's width in quarter pixels.
 #[inline(always)]
 fn fill_edges(
-    pm: &mut ts::PixmapMut,
+    pm: &mut geom::PixmapMut,
     s: &mut Scratch,
     ir: (u32, u32, u32, u32),
     origin: usize,
@@ -748,7 +748,7 @@ fn sort_edges(edges: &[Edge], order: &mut Vec<u32>, tmp: &mut Vec<u32>) {
 /// Whether `rect` drawn with `ts` covers every pixel of a `w` x `h` pixmap (and tiny-skia would
 /// not tile it): `ts` only scales and translates, and the mapped rect, computed as tiny-skia maps
 /// the path's points, reaches every edge. Then its anti-aliased fill covers each pixel fully.
-pub(crate) fn covers(rect: ts::Rect, ts: ts::Transform, w: u32, h: u32) -> bool {
+pub(crate) fn covers(rect: geom::Rect, ts: geom::Transform, w: u32, h: u32) -> bool {
     if ts.kx != 0.0 || ts.ky != 0.0 || w > MAX_PIXMAP || h > MAX_PIXMAP {
         return false;
     }
@@ -769,7 +769,7 @@ pub(crate) fn covers(rect: ts::Rect, ts: ts::Transform, w: u32, h: u32) -> bool 
 /// that covers it. Each pixel is then written without being read: the same bytes as filling
 /// `pm` with `under` first. In the four-pixel path the source-over term `div255(d (255 - a))`
 /// of the constant `d` comes from a table by `a`, made with the same steps.
-pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Radial, under: Option<[u8; 4]>) {
+pub(crate) fn fill_cover(pm: &mut geom::PixmapMut, g: &Radial, under: Option<[u8; 4]>) {
     let w = pm.width() as usize;
     let m = &g.ts;
     let (zero, one) = (F4::splat(0.0), F4::splat(1.0));
@@ -848,7 +848,7 @@ pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Radial, under: Option<[u8; 
 
 /// Fill every pixel of `pm` with `color` at full coverage: the bytes tiny-skia writes for a rect
 /// that [`covers`] the pixmap (its memset for an opaque colour, else `source_over_rgba`).
-pub(crate) fn fill_cover_solid(pm: &mut ts::PixmapMut, color: ts::Color) {
+pub(crate) fn fill_cover_solid(pm: &mut geom::PixmapMut, color: geom::Color) {
     let s = premultiplied(color);
     solid_span(pm.data_mut().as_chunks_mut::<4>().0, s, color.is_opaque());
 }
@@ -1633,7 +1633,7 @@ pub(crate) const MAX_STOPS: usize = 8;
 /// per interval between stops.
 pub(crate) struct Radial {
     /// Device to the unit gradient space (`t = |p|`).
-    ts: ts::Transform,
+    ts: geom::Transform,
     /// `pad_x1` runs (the stops are evenly spaced).
     pad: bool,
     /// `premultiply` runs (some stop is not opaque).
@@ -1655,9 +1655,9 @@ impl Radial {
         focus: Point,
         centre: Point,
         r: f32,
-        gt: ts::Transform,
-        stops: &[(f32, ts::Color)],
-        device: ts::Transform,
+        gt: geom::Transform,
+        stops: &[(f32, geom::Color)],
+        device: geom::Transform,
     ) -> Option<Radial> {
         const DEGENERATE: f32 = 1.0 / (1 << 15) as f32;
         if focus != centre || r.is_nan() || r <= DEGENERATE || stops.len() < 2 {
@@ -1665,9 +1665,9 @@ impl Radial {
         }
         gt.invert()?;
         // `Gradient::new`: dummy first and last stops, positions bounded, uniform spacing.
-        let mut st = [(0f32, ts::Color::TRANSPARENT); MAX_STOPS];
+        let mut st = [(0f32, geom::Color::TRANSPARENT); MAX_STOPS];
         let mut n = 0;
-        let mut push = |s: (f32, ts::Color)| {
+        let mut push = |s: (f32, geom::Color)| {
             let slot = st.get_mut(n)?;
             *slot = s;
             n += 1;
@@ -1701,9 +1701,9 @@ impl Radial {
             prev = curr;
         }
 
-        let rgba = |c: ts::Color| [c.red(), c.green(), c.blue(), c.alpha()];
+        let rgba = |c: geom::Color| [c.red(), c.green(), c.blue(), c.alpha()];
         let mut g = Radial {
-            ts: ts::Transform::identity(),
+            ts: geom::Transform::identity(),
             pad: uniform,
             premul: !colors_are_opaque,
             len: 0,
@@ -1758,7 +1758,7 @@ impl Radial {
         };
         let inv_r = 1.0 / r;
         let points_to_unit =
-            ts::Transform::from_translate(-focus.x, -focus.y).post_scale(inv_r, inv_r);
+            geom::Transform::from_translate(-focus.x, -focus.y).post_scale(inv_r, inv_r);
         let ts = gt.invert()?.post_concat(points_to_unit);
         if !ts.is_finite() {
             return None;
@@ -1877,7 +1877,7 @@ struct Rows {
 }
 
 struct SuperBlitter<'a, 'p> {
-    pm: &'a mut ts::PixmapMut<'p>,
+    pm: &'a mut geom::PixmapMut<'p>,
     src: Src<'a>,
     /// The byte of `pm` where the tile's top left pixel starts (0 unless tiled).
     origin: usize,
@@ -1900,7 +1900,7 @@ impl<'a, 'p> SuperBlitter<'a, 'p> {
     /// path_aa's `SuperBlitter` over the pixel box `ir` (`left`, `top`, `width`, `height`) of
     /// the tile at byte `origin` of `pm`, with `runs` all 0 and at least `width + 1` long.
     fn new(
-        pm: &'a mut ts::PixmapMut<'p>,
+        pm: &'a mut geom::PixmapMut<'p>,
         src: Src<'a>,
         ir: (u32, u32, u32, u32),
         origin: usize,
@@ -2215,9 +2215,8 @@ fn add(runs: &mut [u8], x: u32, y: u32, width: u32, skip: &[(usize, usize)]) {
 }
 
 /// `color` premultiplied and in 0..255, as the pipeline's uniform colour holds it.
-fn premultiplied(color: ts::Color) -> [u16; 4] {
-    let s = color.premultiply().to_color_u8();
-    [s.red(), s.green(), s.blue(), s.alpha()].map(u16::from)
+fn premultiplied(color: geom::Color) -> [u16; 4] {
+    color.premultiply().to_color_u8().map(u16::from)
 }
 
 /// One pixel of tiny-skia's solid-colour fill of `s` (premultiplied, 0..255) at coverage `a` (1
@@ -2298,7 +2297,9 @@ const COVERAGE: [u16; 256] = {
 mod tests {
     use super::*;
     use crate::clip::Hit;
+    use crate::geom::oracle::{Own, OwnMut, Ts};
     use crate::rng::Rng;
+    use tiny_skia as ts;
 
     /// A random premultiplied background, so blending reads real destinations.
     fn background(w: u32, h: u32, rng: &mut Rng) -> ts::Pixmap {
@@ -2313,9 +2314,9 @@ mod tests {
 
     /// The ellipse as `draw::fill` builds it for tiny-skia.
     fn ts_path(cx: f32, cy: f32, rx: f32, ry: f32) -> ts::Path {
-        let mut pb = ts::PathBuilder::new();
+        let mut pb = crate::geom::PathBuilder::new();
         crate::draw::ellipse(&mut pb, cx, cy, rx, ry);
-        pb.finish().unwrap()
+        pb.finish().unwrap().ts()
     }
 
     struct Case {
@@ -2405,14 +2406,15 @@ mod tests {
                 let (shader, g) = random_radial(&mut rng, &c);
                 (shader, Paint::Radial(g))
             } else {
-                (ts::Shader::SolidColor(c.color), Paint::Solid(c.color))
+                (ts::Shader::SolidColor(c.color), Paint::Solid(c.color.own()))
             };
             let max_side = if gradient {
                 MAX_RADIAL_SIDE
             } else {
                 MAX_SOLID_SIDE
             };
-            let Some(o) = Outline::ellipse_within(c.cx, c.cy, c.rx, c.ry, c.ts, w, h, max_side)
+            let Some(o) =
+                Outline::ellipse_within(c.cx, c.cy, c.rx, c.ry, c.ts.own(), w, h, max_side)
             else {
                 continue;
             };
@@ -2431,7 +2433,7 @@ mod tests {
                 None,
             );
             let mut got = bg.clone();
-            fill(&mut got.as_mut(), &o, &mine);
+            fill(&mut got.own_mut(), &o, &mine);
             for (g, x) in got
                 .data()
                 .as_chunks::<4>()
@@ -2523,7 +2525,7 @@ mod tests {
                 }
             }
             let (start, segs) = reference_outline(c.cx, c.cy, c.rx, c.ry);
-            let mut pb = ts::PathBuilder::new();
+            let mut pb = crate::geom::PathBuilder::new();
             crate::draw::ellipse(&mut pb, c.cx, c.cy, c.rx, c.ry);
             if let Some(path) = pb.finish() {
                 let got: Vec<(u32, u32)> = path
@@ -2539,11 +2541,11 @@ mod tests {
                 continue;
             }
             if ![c.cx, c.cy, c.rx, c.ry].iter().all(|v| v.is_finite()) {
-                let o = Outline::ellipse(c.cx, c.cy, c.rx, c.ry, c.ts, 300, 200);
+                let o = Outline::ellipse(c.cx, c.cy, c.rx, c.ry, c.ts.own(), 300, 200);
                 assert!(o.is_none(), "Outline::ellipse {i}");
                 continue;
             }
-            if let Some(o) = Outline::ellipse(c.cx, c.cy, c.rx, c.ry, c.ts, 300, 200) {
+            if let Some(o) = Outline::ellipse(c.cx, c.cy, c.rx, c.ry, c.ts.own(), 300, 200) {
                 let mut want = Outline {
                     start,
                     segs: [Seg::Line(start); MAX_SEGS],
@@ -2552,7 +2554,7 @@ mod tests {
                     area: 0.0,
                 };
                 want.segs[..segs.len()].copy_from_slice(&segs);
-                want.map(c.ts);
+                want.map(c.ts.own());
                 assert_eq!(
                     point_bits(o.start, &o.segs[..o.n_segs]),
                     point_bits(want.start, &want.segs[..want.n_segs]),
@@ -2590,7 +2592,8 @@ mod tests {
         for i in 0..3000 {
             let (max_r, kind) = if i % 2 == 0 { (55.0, 4) } else { (2.5, i % 4) };
             let c = random_case(&mut rng, w as f32, h as f32, max_r, kind);
-            let Some(o) = Outline::ellipse_within(c.cx, c.cy, c.rx, c.ry, c.ts, w, h, MAX_SIDE)
+            let Some(o) =
+                Outline::ellipse_within(c.cx, c.cy, c.rx, c.ry, c.ts.own(), w, h, MAX_SIDE)
             else {
                 continue;
             };
@@ -2605,7 +2608,7 @@ mod tests {
             let path = ts_path(c.cx, c.cy, c.rx, c.ry);
             want.fill_path(&path, &paint, ts::FillRule::Winding, c.ts, None);
             let mut got = bg;
-            fill(&mut got.as_mut(), &o, &Paint::Solid(c.color));
+            fill(&mut got.own_mut(), &o, &Paint::Solid(c.color.own()));
             assert!(got.data() == want.data(), "case {i}");
             drawn += 1;
         }
@@ -2694,7 +2697,8 @@ mod tests {
             gt,
         )
         .unwrap();
-        let g = Radial::new(centre, centre, r, gt, &stops, c.ts).unwrap();
+        let own: Vec<_> = stops.iter().map(|&(o, c)| (o, c.own())).collect();
+        let g = Radial::new(centre.own(), centre.own(), r, gt.own(), &own, c.ts.own()).unwrap();
         (shader, g)
     }
 
@@ -2742,7 +2746,7 @@ mod tests {
             let Some(rect) = ts::Rect::from_xywh(x0, y0, rw, rh) else {
                 continue;
             };
-            if !covers(rect, ts, w, h) {
+            if !covers(rect.own(), ts.own(), w, h) {
                 continue;
             }
             let c = Case {
@@ -2776,7 +2780,15 @@ mod tests {
                     ts::Transform::identity(),
                 )
                 .unwrap();
-                let g = Radial::new(centre, centre, r, ts::Transform::identity(), &stops, ts);
+                let own: Vec<_> = stops.iter().map(|&(o, c)| (o, c.own())).collect();
+                let g = Radial::new(
+                    centre.own(),
+                    centre.own(),
+                    r,
+                    crate::geom::Transform::identity(),
+                    &own,
+                    ts.own(),
+                );
                 assert_eq!(g.as_ref().map(|g| g.len), Some(1));
                 (shader, g.unwrap())
             } else {
@@ -2797,7 +2809,7 @@ mod tests {
                 None,
             );
             let mut got = bg.clone();
-            fill_cover(&mut got.as_mut(), &g, None);
+            fill_cover(&mut got.own_mut(), &g, None);
             assert!(
                 got.data() == want.data(),
                 "case {i}: {w}x{h} {ts:?} {rect:?}"
@@ -2819,7 +2831,7 @@ mod tests {
             let mut got = bg.clone();
             let u = u.premultiply().to_color_u8();
             let u = [u.red(), u.green(), u.blue(), u.alpha()];
-            fill_cover(&mut got.as_mut(), &g, Some(u));
+            fill_cover(&mut got.own_mut(), &g, Some(u));
             assert!(got.data() == want.data(), "case {i} over {u:?}");
             checked += 1;
         }
@@ -2827,16 +2839,31 @@ mod tests {
         // Not covering: a rect a pixel short of an edge, or a rotated one.
         let id = ts::Transform::identity();
         let rect = |x, y, w, h| ts::Rect::from_xywh(x, y, w, h).unwrap();
-        assert!(covers(rect(0.0, 0.0, 40.0, 30.0), id, 40, 30));
-        assert!(!covers(rect(0.0, 0.0, 39.5, 30.0), id, 40, 30));
-        assert!(!covers(rect(0.25, 0.0, 40.0, 30.0), id, 40, 30));
+        assert!(covers((rect(0.0, 0.0, 40.0, 30.0)).own(), id.own(), 40, 30));
         assert!(!covers(
-            rect(-9.0, -9.0, 60.0, 50.0),
-            ts::Transform::from_rotate(1.0),
+            (rect(0.0, 0.0, 39.5, 30.0)).own(),
+            id.own(),
             40,
             30
         ));
-        assert!(!covers(rect(0.0, 0.0, 9000.0, 30.0), id, 9000, 30));
+        assert!(!covers(
+            (rect(0.25, 0.0, 40.0, 30.0)).own(),
+            id.own(),
+            40,
+            30
+        ));
+        assert!(!covers(
+            (rect(-9.0, -9.0, 60.0, 50.0)).own(),
+            ts::Transform::from_rotate(1.0).own(),
+            40,
+            30
+        ));
+        assert!(!covers(
+            (rect(0.0, 0.0, 9000.0, 30.0)).own(),
+            id.own(),
+            9000,
+            30
+        ));
     }
 
     /// Outside its case it declines: a box past the pixmap edge, past [`MAX_SIDE`], or on a
@@ -2844,21 +2871,23 @@ mod tests {
     #[test]
     fn declines_what_it_does_not_copy() {
         let id = ts::Transform::identity();
-        assert!(Outline::ellipse(10.0, 10.0, 3.0, 3.0, id, 40, 40).is_some());
-        assert!(Outline::ellipse(1.0, 10.0, 3.0, 3.0, id, 40, 40).is_none());
-        assert!(Outline::ellipse(38.0, 10.0, 3.0, 3.0, id, 40, 40).is_none());
-        assert!(Outline::ellipse(100.0, 100.0, 63.0, 3.0, id, 400, 400).is_some());
-        assert!(Outline::ellipse(100.0, 100.0, 65.0, 3.0, id, 400, 400).is_none());
-        assert!(Outline::ellipse(10.0, 10.0, 3.0, 3.0, id, 9000, 40).is_none());
+        assert!(Outline::ellipse(10.0, 10.0, 3.0, 3.0, id.own(), 40, 40).is_some());
+        assert!(Outline::ellipse(1.0, 10.0, 3.0, 3.0, id.own(), 40, 40).is_none());
+        assert!(Outline::ellipse(38.0, 10.0, 3.0, 3.0, id.own(), 40, 40).is_none());
+        assert!(Outline::ellipse(100.0, 100.0, 63.0, 3.0, id.own(), 400, 400).is_some());
+        assert!(Outline::ellipse(100.0, 100.0, 65.0, 3.0, id.own(), 400, 400).is_none());
+        assert!(Outline::ellipse(10.0, 10.0, 3.0, 3.0, id.own(), 9000, 40).is_none());
         // A solid colour's limit is the pixmap.
-        let solid =
-            |cx, rx, w| Outline::ellipse_within(cx, 100.0, rx, 3.0, id, w, 400, MAX_SOLID_SIDE);
+        let solid = |cx, rx, w| {
+            Outline::ellipse_within(cx, 100.0, rx, 3.0, id.own(), w, 400, MAX_SOLID_SIDE)
+        };
         assert!(solid(1000.0, 999.0, 2000).is_some());
         assert!(solid(1000.0, 1001.0, 2000).is_none());
         assert!(solid(100.0, 3.0, 9000).is_none());
         // A simple radial's limit is `MAX_RADIAL_SIDE`, the pixmap too.
-        let radial =
-            |rx| Outline::ellipse_within(200.0, 200.0, rx, 3.0, id, 400, 400, MAX_RADIAL_SIDE);
+        let radial = |rx| {
+            Outline::ellipse_within(200.0, 200.0, rx, 3.0, id.own(), 400, 400, MAX_RADIAL_SIDE)
+        };
         assert!(radial(199.0).is_some());
         assert!(radial(201.0).is_none());
     }
@@ -2874,7 +2903,7 @@ mod tests {
         let mut rng = Rng::new(23.0);
         let alphas = [0.5, 1.0, 0.013];
         let mut check = |cx: f32, cy: f32, rx: f32, ry: f32, ts: ts::Transform, w: u32, h: u32| {
-            let o = Outline::ellipse_within(cx, cy, rx, ry, ts, w, h, MAX_SOLID_SIDE);
+            let o = Outline::ellipse_within(cx, cy, rx, ry, ts.own(), w, h, MAX_SOLID_SIDE);
             let o = o.unwrap_or_else(|| panic!("declined {cx} {cy} {rx} {ry} {ts:?} {w}x{h}"));
             for a in alphas {
                 let color = ts::Color::from_rgba(0.8, 0.3, 0.6, a).unwrap();
@@ -2888,7 +2917,7 @@ mod tests {
                 let path = ts_path(cx, cy, rx, ry);
                 want.fill_path(&path, &paint, ts::FillRule::Winding, ts, None);
                 let mut got = bg.clone();
-                fill(&mut got.as_mut(), &o, &Paint::Solid(color));
+                fill(&mut got.own_mut(), &o, &Paint::Solid(color.own()));
                 assert!(
                     got.data() == want.data(),
                     "{cx} {cy} {rx} {ry} {ts:?} {w}x{h} alpha {a}"
@@ -2927,7 +2956,10 @@ mod tests {
         }
         // The box rounds out to 2001 on a 2000-wide pixmap: declined, tiny-skia draws it.
         let (cx, rx) = (1000.5, 1000.2);
-        assert!(Outline::ellipse_within(cx, 10.0, rx, 8.0, id, 2000, 20, MAX_SOLID_SIDE).is_none());
+        assert!(
+            Outline::ellipse_within(cx, 10.0, rx, 8.0, id.own(), 2000, 20, MAX_SOLID_SIDE)
+                .is_none()
+        );
         for a in alphas {
             let color = [0.8, 0.3, 0.6, a];
             let bg = background(2000, 20, &mut rng);
@@ -2953,7 +2985,7 @@ mod tests {
             };
             let opts = crate::cmd::DrawOpts::default();
             let solid = crate::cmd::Paint::Solid(color);
-            crate::draw::fill(&mut got.as_mut(), &shape, &solid, &opts, id);
+            crate::draw::fill(&mut got.own_mut(), &shape, &solid, &opts, id.own());
             assert!(got.data() == want.data(), "fallback alpha {a}");
         }
     }
@@ -3020,7 +3052,7 @@ mod tests {
                 rng.next() as f32
             };
             let c = ts::Color::from_rgba(0.9, 0.4, 0.2, a).unwrap();
-            let (s, opaque) = (premultiplied(c), c.is_opaque());
+            let (s, opaque) = (premultiplied(c.own()), c.is_opaque());
             let mut spans = Vec::new();
             for y in 0..(h << SHIFT) {
                 // Mostly one span (the held case), sometimes none or several.
@@ -3057,7 +3089,7 @@ mod tests {
                 full_rows +=
                     usize::from(row.len() == 4 && row.windows(2).all(|p| p[0].1 != p[1].1));
             }
-            let mut pm = bg.as_mut();
+            let mut pm = bg.own_mut();
             let (mut runs, mut rows) = ([0; MAX_SIDE as usize + 1], Rows::default());
             let ir = (0, 0, w, h);
             let mut b =
@@ -3091,7 +3123,7 @@ mod tests {
             (10.0, 3e38, 3.0, 3e38, skew),
         ] {
             assert!(
-                Outline::ellipse(cx, cy, rx, ry, t, 40, 40).is_none(),
+                Outline::ellipse(cx, cy, rx, ry, t.own(), 40, 40).is_none(),
                 "{cx} {cy} {rx} {ry}"
             );
         }
@@ -3105,11 +3137,11 @@ mod tests {
         };
         let paint = crate::cmd::Paint::Solid([1.0, 1.0, 1.0, 1.0]);
         crate::draw::fill(
-            &mut pm.as_mut(),
+            &mut pm.own_mut(),
             &shape,
             &paint,
             &crate::cmd::DrawOpts::default(),
-            id,
+            id.own(),
         );
         assert!(pm.data().iter().all(|&v| v == 0));
     }
@@ -3190,7 +3222,7 @@ mod tests {
                 return pb.finish();
             }
         };
-        crate::draw::path(&shape)
+        crate::draw::path(&shape).map(|p| p.ts())
     }
 
     /// A random transform: identity, translate, scale, non-uniform scale, a mirror, or a
@@ -3284,7 +3316,7 @@ mod tests {
                 let v = |r: &mut Rng| r.next() as f32;
                 let a = if rng.next() < 0.3 { 1.0 } else { v(&mut rng) };
                 let c = ts::Color::from_rgba(v(&mut rng), v(&mut rng), v(&mut rng), a).unwrap();
-                (ts::Shader::SolidColor(c), Paint::Solid(c))
+                (ts::Shader::SolidColor(c), Paint::Solid(c.own()))
             };
             let opaque = matches!(&mine, Paint::Solid(c) if c.is_opaque());
             let radial = matches!(mine, Paint::Radial(_));
@@ -3297,7 +3329,13 @@ mod tests {
             want.fill_path(&path, &paint, rule, ts, None);
             let device = path.clone().transform(ts).unwrap();
             let mut got = bg.clone();
-            fill_path(&mut got.as_mut(), &device, even_odd, &mine, &mut |_| None);
+            fill_path(
+                &mut got.own_mut(),
+                &(&device).own(),
+                even_odd,
+                &mine,
+                &mut |_| None,
+            );
             {
                 if got.data() != want.data() {
                     let diff = got
@@ -3475,7 +3513,7 @@ mod tests {
                 let v = |r: &mut Rng| r.next() as f32;
                 let a = if rng.next() < 0.3 { 1.0 } else { v(&mut rng) };
                 let c = ts::Color::from_rgba(v(&mut rng), v(&mut rng), v(&mut rng), a).unwrap();
-                (ts::Shader::SolidColor(c), Paint::Solid(c))
+                (ts::Shader::SolidColor(c), Paint::Solid(c.own()))
             };
             let paint = ts::Paint {
                 shader,
@@ -3488,7 +3526,13 @@ mod tests {
                 continue;
             };
             let mut got = bg.clone();
-            fill_path(&mut got.as_mut(), &device, even_odd, &mine, &mut |_| None);
+            fill_path(
+                &mut got.own_mut(),
+                &(&device).own(),
+                even_odd,
+                &mine,
+                &mut |_| None,
+            );
             let db = device.bounds();
             if got.data() != want.data() {
                 let diff = (got.data().iter().zip(want.data())).filter(|(a, b)| a != b);
@@ -3632,10 +3676,10 @@ mod tests {
                 want.fill_path(path, &paint, rule, ts::Transform::identity(), None);
                 let mut got = bg.clone();
                 fill_path(
-                    &mut got.as_mut(),
-                    path,
+                    &mut got.own_mut(),
+                    &path.own(),
                     even_odd,
-                    &Paint::Solid(c),
+                    &Paint::Solid(c.own()),
                     &mut |_| None,
                 );
                 assert!(got.data() == want.data(), "path {i}, even-odd {even_odd}");
@@ -3715,10 +3759,10 @@ mod tests {
                 want.fill_path(&path, &paint, rule, ts, None);
                 let mut got = bg.clone();
                 fill_path(
-                    &mut got.as_mut(),
-                    &device,
+                    &mut got.own_mut(),
+                    &(&device).own(),
                     even_odd,
-                    &Paint::Solid(c),
+                    &Paint::Solid(c.own()),
                     &mut |_| None,
                 );
                 assert!(
@@ -3753,10 +3797,10 @@ mod tests {
         for (r, drawn) in [(TOO_BIG.next_up(), false), (1e38, false), (100.0, true)] {
             let mut got = ts::Pixmap::new(20, 20).unwrap();
             fill_path(
-                &mut got.as_mut(),
-                &rect(r),
+                &mut got.own_mut(),
+                &rect(r).own(),
                 false,
-                &Paint::Solid(c),
+                &Paint::Solid(c.own()),
                 &mut |_| None,
             );
             let mut want = ts::Pixmap::new(20, 20).unwrap();
@@ -3857,12 +3901,12 @@ mod tests {
             };
             let bg = background(w, h, &mut rng);
             let mut got = bg.clone();
-            crate::draw::fill(&mut got.as_mut(), &shape, &paint, &opts, base);
+            crate::draw::fill(&mut got.own_mut(), &shape, &paint, &opts, base.own());
             // tiny-skia's own fill of the same path and paint.
             let mut want = bg.clone();
             if let (Some(path), Some(p)) = (
                 crate::draw::path(&shape),
-                crate::draw::ts_paint(&paint, opts.opacity),
+                crate::draw::tests::ts_paint(&paint, opts.opacity),
             ) {
                 let rule = match &shape {
                     Shape::Path {
@@ -3871,7 +3915,7 @@ mod tests {
                     } => ts::FillRule::EvenOdd,
                     _ => ts::FillRule::Winding,
                 };
-                want.fill_path(&path, &p, rule, base, None);
+                want.fill_path(&path.ts(), &p, rule, base, None);
             }
             assert!(got.data() == want.data(), "case {i}: {shape:?} {paint:?}");
         }
@@ -3899,10 +3943,10 @@ mod tests {
         want.fill_path(&path, &paint, ts::FillRule::EvenOdd, id, None);
         let mut got = bg;
         fill_path(
-            &mut got.as_mut(),
-            &path,
+            &mut got.own_mut(),
+            &(&path).own(),
             true,
-            &Paint::Solid(color),
+            &Paint::Solid(color.own()),
             &mut |_| None,
         );
         assert!(got.data() == want.data());
@@ -3997,7 +4041,14 @@ mod tests {
             };
             let bg = background(w, h, &mut rng);
             let mut got = bg.clone();
-            crate::draw::stroke(&mut got.as_mut(), &shape, &paint, &style, &opts, base);
+            crate::draw::stroke(
+                &mut got.own_mut(),
+                &shape,
+                &paint,
+                &style,
+                &opts,
+                base.own(),
+            );
             let mut want = bg.clone();
             let stroke = ts::Stroke {
                 width: style.width,
@@ -4016,9 +4067,9 @@ mod tests {
             };
             if let (Some(path), Some(p)) = (
                 crate::draw::path(&shape),
-                crate::draw::ts_paint(&paint, opts.opacity),
+                crate::draw::tests::ts_paint(&paint, opts.opacity),
             ) {
-                want.stroke_path(&path, &p, &stroke, base, None);
+                want.stroke_path(&path.ts(), &p, &stroke, base, None);
             }
             assert!(got.data() == want.data(), "case {i}: {shape:?} {style:?}");
             outlines += usize::from(style.width > 1.5);
@@ -4033,15 +4084,18 @@ mod tests {
 #[cfg(test)]
 mod exact_circle {
     use super::*;
+    use crate::geom::oracle::{Own, OwnMut, Ts};
     use crate::rng::Rng;
+    use tiny_skia as ts;
 
-    fn fill_exact_circle(pm: &mut ts::PixmapMut, cx: f32, cy: f32, r: f32, color: ts::Color) {
+    fn fill_exact_circle(pm: &mut geom::PixmapMut, cx: f32, cy: f32, r: f32, color: ts::Color) {
+        let color = color.own();
         let o = Outline::ellipse(
             cx,
             cy,
             r,
             r,
-            ts::Transform::identity(),
+            geom::Transform::identity(),
             pm.width(),
             pm.height(),
         )
@@ -4079,7 +4133,7 @@ mod exact_circle {
             let color = ts::Color::from_rgba(1.0, 0.96, 0.91, a).unwrap();
             let bg = ts::Pixmap::new(w, h).unwrap();
             let mut want = bg.clone();
-            let mut pb = ts::PathBuilder::new();
+            let mut pb = geom::PathBuilder::new();
             crate::draw::ellipse(&mut pb, cx, cy, r, r);
             let paint = ts::Paint {
                 shader: ts::Shader::SolidColor(color),
@@ -4087,14 +4141,14 @@ mod exact_circle {
                 ..ts::Paint::default()
             };
             want.fill_path(
-                &pb.finish().unwrap(),
+                &pb.finish().unwrap().ts(),
                 &paint,
                 ts::FillRule::Winding,
                 ts::Transform::identity(),
                 None,
             );
             let mut got = bg.clone();
-            fill_exact_circle(&mut got.as_mut(), cx, cy, r, color);
+            fill_exact_circle(&mut got.own_mut(), cx, cy, r, color);
             drawn += 1;
             for (g, x) in got
                 .data()

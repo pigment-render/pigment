@@ -41,8 +41,8 @@
 //! OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 //! POSSIBILITY OF SUCH DAMAGE.
 
-use tiny_skia as ts;
-use ts::Point;
+use crate::geom;
+use geom::Point;
 
 use crate::stroke::{
     Builder, Verb, Verbs, bounded, chop_cubic_at2, eval_cubic_pos_at, eval_quad_at,
@@ -155,7 +155,7 @@ pub(crate) fn dash(path: Verbs, dash: &Dash, res_scale: f32) -> Option<Builder> 
         }
     }
     // `PathBuilder::finish`.
-    (pb.verbs.len() > 1 && ts::Rect::from_points(&pb.points).is_some()).then_some(pb)
+    (pb.verbs.len() > 1 && geom::Rect::from_points(&pb.points).is_some()).then_some(pb)
 }
 
 /// tiny-skia's `ContourMeasureIter`: the path's contours, one at a time, measured into `m`.
@@ -584,9 +584,11 @@ fn interp(a: f32, b: f32, t: f32) -> f32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::geom::oracle::Own;
     use crate::rng::Rng;
     use crate::stroke::tests::{bits, random_path};
     use crate::stroke::verbs_of;
+    use tiny_skia as ts;
 
     /// A random dash pattern for the oracles: 1 to 4 pairs (odd lists doubled, as SVG does),
     /// mixing ordinary lengths with zeros, tiny and huge ones, and a phase that can be negative,
@@ -652,11 +654,11 @@ pub(crate) mod tests {
                 continue;
             };
             let want = path.dash(&wd, res_scale);
-            verbs_of(&path, &mut verbs);
+            verbs_of(&(&path).own(), &mut verbs);
             let got = dash(
                 Verbs {
                     verbs: &verbs,
-                    points: path.points(),
+                    points: &path.points().iter().map(|p| p.own()).collect::<Vec<_>>(),
                 },
                 &gd,
                 res_scale,
@@ -702,11 +704,11 @@ pub(crate) mod tests {
                 pb.finish().unwrap()
             };
             let want = path.dash(&ts::StrokeDash::new(vec![0.5, 0.5], 0.0).unwrap(), 1.0);
-            verbs_of(&path, &mut verbs);
+            verbs_of(&(&path).own(), &mut verbs);
             let got = dash(
                 Verbs {
                     verbs: &verbs,
-                    points: path.points(),
+                    points: &path.points().iter().map(|p| p.own()).collect::<Vec<_>>(),
                 },
                 &Dash::new(vec![0.5, 0.5], 0.0).unwrap(),
                 1.0,

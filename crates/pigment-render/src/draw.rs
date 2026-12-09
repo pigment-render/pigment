@@ -12,11 +12,10 @@
 //! conversion, so declining all of them is a deliberate deviation (docs/command-buffer.md, "Far
 //! paths").
 
-use tiny_skia as ts;
+use crate::geom;
 
 use crate::cmd::{
-    Color, DrawOpts, FillRule, LineCap, LineJoin, Matrix, Paint, Segment, Shape, Spread, Stop,
-    StrokeStyle,
+    Color, DrawOpts, FillRule, LineCap, Matrix, Paint, Segment, Shape, Spread, Stop, StrokeStyle,
 };
 use crate::profile::{self, Stage};
 use crate::raster;
@@ -25,17 +24,17 @@ use crate::raster;
 const MITER_LIMIT: f32 = 4.0;
 
 /// An SVG-order matrix as a tiny-skia transform.
-pub(crate) fn transform(m: &Matrix) -> ts::Transform {
-    ts::Transform::from_row(m[0], m[1], m[2], m[3], m[4], m[5])
+pub(crate) fn transform(m: &Matrix) -> geom::Transform {
+    geom::Transform::from_row(m[0], m[1], m[2], m[3], m[4], m[5])
 }
 
 /// Fill `shape` with `paint`. `base` maps user space to device pixels before `opts.transform`.
 pub(crate) fn fill(
-    canvas: &mut ts::PixmapMut,
+    canvas: &mut geom::PixmapMut,
     shape: &Shape,
     paint: &Paint,
     opts: &DrawOpts,
-    base: ts::Transform,
+    base: geom::Transform,
 ) {
     // Opened before the outline is built, so building it counts toward the draw's stage.
     let p = profile::span_top(|| Stage::Fill);
@@ -68,7 +67,7 @@ pub(crate) fn fill(
     }
     if let &Shape::Rect { x, y, w, h, rx } = shape
         && rx.max(0.0) == 0.0
-        && let Some(rect) = ts::Rect::from_xywh(x, y, w, h)
+        && let Some(rect) = geom::Rect::from_xywh(x, y, w, h)
         && raster::covers(rect, ts, canvas.width(), canvas.height())
         && near(rect, ts)
         && let Some(mine) = raster_paint(paint, opts.opacity, ts)
@@ -98,7 +97,7 @@ pub(crate) fn fill(
         &path,
         &mine,
         &mut tiled(paint, opts.opacity, ts),
-        fill_rule(shape),
+        even_odd(shape),
         ts,
     );
 }
@@ -108,8 +107,8 @@ pub(crate) fn fill(
 fn tiled(
     paint: &Paint,
     opacity: f32,
-    ts: ts::Transform,
-) -> impl FnMut(&[ts::Transform]) -> Option<raster::Paint> {
+    ts: geom::Transform,
+) -> impl FnMut(&[geom::Transform]) -> Option<raster::Paint> {
     let mut all = Vec::new();
     move |moves| {
         all.clear();
@@ -131,12 +130,12 @@ fn tiled(
 /// [`in_range`]). The steps it takes for a transform are taken here (the path moved to device
 /// space, then filled with the identity), so the bytes are its own.
 fn fill_path(
-    canvas: &mut ts::PixmapMut,
-    path: &ts::Path,
+    canvas: &mut geom::PixmapMut,
+    path: &geom::Path,
     mine: &raster::Paint,
-    tile_paint: &mut dyn FnMut(&[ts::Transform]) -> Option<raster::Paint>,
-    rule: ts::FillRule,
-    ts: ts::Transform,
+    tile_paint: &mut dyn FnMut(&[geom::Transform]) -> Option<raster::Paint>,
+    even_odd: bool,
+    ts: geom::Transform,
 ) {
     let moved;
     let path = if ts.is_identity() {
@@ -151,13 +150,7 @@ fn fill_path(
     if !in_range(path.bounds(), canvas.width(), canvas.height()) {
         return;
     }
-    raster::fill_path(
-        canvas,
-        path,
-        rule == ts::FillRule::EvenOdd,
-        mine,
-        tile_paint,
-    );
+    raster::fill_path(canvas, path, even_odd, mine, tile_paint);
 }
 
 /// tiny-skia's largest tile side: it fills a wider or taller pixmap one tile at a time.
@@ -178,7 +171,7 @@ const TILE: u32 = 8191;
 /// whose stale edges stay on the runs, or a saturated box whose spans on the pixmap's rows stay
 /// left of its end, draws (wrong coverage, or the right pixels) where this declines
 /// (`tests/r_robust.rs`, `far_*`). Exactness would need tiny-skia's edge builder and walk.
-pub(crate) fn in_range(b: ts::Rect, w: u32, h: u32) -> bool {
+pub(crate) fn in_range(b: geom::Rect, w: u32, h: u32) -> bool {
     let tiled = w > TILE || h > TILE;
     let (mut l, mut t, mut r, mut bt) = (b.left(), b.top(), b.right(), b.bottom());
     let mut y = 0;
@@ -208,11 +201,11 @@ const SATURATE: f32 = 2_147_483_520.0;
 /// One tile of [`in_range`]: `scan::path_aa::fill_path` and `scan::path::fill_path_impl`.
 fn tile_in_range(l: f32, t: f32, r: f32, b: f32, tw: u32, th: u32) -> bool {
     let Some(ir) =
-        ts::Rect::from_ltrb(l.floor(), t.floor(), r.ceil(), b.ceil()).and_then(|r| r.round_out())
+        geom::Rect::from_ltrb(l.floor(), t.floor(), r.ceil(), b.ceil()).and_then(|r| r.round_out())
     else {
         return true;
     };
-    let Some(clip) = ts::IntRect::from_xywh(0, 0, tw, th) else {
+    let Some(clip) = geom::IntRect::from_xywh(0, 0, tw, th) else {
         return true;
     };
     // Off the tile: nothing is walked. (A tile is at most 8191 pixels, so neither the fallback
@@ -256,7 +249,7 @@ const PAIR_EXTENT: f32 = (1 << 24) as f32;
 /// `crate::raster::covers` maps them) are all within [`PAIR_EXTENT`] pixels: past it, a
 /// covering rect is left to the general anti-aliased fill, which drops a rect reaching about
 /// 5.4e8 pixels out (`crate::raster::fill_cover` would not know).
-fn near(rect: ts::Rect, ts: ts::Transform) -> bool {
+fn near(rect: geom::Rect, ts: geom::Transform) -> bool {
     let ends = [
         rect.left() * ts.sx + ts.tx,
         rect.right() * ts.sx + ts.tx,
@@ -273,10 +266,10 @@ fn near(rect: ts::Rect, ts: ts::Transform) -> bool {
 /// covers each pixel fully and writes the opaque colour), so `over` is drawn onto that colour
 /// without reading the canvas.
 pub(crate) fn fill_pair(
-    canvas: &mut ts::PixmapMut,
+    canvas: &mut geom::PixmapMut,
     under: (&Shape, &Paint, &DrawOpts),
     over: (&Shape, &Paint, &DrawOpts),
-    base: ts::Transform,
+    base: geom::Transform,
 ) -> bool {
     let _p = profile::span_top(|| Stage::Fill);
     let (w, h) = (canvas.width(), canvas.height());
@@ -293,7 +286,7 @@ pub(crate) fn fill_pair(
             return None;
         };
         let ts = full_transform(opts, base)?;
-        let rect = ts::Rect::from_xywh(x, y, rw, rh)?;
+        let rect = geom::Rect::from_xywh(x, y, rw, rh)?;
         (rx.max(0.0) == 0.0 && raster::covers(rect, ts, w, h) && near(rect, ts)).then_some(ts)
     };
     let Paint::Solid(c) = under.1 else {
@@ -312,15 +305,14 @@ pub(crate) fn fill_pair(
         return false;
     };
     // Opaque: premultiplying changes nothing.
-    let u = u.to_color_u8();
-    raster::fill_cover(canvas, &g, Some([u.red(), u.green(), u.blue(), u.alpha()]));
+    raster::fill_cover(canvas, &g, Some(u.to_color_u8()));
     true
 }
 
 /// `paint` at `opacity` for `crate::raster`, drawn with `ts`: the shader tiny-skia makes (`ts_paint`),
 /// as `crate::raster` or `crate::gradient` copies it (a solid colour, any linear or radial
 /// gradient). `None` exactly when `ts_paint` is `None` or tiny-skia's shader draws nothing.
-fn raster_paint(paint: &Paint, opacity: f32, ts: ts::Transform) -> Option<raster::Paint> {
+fn raster_paint(paint: &Paint, opacity: f32, ts: geom::Transform) -> Option<raster::Paint> {
     own_paint(paint, opacity, ts, None)
 }
 
@@ -333,14 +325,14 @@ struct Hair<'a> {
     /// `Shader::transform`s of a tiled pixmap (the fill's transform, then the tile's moves),
     /// each `post_concat`ed onto the gradient's transform in turn; the shader is then drawn
     /// with the identity. Empty: drawn with the fill's transform, as a fill is.
-    moves: &'a [ts::Transform],
+    moves: &'a [geom::Transform],
 }
 
 /// [`raster_paint`], or (`hair`) a hairline's paint, which is never `crate::raster::Radial`.
 fn own_paint(
     paint: &Paint,
     opacity: f32,
-    ts: ts::Transform,
+    ts: geom::Transform,
     hair: Option<Hair>,
 ) -> Option<raster::Paint> {
     use crate::gradient::{self, INLINE_STOPS, Shader};
@@ -349,22 +341,22 @@ fn own_paint(
         return None;
     }
     let hair_opacity = hair.and_then(|h| h.opacity);
-    let finish = |mut c: ts::Color| {
+    let finish = |mut c: geom::Color| {
         if let Some(o) = hair_opacity {
             c.apply_opacity(o);
         }
         raster::Paint::Solid(c)
     };
     // The gradient transform and the transform it is drawn with.
-    let place = |gt: ts::Transform| match hair {
+    let place = |gt: geom::Transform| match hair {
         Some(h) if !h.moves.is_empty() => (
             h.moves.iter().fold(gt, |a, m| a.post_concat(*m)),
-            ts::Transform::identity(),
+            geom::Transform::identity(),
         ),
         _ => (gt, ts),
     };
     // The stops on the stack, or past `INLINE_STOPS` on the heap.
-    let (mut small, mut big) = ([(0f32, ts::Color::TRANSPARENT); INLINE_STOPS], Vec::new());
+    let (mut small, mut big) = ([(0f32, geom::Color::TRANSPARENT); INLINE_STOPS], Vec::new());
     // The gradient's geometry: a linear one's ends, or a radial one's focus, centre and radius.
     let (list, geometry, spread, gt, device) = match paint {
         Paint::Solid(c) => return Some(finish(color(c, opacity)?)),
@@ -384,8 +376,8 @@ fn own_paint(
             }
             let (gt, device) = place(gradient_transform(t)?);
             let ends = (
-                ts::Point::from_xy(*x1, *y1),
-                ts::Point::from_xy(*x2, *y2),
+                geom::Point::from_xy(*x1, *y1),
+                geom::Point::from_xy(*x2, *y2),
                 None,
             );
             (list, ends, *spread, gt, device)
@@ -405,7 +397,10 @@ fn own_paint(
                 // SVG: a zero radius paints the last stop's colour.
                 return Some(finish(last));
             }
-            let (focus, centre) = (ts::Point::from_xy(*fx, *fy), ts::Point::from_xy(*cx, *cy));
+            let (focus, centre) = (
+                geom::Point::from_xy(*fx, *fy),
+                geom::Point::from_xy(*cx, *cy),
+            );
             let (gt, device) = place(gradient_transform(t)?);
             // The simple radial (focus on the centre, pad, a few stops) has its own faster copy.
             if hair.is_none()
@@ -418,8 +413,8 @@ fn own_paint(
             (list, (focus, centre, Some(*r)), *spread, gt, device)
         }
     };
-    let mode = spread_mode(spread);
-    let make = |l: &[(f32, ts::Color)]| match geometry {
+    let mode = spread;
+    let make = |l: &[(f32, geom::Color)]| match geometry {
         (p1, p2, None) => gradient::linear(p1, p2, l, mode, gt, device),
         (focus, centre, Some(r)) => gradient::radial(focus, centre, r, l, mode, gt, device),
     };
@@ -439,7 +434,8 @@ fn own_paint(
     Some(match make(list)? {
         Shader::Gradient(g) => raster::Paint::Gradient(g),
         Shader::Solid(_) if matches!(paint, Paint::Linear { .. }) && spread != Spread::Pad => {
-            let (mut small, mut big) = ([(0f32, ts::Color::TRANSPARENT); INLINE_STOPS], Vec::new());
+            let (mut small, mut big) =
+                ([(0f32, geom::Color::TRANSPARENT); INLINE_STOPS], Vec::new());
             let stops = match paint {
                 Paint::Linear { stops, .. } => stops,
                 _ => return None,
@@ -460,13 +456,13 @@ fn own_paint(
 fn own_stops<'a>(
     stops: &[Stop],
     opacity: f32,
-    small: &'a mut [(f32, ts::Color); crate::gradient::INLINE_STOPS],
-    big: &'a mut Vec<(f32, ts::Color)>,
-) -> Option<(&'a mut [(f32, ts::Color)], ts::Color)> {
+    small: &'a mut [(f32, geom::Color); crate::gradient::INLINE_STOPS],
+    big: &'a mut Vec<(f32, geom::Color)>,
+) -> Option<(&'a mut [(f32, geom::Color)], geom::Color)> {
     let list = match small.get_mut(..stops.len()) {
         Some(l) => l,
         None => {
-            big.resize(stops.len(), (0.0, ts::Color::TRANSPARENT));
+            big.resize(stops.len(), (0.0, geom::Color::TRANSPARENT));
             &mut big[..]
         }
     };
@@ -481,18 +477,18 @@ fn own_stops<'a>(
 
 /// Stroke `shape` with `paint`. The fill rule of a path is ignored.
 pub(crate) fn stroke(
-    canvas: &mut ts::PixmapMut,
+    canvas: &mut geom::PixmapMut,
     shape: &Shape,
     paint: &Paint,
     style: &StrokeStyle,
     opts: &DrawOpts,
-    base: ts::Transform,
+    base: geom::Transform,
 ) {
     let p = profile::span_top(|| Stage::Fill);
     let Some(ts) = full_transform(opts, base) else {
         return;
     };
-    let Some(stroke) = ts_stroke(style) else {
+    let Some(stroke) = stroke_style(style) else {
         return;
     };
     let Some(path) = path(shape) else {
@@ -500,9 +496,9 @@ pub(crate) fn stroke(
     };
     profile::retag(&p, || path_stage(&path, ts));
     // tiny-skia's `stroke_path`: dash, then a hairline, or an outline filled.
-    let res_scale = ts::PathStroker::compute_resolution_scale(&ts);
+    let res_scale = ts.resolution_scale();
     let dash = dash(&style.dash, style.dash_offset);
-    if let Some(coverage) = hairline(&stroke, ts) {
+    if let Some(coverage) = hairline(stroke.width, ts) {
         hair(
             canvas,
             &path,
@@ -521,7 +517,7 @@ pub(crate) fn stroke(
     let Some(outline) = crate::stroke::outline(
         &path,
         dash.as_ref(),
-        &(&stroke).into(),
+        &stroke,
         ts,
         res_scale,
         canvas.width(),
@@ -533,14 +529,7 @@ pub(crate) fn stroke(
         return;
     };
     let tile_paint = &mut tiled(paint, opts.opacity, ts);
-    fill_path(
-        canvas,
-        &outline,
-        &mine,
-        tile_paint,
-        ts::FillRule::Winding,
-        ts,
-    );
+    fill_path(canvas, &outline, &mine, tile_paint, false, ts);
 }
 
 /// The hairline branch of tiny-skia's `stroke_path` for `path` (user space) with `paint`, its
@@ -551,15 +540,15 @@ pub(crate) fn stroke(
 /// draws nothing.
 #[allow(clippy::too_many_arguments)]
 fn hair(
-    canvas: &mut ts::PixmapMut,
-    path: &ts::Path,
+    canvas: &mut geom::PixmapMut,
+    path: &geom::Path,
     dash: Option<&crate::dash::Dash>,
     res_scale: f32,
     coverage: f32,
     paint: &Paint,
     cap: LineCap,
     opts: &DrawOpts,
-    ts: ts::Transform,
+    ts: geom::Transform,
 ) -> Option<()> {
     use crate::hairline::{self, Shade};
     let dashed;
@@ -586,7 +575,7 @@ fn hair(
     };
     let (w, h) = (canvas.width(), canvas.height());
     let px = canvas.data_mut().as_chunks_mut::<4>().0;
-    let draw = |px: &mut [[u8; 4]], path: &ts::Path, tile, mine: Option<raster::Paint>| {
+    let draw = |px: &mut [[u8; 4]], path: &geom::Path, tile, mine: Option<raster::Paint>| {
         let shade = match &mine {
             Some(raster::Paint::Solid(c)) => Shade::solid(*c),
             Some(raster::Paint::Gradient(g)) => Shade::Gradient(g),
@@ -615,7 +604,7 @@ fn hair(
     let mut owned = path.clone();
     for y in (0..h).step_by(TILE as usize) {
         for x in (0..w).step_by(TILE as usize) {
-            let to = ts::Transform::from_translate(-(x as f32), -(y as f32));
+            let to = geom::Transform::from_translate(-(x as f32), -(y as f32));
             owned = owned.transform(to)?;
             moves.push(to);
             let hair = Hair {
@@ -625,7 +614,7 @@ fn hair(
             let mine = own_paint(paint, opts.opacity, ts, Some(hair));
             let tile = (x, y, (w - x).min(TILE), (h - y).min(TILE));
             draw(px, &owned, tile, mine);
-            let back = ts::Transform::from_translate(x as f32, y as f32);
+            let back = geom::Transform::from_translate(x as f32, y as f32);
             owned = owned.transform(back)?;
             moves.push(back);
         }
@@ -636,8 +625,8 @@ fn hair(
 /// tiny-skia's `treat_as_hairline` for an anti-aliased stroke of positive width: the stroke's
 /// coverage (the average of the width mapped by `ts` without its translation, both ways) when
 /// both are at most a pixel, else `None`.
-fn hairline(stroke: &ts::Stroke, mut ts: ts::Transform) -> Option<f32> {
-    let fast_len = |p: ts::Point| {
+fn hairline(width: f32, mut ts: geom::Transform) -> Option<f32> {
+    let fast_len = |p: geom::Point| {
         let (x, y) = (p.x.abs(), p.y.abs());
         let (x, y) = if x < y { (y, x) } else { (x, y) };
         x + y * 0.5
@@ -645,8 +634,8 @@ fn hairline(stroke: &ts::Stroke, mut ts: ts::Transform) -> Option<f32> {
     ts.tx = 0.0;
     ts.ty = 0.0;
     let mut points = [
-        ts::Point::from_xy(stroke.width, 0.0),
-        ts::Point::from_xy(0.0, stroke.width),
+        geom::Point::from_xy(width, 0.0),
+        geom::Point::from_xy(0.0, width),
     ];
     ts.map_points(&mut points);
     let (len0, len1) = (fast_len(points[0]), fast_len(points[1]));
@@ -654,7 +643,7 @@ fn hairline(stroke: &ts::Stroke, mut ts: ts::Transform) -> Option<f32> {
 }
 
 /// The profile stage of a top-level path: `Stars` when its device box is small.
-fn path_stage(path: &ts::Path, ts: ts::Transform) -> Stage {
+fn path_stage(path: &geom::Path, ts: geom::Transform) -> Stage {
     let area = path
         .bounds()
         .transform(ts)
@@ -679,8 +668,8 @@ pub(crate) fn bounds(
     shape: &Shape,
     stroke: Option<&StrokeStyle>,
     opts: &DrawOpts,
-    base: ts::Transform,
-) -> Option<ts::Rect> {
+    base: geom::Transform,
+) -> Option<geom::Rect> {
     let ts = full_transform(opts, base)?;
     let mut r = path(shape)?.bounds();
     if let Some(s) = stroke {
@@ -694,7 +683,7 @@ pub(crate) fn bounds(
 }
 
 /// `base * opts.transform`, or `None` when it is singular or not finite (nothing would show).
-pub(crate) fn full_transform(opts: &DrawOpts, base: ts::Transform) -> Option<ts::Transform> {
+pub(crate) fn full_transform(opts: &DrawOpts, base: geom::Transform) -> Option<geom::Transform> {
     let ts = match &opts.transform {
         Some(m) => base.pre_concat(transform(m)),
         None => base,
@@ -704,23 +693,24 @@ pub(crate) fn full_transform(opts: &DrawOpts, base: ts::Transform) -> Option<ts:
 
 /// Finite with a finite inverse. tiny-skia's `invert` alone is not enough: for a scale-translate
 /// matrix with a zero scale it returns an infinite inverse instead of `None`.
-pub(crate) fn invertible(ts: ts::Transform) -> bool {
+pub(crate) fn invertible(ts: geom::Transform) -> bool {
     ts.is_finite() && ts.invert().is_some_and(|inv| inv.is_finite())
 }
 
-fn fill_rule(shape: &Shape) -> ts::FillRule {
-    match shape {
+/// Whether `shape` fills by the even-odd rule (else non-zero).
+fn even_odd(shape: &Shape) -> bool {
+    matches!(
+        shape,
         Shape::Path {
             fill_rule: FillRule::EvenOdd,
             ..
-        } => ts::FillRule::EvenOdd,
-        _ => ts::FillRule::Winding,
-    }
+        }
+    )
 }
 
 /// The outline of `shape` in user space, or `None` when it has nothing to draw.
-pub(crate) fn path(shape: &Shape) -> Option<ts::Path> {
-    let mut pb = ts::PathBuilder::new();
+pub(crate) fn path(shape: &Shape) -> Option<geom::Path> {
+    let mut pb = geom::PathBuilder::new();
     match *shape {
         Shape::Rect { x, y, w, h, rx } => {
             if w <= 0.0 || h <= 0.0 {
@@ -733,7 +723,7 @@ pub(crate) fn path(shape: &Shape) -> Option<ts::Path> {
             if rx > 0.0 && ry > 0.0 {
                 rounded_rect(&mut pb, x, y, w, h, rx, ry);
             } else {
-                pb.push_rect(ts::Rect::from_xywh(x, y, w, h)?);
+                pb.push_rect(geom::Rect::from_xywh(x, y, w, h)?);
             }
         }
         Shape::Ellipse { cx, cy, rx, ry } => {
@@ -759,7 +749,7 @@ pub(crate) fn path(shape: &Shape) -> Option<ts::Path> {
 
 /// Four quarter-ellipse arcs, starting at the rightmost point and going clockwise (on screen),
 /// as usvg converts `<ellipse>`.
-pub(crate) fn ellipse(pb: &mut ts::PathBuilder, cx: f32, cy: f32, rx: f32, ry: f32) {
+pub(crate) fn ellipse(pb: &mut geom::PathBuilder, cx: f32, cy: f32, rx: f32, ry: f32) {
     pb.move_to(cx + rx, cy);
     arc_to(pb, rx, ry, cx, cy + ry);
     arc_to(pb, rx, ry, cx - rx, cy);
@@ -769,7 +759,7 @@ pub(crate) fn ellipse(pb: &mut ts::PathBuilder, cx: f32, cy: f32, rx: f32, ry: f
 }
 
 /// A rect with quarter-ellipse corners, in usvg's order: top edge first, clockwise on screen.
-fn rounded_rect(pb: &mut ts::PathBuilder, x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) {
+fn rounded_rect(pb: &mut geom::PathBuilder, x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) {
     pb.move_to(x + rx, y);
     pb.line_to(x + w - rx, y);
     arc_to(pb, rx, ry, x + w, y + ry);
@@ -785,7 +775,7 @@ fn rounded_rect(pb: &mut ts::PathBuilder, x: f32, y: f32, w: f32, h: f32, rx: f3
 /// SVG's small clockwise arc from the last point to `(x, y)`, as the cubics usvg makes of it
 /// (`crate::arc`, in f64). Small curves far from the origin cover pixels differently when the
 /// control points are rounded differently, so this copies usvg rather than using a handle constant.
-fn arc_to(pb: &mut ts::PathBuilder, rx: f32, ry: f32, x: f32, y: f32) {
+fn arc_to(pb: &mut geom::PathBuilder, rx: f32, ry: f32, x: f32, y: f32) {
     let Some(from) = pb.last_point() else {
         return;
     };
@@ -813,26 +803,14 @@ fn arc_to(pb: &mut ts::PathBuilder, rx: f32, ry: f32, x: f32, y: f32) {
     }
 }
 
-/// tiny-skia's stroke for `style`, or `None` when the width is not positive.
-fn ts_stroke(style: &StrokeStyle) -> Option<ts::Stroke> {
-    if style.width <= 0.0 {
-        return None;
-    }
-    Some(ts::Stroke {
+/// The stroker's parameters for `style` (SVG's miter limit), or `None` when the width is not
+/// positive.
+fn stroke_style(style: &StrokeStyle) -> Option<crate::stroke::Style> {
+    (style.width > 0.0).then_some(crate::stroke::Style {
         width: style.width,
         miter_limit: MITER_LIMIT,
-        line_cap: match style.cap {
-            LineCap::Butt => ts::LineCap::Butt,
-            LineCap::Round => ts::LineCap::Round,
-            LineCap::Square => ts::LineCap::Square,
-        },
-        line_join: match style.join {
-            LineJoin::Miter => ts::LineJoin::Miter,
-            LineJoin::Round => ts::LineJoin::Round,
-            LineJoin::Bevel => ts::LineJoin::Bevel,
-        },
-        // Dashed by `crate::dash`.
-        dash: None,
+        cap: style.cap,
+        join: style.join,
     })
 }
 
@@ -850,107 +828,15 @@ fn dash(array: &[f32], offset: f32) -> Option<crate::dash::Dash> {
     crate::dash::Dash::new(list, offset)
 }
 
-/// tiny-skia's paint for `paint` at `opacity`, or `None` when it paints nothing: the oracle
-/// [`own_paint`] is tested against.
-#[cfg(test)]
-pub(crate) fn ts_paint(paint: &Paint, opacity: f32) -> Option<ts::Paint<'static>> {
-    let opacity = unit(opacity);
-    if opacity == 0.0 {
-        return None;
-    }
-    let shader = match paint {
-        Paint::Solid(c) => ts::Shader::SolidColor(color(c, opacity)?),
-        Paint::Linear {
-            x1,
-            y1,
-            x2,
-            y2,
-            spread,
-            transform: t,
-            stops,
-        } => {
-            let (stops, last) = ts_stops(stops, opacity)?;
-            if x1 == x2 && y1 == y2 {
-                // SVG: a zero length vector paints the last stop's colour.
-                ts::Shader::SolidColor(last)
-            } else {
-                ts::LinearGradient::new(
-                    ts::Point::from_xy(*x1, *y1),
-                    ts::Point::from_xy(*x2, *y2),
-                    stops,
-                    spread_mode(*spread),
-                    gradient_transform(t)?,
-                )?
-            }
-        }
-        Paint::Radial {
-            cx,
-            cy,
-            r,
-            fx,
-            fy,
-            spread,
-            transform: t,
-            stops,
-        } => {
-            let (stops, last) = ts_stops(stops, opacity)?;
-            if *r <= 0.0 {
-                // SVG: a zero radius paints the last stop's colour.
-                ts::Shader::SolidColor(last)
-            } else {
-                ts::RadialGradient::new(
-                    ts::Point::from_xy(*fx, *fy),
-                    0.0,
-                    ts::Point::from_xy(*cx, *cy),
-                    *r,
-                    stops,
-                    spread_mode(*spread),
-                    gradient_transform(t)?,
-                )?
-            }
-        }
-    };
-    Some(ts::Paint {
-        shader,
-        anti_alias: true,
-        ..ts::Paint::default()
-    })
-}
-
 /// The gradient's own transform, or `None` when it is singular (the gradient paints nothing).
-fn gradient_transform(t: &Option<Matrix>) -> Option<ts::Transform> {
-    let ts = t.as_ref().map_or(ts::Transform::identity(), transform);
+fn gradient_transform(t: &Option<Matrix>) -> Option<geom::Transform> {
+    let ts = t.as_ref().map_or(geom::Transform::identity(), transform);
     invertible(ts).then_some(ts)
 }
 
-/// Stops with clamped colours and offsets made non-decreasing (SVG: each offset is at least the
-/// one before it), with `opacity` folded into alpha, and the last stop's colour. `None` when there
-/// are none.
-#[cfg(test)]
-fn ts_stops(stops: &[Stop], opacity: f32) -> Option<(Vec<ts::GradientStop>, ts::Color)> {
-    let last = color(&stops.last()?.color, opacity)?;
-    let mut prev = 0.0f32;
-    let stops = stops
-        .iter()
-        .map(|s| {
-            prev = unit(s.offset).max(prev);
-            Some(ts::GradientStop::new(prev, color(&s.color, opacity)?))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some((stops, last))
-}
-
 /// A straight-alpha colour, each channel clamped to 0..1, with `opacity` folded into alpha.
-fn color(c: &Color, opacity: f32) -> Option<ts::Color> {
-    ts::Color::from_rgba(unit(c[0]), unit(c[1]), unit(c[2]), unit(c[3]) * opacity)
-}
-
-fn spread_mode(s: Spread) -> ts::SpreadMode {
-    match s {
-        Spread::Pad => ts::SpreadMode::Pad,
-        Spread::Reflect => ts::SpreadMode::Reflect,
-        Spread::Repeat => ts::SpreadMode::Repeat,
-    }
+fn color(c: &Color, opacity: f32) -> Option<geom::Color> {
+    geom::Color::from_rgba(unit(c[0]), unit(c[1]), unit(c[2]), unit(c[3]) * opacity)
 }
 
 /// Clamp to 0..1. Decoded numbers are finite, so no NaN reaches here.
@@ -959,10 +845,137 @@ pub(crate) fn unit(v: f32) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cmd::Stop;
+    use crate::geom::oracle::{Own, OwnMut, Ts};
     use crate::rng::Rng;
+    use tiny_skia as ts;
+
+    /// tiny-skia's paint for `paint` at `opacity`, or `None` when it paints nothing: the oracle
+    /// [`own_paint`] is tested against.
+    pub(crate) fn ts_paint(paint: &Paint, opacity: f32) -> Option<ts::Paint<'static>> {
+        let opacity = unit(opacity);
+        if opacity == 0.0 {
+            return None;
+        }
+        let shader = match paint {
+            Paint::Solid(c) => ts::Shader::SolidColor(ts_color(c, opacity)?),
+            Paint::Linear {
+                x1,
+                y1,
+                x2,
+                y2,
+                spread,
+                transform: t,
+                stops,
+            } => {
+                let (stops, last) = ts_stops(stops, opacity)?;
+                if x1 == x2 && y1 == y2 {
+                    // SVG: a zero length vector paints the last stop's colour.
+                    ts::Shader::SolidColor(last)
+                } else {
+                    ts::LinearGradient::new(
+                        ts::Point::from_xy(*x1, *y1),
+                        ts::Point::from_xy(*x2, *y2),
+                        stops,
+                        ts_spread(*spread),
+                        ts_transform(gradient_transform(t)?),
+                    )?
+                }
+            }
+            Paint::Radial {
+                cx,
+                cy,
+                r,
+                fx,
+                fy,
+                spread,
+                transform: t,
+                stops,
+            } => {
+                let (stops, last) = ts_stops(stops, opacity)?;
+                if *r <= 0.0 {
+                    // SVG: a zero radius paints the last stop's colour.
+                    ts::Shader::SolidColor(last)
+                } else {
+                    ts::RadialGradient::new(
+                        ts::Point::from_xy(*fx, *fy),
+                        0.0,
+                        ts::Point::from_xy(*cx, *cy),
+                        *r,
+                        stops,
+                        ts_spread(*spread),
+                        ts_transform(gradient_transform(t)?),
+                    )?
+                }
+            }
+        };
+        Some(ts::Paint {
+            shader,
+            anti_alias: true,
+            ..ts::Paint::default()
+        })
+    }
+
+    /// Stops with clamped colours and offsets made non-decreasing (SVG: each offset is at least the
+    /// one before it), with `opacity` folded into alpha, and the last stop's colour. `None` when there
+    /// are none.
+    fn ts_stops(stops: &[Stop], opacity: f32) -> Option<(Vec<ts::GradientStop>, ts::Color)> {
+        let last = ts_color(&stops.last()?.color, opacity)?;
+        let mut prev = 0.0f32;
+        let stops = stops
+            .iter()
+            .map(|s| {
+                prev = unit(s.offset).max(prev);
+                Some(ts::GradientStop::new(prev, ts_color(&s.color, opacity)?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((stops, last))
+    }
+
+    /// tiny-skia's spread mode for `s`.
+    pub(crate) fn ts_spread(s: Spread) -> ts::SpreadMode {
+        match s {
+            Spread::Pad => ts::SpreadMode::Pad,
+            Spread::Reflect => ts::SpreadMode::Reflect,
+            Spread::Repeat => ts::SpreadMode::Repeat,
+        }
+    }
+
+    /// A straight-alpha colour as tiny-skia's (`color`, for the oracle).
+    pub(crate) fn ts_color(c: &Color, opacity: f32) -> Option<ts::Color> {
+        let c = color(c, opacity)?;
+        ts::Color::from_rgba(c.red(), c.green(), c.blue(), c.alpha())
+    }
+
+    /// A transform as tiny-skia's.
+    pub(crate) fn ts_transform(t: geom::Transform) -> ts::Transform {
+        ts::Transform::from_row(t.sx, t.ky, t.kx, t.sy, t.tx, t.ty)
+    }
+
+    /// tiny-skia's stroke for `style`, or `None` when the width is not positive.
+    fn ts_stroke(style: &StrokeStyle) -> Option<ts::Stroke> {
+        if style.width <= 0.0 {
+            return None;
+        }
+        Some(ts::Stroke {
+            width: style.width,
+            miter_limit: MITER_LIMIT,
+            line_cap: match style.cap {
+                LineCap::Butt => ts::LineCap::Butt,
+                LineCap::Round => ts::LineCap::Round,
+                LineCap::Square => ts::LineCap::Square,
+            },
+            line_join: match style.join {
+                crate::cmd::LineJoin::Miter => ts::LineJoin::Miter,
+                crate::cmd::LineJoin::Round => ts::LineJoin::Round,
+                crate::cmd::LineJoin::Bevel => ts::LineJoin::Bevel,
+            },
+            // Dashed by `crate::dash`.
+            dash: None,
+        })
+    }
 
     /// `fill_pair` draws the bytes of `fill(under)` then `fill(over)` whenever it draws, and
     /// nothing when it declines: random backgrounds, covering and short rects, scale and
@@ -1060,23 +1073,23 @@ mod tests {
             }
             let mut want = bg.clone();
             fill(
-                &mut want.as_mut(),
+                &mut want.own_mut(),
                 &under_shape,
                 &under_paint,
                 &under_opts,
-                base,
+                base.own(),
             );
             fill(
-                &mut want.as_mut(),
+                &mut want.own_mut(),
                 &over_shape,
                 &over_paint,
                 &over_opts,
-                base,
+                base.own(),
             );
             let mut got = bg.clone();
             let under = (&under_shape, &under_paint, &under_opts);
             let over = (&over_shape, &over_paint, &over_opts);
-            if fill_pair(&mut got.as_mut(), under, over, base) {
+            if fill_pair(&mut got.own_mut(), under, over, base.own()) {
                 assert!(got.data() == want.data(), "case {i}");
                 paired += 1;
             } else {
@@ -1150,16 +1163,34 @@ mod tests {
             let mut bg = ts::Pixmap::new(w, h).unwrap();
             bg.fill(ts::Color::from_rgba8(10, 200, 30, 255));
             let mut want = bg.clone();
-            fill(&mut want.as_mut(), &under_shape, &under_paint, &o, base);
-            fill(&mut want.as_mut(), &over_shape, &over_paint, &o, base);
+            fill(
+                &mut want.own_mut(),
+                &under_shape,
+                &under_paint,
+                &o,
+                base.own(),
+            );
+            fill(
+                &mut want.own_mut(),
+                &over_shape,
+                &over_paint,
+                &o,
+                base.own(),
+            );
             let mut got = bg.clone();
             let under = (&under_shape, &under_paint, &o);
             let over = (&over_shape, &over_paint, &o);
-            let drew = fill_pair(&mut got.as_mut(), under, over, base);
+            let drew = fill_pair(&mut got.own_mut(), under, over, base.own());
             assert_eq!(drew, pairs, "extent {m}");
             if !drew {
-                fill(&mut got.as_mut(), &under_shape, &under_paint, &o, base);
-                fill(&mut got.as_mut(), &over_shape, &over_paint, &o, base);
+                fill(
+                    &mut got.own_mut(),
+                    &under_shape,
+                    &under_paint,
+                    &o,
+                    base.own(),
+                );
+                fill(&mut got.own_mut(), &over_shape, &over_paint, &o, base.own());
             }
             assert!(got.data() == want.data(), "extent {m}");
         }
@@ -1217,16 +1248,16 @@ mod tests {
                 let mut want = bg.clone();
                 let path = path(&shape).unwrap();
                 let tp = ts_paint(&paint, 1.0).unwrap();
-                want.fill_path(&path, &tp, ts::FillRule::Winding, base, None);
+                want.fill_path(&path.ts(), &tp, ts::FillRule::Winding, base, None);
                 let mut got = bg.clone();
-                fill(&mut got.as_mut(), &shape, &paint, &o, base);
+                fill(&mut got.own_mut(), &shape, &paint, &o, base.own());
                 assert!(got.data() == want.data(), "extent {m}");
                 // What the sky path drew before it was bounded.
-                let Some(raster::Paint::Radial(g)) = raster_paint(&paint, 1.0, base) else {
+                let Some(raster::Paint::Radial(g)) = raster_paint(&paint, 1.0, base.own()) else {
                     panic!()
                 };
                 let mut old = bg.clone();
-                raster::fill_cover(&mut old.as_mut(), &g, None);
+                raster::fill_cover(&mut old.own_mut(), &g, None);
                 assert_eq!(old.data() == want.data(), same, "extent {m}");
             }
         }
@@ -1267,7 +1298,7 @@ mod tests {
                     for (j, &t) in ends.iter().enumerate() {
                         for &b in &ends[j + 1..] {
                             let rect = ts::Rect::from_ltrb(l, t, r, b).unwrap();
-                            assert!(in_range(rect, w, h), "{rect:?} on {w}x{h}");
+                            assert!(in_range(rect.own(), w, h), "{rect:?} on {w}x{h}");
                         }
                     }
                 }
@@ -1280,8 +1311,15 @@ mod tests {
 
     /// [`fill_path`] with a solid colour, as `fill` calls it.
     fn fill_solid(pm: &mut ts::PixmapMut, path: &ts::Path, c: ts::Color, ts: ts::Transform) {
-        let mine = raster::Paint::Solid(c);
-        fill_path(pm, path, &mine, &mut |_| None, ts::FillRule::Winding, ts);
+        let mine = raster::Paint::Solid(c.own());
+        fill_path(
+            &mut pm.own_mut(),
+            &path.own(),
+            &mine,
+            &mut |_| None,
+            false,
+            ts.own(),
+        );
     }
 
     /// The far paths of [`far_path`] at extents within 2^26 pixels (clipped, and tiled on the
@@ -1302,7 +1340,7 @@ mod tests {
                     let dev = path.clone().transform(ts).unwrap();
                     let b = dev.bounds();
                     // Kind 8 reaches 2e9 pixels at every extent: `far_paths_match_tiny_skia`'s.
-                    if !in_range(b, w, h) {
+                    if !in_range(b.own(), w, h) {
                         continue;
                     }
                     own += 1;
@@ -1385,12 +1423,19 @@ mod tests {
                         cap: LineCap::Butt,
                         join: LineJoin::Miter,
                     };
-                    want.stroke_path(&p, &tsp, &ts_stroke(&style).unwrap(), base, None);
-                    stroke(&mut got.as_mut(), &shape, &paint, &style, &opts, base);
+                    want.stroke_path(&p.ts(), &tsp, &ts_stroke(&style).unwrap(), base, None);
+                    stroke(
+                        &mut got.own_mut(),
+                        &shape,
+                        &paint,
+                        &style,
+                        &opts,
+                        base.own(),
+                    );
                     strokes += 1;
                 } else {
-                    want.fill_path(&p, &tsp, ts::FillRule::Winding, base, None);
-                    fill(&mut got.as_mut(), &shape, &paint, &opts, base);
+                    want.fill_path(&p.ts(), &tsp, ts::FillRule::Winding, base, None);
+                    fill(&mut got.own_mut(), &shape, &paint, &opts, base.own());
                 }
                 assert!(
                     got.data() == want.data(),
@@ -1512,7 +1557,7 @@ mod tests {
                     let c = ts::Color::from_rgba8(200, 10, 10, 200);
                     fill_solid(&mut got.as_mut(), &path, c, ts);
                     let dev = path.clone().transform(ts).unwrap();
-                    if in_range(dev.bounds(), w, h) {
+                    if in_range(dev.bounds().own(), w, h) {
                         let mut want = ts::Pixmap::new(w, h).unwrap();
                         want.fill_path(&path, &paint, ts::FillRule::Winding, ts, None);
                         assert!(
@@ -1579,11 +1624,11 @@ mod tests {
             let tsp = ts_paint(&paint, opacity);
             let moves = [base, ts::Transform::from_translate(-8191.0, 0.0)];
             let mine = [
-                own_paint(&paint, opacity, base, None),
+                own_paint(&paint, opacity, base.own(), None),
                 own_paint(
                     &paint,
                     opacity,
-                    base,
+                    base.own(),
                     Some(Hair {
                         opacity: Some(0.5),
                         moves: &[],
@@ -1592,10 +1637,10 @@ mod tests {
                 own_paint(
                     &paint,
                     opacity,
-                    base,
+                    base.own(),
                     Some(Hair {
                         opacity: None,
-                        moves: &moves,
+                        moves: &moves.map(|m| m.own()),
                     }),
                 ),
             ];
@@ -1618,7 +1663,13 @@ mod tests {
             bg.fill(ts::Color::from_rgba8(20, 90, 160, 200));
             let mut want = bg.clone();
             if let Some(p) = &tsp {
-                want.fill_path(&path(&shape).unwrap(), p, ts::FillRule::Winding, base, None);
+                want.fill_path(
+                    &(path(&shape).unwrap()).ts(),
+                    p,
+                    ts::FillRule::Winding,
+                    base,
+                    None,
+                );
             }
             // Nothing gates on tiny-skia's paint at runtime: where it makes none, neither does
             // this.
@@ -1640,7 +1691,7 @@ mod tests {
                 opacity,
                 transform: None,
             };
-            fill(&mut got.as_mut(), &shape, &paint, &opts, base);
+            fill(&mut got.own_mut(), &shape, &paint, &opts, base.own());
             assert!(
                 got.data() == want.data(),
                 "case {i}: fill {paint:?} {base:?}"

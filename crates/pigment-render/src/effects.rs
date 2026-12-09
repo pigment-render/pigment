@@ -35,7 +35,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use tiny_skia as ts;
+use crate::geom;
 
 use crate::blur;
 use crate::cmd::{ColorSpace, GrainOpts, NoiseKind, NoiseLayersOpts, Op};
@@ -54,7 +54,7 @@ pub(crate) fn noise_layers(
     opts: &NoiseLayersOpts,
     shape: &[Op],
     tgt: &mut Target,
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<(), Error> {
@@ -125,7 +125,7 @@ fn exact_noise_layers(
     b: Bounds,
     opacity: f32,
     tgt: &mut Target,
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<(), Error> {
@@ -152,10 +152,10 @@ pub(crate) fn exact_layers(
     which: &[usize],
     shape: &[Op],
     b: Bounds,
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
-    mut f: impl FnMut(usize, &ts::Pixmap),
+    mut f: impl FnMut(usize, &geom::Pixmap),
 ) -> Result<(), Error> {
     let (w, h) = (b.width(), b.height());
     let (wu, hu) = (w as usize, h as usize);
@@ -282,7 +282,7 @@ fn arithmetic_k1(k1: f32, i1: &mut [u8], i2: &[u8]) {
 pub(crate) fn grain(
     opts: &GrainOpts,
     tgt: &mut Target,
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<(), Error> {
@@ -291,7 +291,7 @@ pub(crate) fn grain(
 
 /// The grain tile's pixel size and the pattern transform (tile pixels to device), or `None` when
 /// the grain draws nothing.
-fn grain_geometry(opts: &GrainOpts, user: ts::Transform) -> Option<(u32, u32, ts::Transform)> {
+fn grain_geometry(opts: &GrainOpts, user: geom::Transform) -> Option<(u32, u32, geom::Transform)> {
     let positive = |v: f32| v > 0.0;
     if draw::unit(opts.opacity) == 0.0 || !positive(opts.tile_w) || !positive(opts.tile_h) {
         return None;
@@ -309,12 +309,12 @@ fn grain_geometry(opts: &GrainOpts, user: ts::Transform) -> Option<(u32, u32, ts
 
 /// Whether the grain draws nothing or is a plain blit of its tile on whole device pixels
 /// ([`blit_tile`]), so it can be applied to any rows on their own (`crate::coarse`'s bands).
-pub(crate) fn grain_blits(opts: &GrainOpts, user: ts::Transform) -> bool {
+pub(crate) fn grain_blits(opts: &GrainOpts, user: geom::Transform) -> bool {
     grain_geometry(opts, user).is_none_or(|(_, _, t)| whole_pixels(t))
 }
 
 /// An unscaled, unrotated transform that moves by whole pixels.
-fn whole_pixels(t: ts::Transform) -> bool {
+fn whole_pixels(t: geom::Transform) -> bool {
     let whole = |v: f32| v == v.trunc() && v.abs() < 1e7;
     t.sx == 1.0 && t.sy == 1.0 && t.kx == 0.0 && t.ky == 0.0 && whole(t.tx) && whole(t.ty)
 }
@@ -323,7 +323,7 @@ fn whole_pixels(t: ts::Transform) -> bool {
 pub(crate) fn grain_rows(
     opts: &GrainOpts,
     tgt: &mut Target,
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
     rows: Option<(i64, i64)>,
@@ -358,21 +358,21 @@ pub(crate) fn grain_rows(
 /// cannot be draws nothing); when the inverse is a translate the pattern samples the nearest
 /// pixel, otherwise ([`bicubic`]) 4 x 4 pixels. Both blend in f32, source-over (`highp`).
 fn pattern_fill(
-    pm: &mut ts::PixmapMut,
-    tile: ts::PixmapRef,
-    pattern: ts::Transform,
+    pm: &mut geom::PixmapMut,
+    tile: geom::PixmapRef,
+    pattern: geom::Transform,
     opacity: f32,
     canvas: (u32, u32),
     origin: (i32, i32),
 ) {
     const TILE: u32 = 8191;
-    let Some(rect) = ts::Rect::from_xywh(0.0, 0.0, canvas.0 as f32, canvas.1 as f32) else {
+    let Some(rect) = geom::Rect::from_xywh(0.0, 0.0, canvas.0 as f32, canvas.1 as f32) else {
         return;
     };
     let (dw, dh) = (pm.width(), pm.height());
     let tiled = dw > TILE || dh > TILE;
-    let to_pm = ts::Transform::from_translate(-origin.0 as f32, -origin.1 as f32);
-    let mut path = ts::PathBuilder::from_rect(rect);
+    let to_pm = geom::Transform::from_translate(-origin.0 as f32, -origin.1 as f32);
+    let mut path = geom::PathBuilder::from_rect(rect);
     let mut shader = pattern;
     if !to_pm.is_identity() {
         // `fill_rect` with a transform is `fill_path`, which moves the path and the shader.
@@ -403,7 +403,7 @@ fn pattern_fill(
         for tx in (0..dw).step_by(step as usize) {
             let (pw, ph) = ((dw - tx).min(step), (dh - ty).min(step));
             if tiled {
-                let m = ts::Transform::from_translate(-(tx as f32), -(ty as f32));
+                let m = geom::Transform::from_translate(-(tx as f32), -(ty as f32));
                 let Some(p) = path.transform(m) else {
                     return;
                 };
@@ -447,7 +447,7 @@ fn pattern_fill(
                 }
             }
             if tiled {
-                let m = ts::Transform::from_translate(tx as f32, ty as f32);
+                let m = geom::Transform::from_translate(tx as f32, ty as f32);
                 let Some(p) = path.transform(m) else {
                     return;
                 };
@@ -541,8 +541,8 @@ fn over_f32(dst: &mut [u8], src: F4, opacity: f32) {
 /// faster. Only device rows `rows` when given. Returns false (nothing drawn) for any other
 /// transform.
 fn blit_tile(
-    tile: &ts::Pixmap,
-    pattern: ts::Transform,
+    tile: &geom::Pixmap,
+    pattern: geom::Transform,
     opacity: f32,
     tgt: &mut Target,
     ctx: &Ctx,
@@ -656,7 +656,7 @@ const TILE_CACHE_LEN: usize = 4;
 type TileKey = [u32; 31];
 
 thread_local! {
-    static TILES: RefCell<Vec<(TileKey, Rc<ts::Pixmap>)>> = const { RefCell::new(Vec::new()) };
+    static TILES: RefCell<Vec<(TileKey, Rc<geom::Pixmap>)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn tile_key(opts: &GrainOpts, tw: u32, th: u32) -> TileKey {
@@ -685,7 +685,7 @@ fn grain_tile(
     tw: u32,
     th: u32,
     pool: &mut Pool,
-) -> Result<Rc<ts::Pixmap>, Error> {
+) -> Result<Rc<geom::Pixmap>, Error> {
     let cacheable = u64::from(tw) * u64::from(th) <= TILE_CACHE_PIXELS;
     let key = tile_key(opts, tw, th);
     if cacheable {
@@ -704,7 +704,7 @@ fn grain_tile(
     if !pool.fits(need) {
         return Err(Error::Size);
     }
-    let mut tile = ts::Pixmap::new(tw, th).ok_or(Error::Size)?;
+    let mut tile = geom::Pixmap::new(tw, th).ok_or(Error::Size)?;
     render_tile(opts, &mut tile);
     let tile = Rc::new(tile);
     if cacheable {
@@ -721,7 +721,7 @@ fn grain_tile(
 
 /// resvg's rendering of the tile: the turbulence over the tile's pixels (noise point = pixel /
 /// scale, the tile is the stitch region), premultiplied, the colour matrix, then into sRGB.
-fn render_tile(opts: &GrainOpts, tile: &mut ts::Pixmap) {
+fn render_tile(opts: &GrainOpts, tile: &mut geom::Pixmap) {
     let (tw, th) = (tile.width() as usize, tile.height() as usize);
     let s = &opts.source;
     let (sx, sy) = (
@@ -758,6 +758,8 @@ fn render_tile(opts: &GrainOpts, tile: &mut ts::Pixmap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::oracle::{Own, OwnMut};
+    use tiny_skia as ts;
 
     /// The fixed-point grain blend at opacity 1 gives the f32 blend's bytes for every
     /// destination byte, source byte and source alpha (all 2^24, each channel and the alpha
@@ -909,9 +911,9 @@ mod tests {
             ts_pattern_fill(&mut want, &tile, pattern, opacity, canvas, origin);
             let mut got = bg.clone();
             pattern_fill(
-                &mut got.as_mut(),
-                tile.as_ref(),
-                pattern,
+                &mut got.own_mut(),
+                tile.as_ref().own(),
+                pattern.own(),
                 opacity,
                 canvas,
                 origin,
