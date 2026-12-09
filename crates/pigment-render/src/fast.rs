@@ -58,6 +58,16 @@ const SUPERSAMPLE: usize = 4;
 /// The largest grid step.
 pub(crate) const MAX_STEP: usize = 16;
 
+/// Turbo: the least blur (device pixels) of a group layer put on a grid coarser than
+/// [`MAX_STEP`], up to [`TURBO_MAX_STEP`] (the nebula's haze, sigma 194 at 1080p and about 119 at
+/// 1179 x 2556). Round 9 measured steps of sigma / 4 failing groups at sigma 24 to 40 only; at
+/// sigma 49 (the nebula's thumbnail) step 32 cost 0.35 dB, so it stays at [`MAX_STEP`] there
+/// (track TC's measurements, Task 11 round 14).
+const TURBO_WIDE_SIGMA: f32 = 96.0;
+
+/// See [`TURBO_WIDE_SIGMA`].
+const TURBO_MAX_STEP: usize = 32;
+
 /// The grid step for content blurred with deviation `sigma` (device pixels).
 pub(crate) fn step(sigma: f32) -> usize {
     let s = (0.75 * sigma).round();
@@ -145,17 +155,20 @@ impl Tap {
     }
 }
 
-/// Taps that repeat with a period of `period` outputs (a layer whose step is a multiple of the
-/// target's): for each phase, the longest run of outputs `p + m period` whose taps are the same
-/// weights, bit for bit, on cells one further along per step of `m`. Over such a run four
-/// outputs read four consecutive cells per tap, so they are made with contiguous loads.
+/// Taps that repeat with a period of `period` outputs (a layer whose step `s` is a whole number
+/// of the target's `k`, period `s / k`; or an odd step on 2 pixel cells, period `s`): for each
+/// phase, the longest run of outputs `p + m period` whose taps are the same weights, bit for bit,
+/// on cells `adv` further along per step of `m` (1, or 2 for an odd step). Over such a run four
+/// outputs read four consecutive cells per tap (every other one of eight when `adv` is 2), so
+/// they are made with vector loads.
 struct Phases {
     period: usize,
+    adv: usize,
     runs: Vec<Run>,
 }
 
 /// One phase's run (see [`Phases`]): outputs `p + m period` for `m` in `m0..m1`, whose tap `k`
-/// reads cell `i[k] + m - m0` with weight `w[k]`.
+/// reads cell `i[k] + (m - m0) adv` with weight `w[k]`.
 struct Run {
     p: usize,
     m0: usize,
@@ -165,7 +178,15 @@ struct Run {
 }
 
 impl Phases {
-    fn new(taps: &[Tap], period: usize) -> Phases {
+    /// The phases of `taps` for a layer of step `s` on a target of `k` pixels a value, when they
+    /// repeat (see [`Phases`]).
+    fn of(taps: &[Tap], s: usize, k: usize) -> Option<Phases> {
+        let g = gcd(s, k);
+        let (period, adv) = (s / g, k / g);
+        (adv <= 2).then(|| Phases::new(taps, period, adv))
+    }
+
+    fn new(taps: &[Tap], period: usize, adv: usize) -> Phases {
         let mut runs = Vec::with_capacity(period);
         for p in 0..period.min(taps.len()) {
             let n = (taps.len() - p).div_ceil(period);
@@ -174,7 +195,10 @@ impl Phases {
             for m in 1..=n {
                 let next = m < n && {
                     let (a, b) = (at(m - 1), at(m));
-                    (0..4).all(|k| b.i[k] == a.i[k] + 1 && b.w[k].to_bits() == a.w[k].to_bits())
+                    (0..4).all(|k| {
+                        b.i[k] as usize == a.i[k] as usize + adv
+                            && b.w[k].to_bits() == a.w[k].to_bits()
+                    })
                 };
                 if !next {
                     if m - start > best.1 - best.0 {
@@ -192,7 +216,7 @@ impl Phases {
                 w: t.w.map(F4::splat),
             });
         }
-        Phases { period, runs }
+        Phases { period, adv, runs }
     }
 
     /// `out[x] = taps[x].apply(row)` for `x` in `s0..s1`, bit for bit: the runs four outputs at
@@ -219,22 +243,39 @@ impl Phases {
             if a >= b {
                 continue;
             }
-            // Four outputs at a time: tap `k` reads cells `i[k] + m - m0` on, four at a time,
-            // and the outputs are `pd` apart from `p + a pd`.
-            let n = (b - a) / 4 * 4;
-            let cells = |k: usize| row[r.i[k] + a - r.m0..][..n].as_chunks::<4>().0;
+            // Four outputs at a time: tap `k` reads cells `i[k] + (m - m0) adv` on, four at a
+            // time, and the outputs are `pd` apart from `p + a pd`.
             let mut dst = out[r.p + a * pd..].iter_mut().step_by(pd);
-            for (((c0, c1), c2), c3) in cells(0).iter().zip(cells(1)).zip(cells(2)).zip(cells(3)) {
-                let v = F4::load(c0)
-                    .mul(r.w[0])
-                    .add(F4::load(c1).mul(r.w[1]))
-                    .add(F4::load(c2).mul(r.w[2]))
-                    .add(F4::load(c3).mul(r.w[3]));
+            let mut store = |v: F4| {
                 // The lanes first: `zip` stops on them without taking a fifth output.
                 for (v, o) in v.to_array().into_iter().zip(&mut dst) {
                     *o = v;
                 }
-            }
+            };
+            let sum = |c: [F4; 4]| {
+                c[0].mul(r.w[0])
+                    .add(c[1].mul(r.w[1]))
+                    .add(c[2].mul(r.w[2]))
+                    .add(c[3].mul(r.w[3]))
+            };
+            let first = r.i.map(|i| i + (a - r.m0) * self.adv);
+            let n = if self.adv == 1 {
+                let n = (b - a) / 4 * 4;
+                let cells = first.map(|f| row[f..][..n].as_chunks::<4>().0);
+                for j in 0..n / 4 {
+                    store(sum(cells.map(|c| F4::load(&c[j]))));
+                }
+                n
+            } else {
+                // Eight cells per four outputs, all inside the row.
+                let room = first.iter().map(|&f| row.len() - f).min().unwrap_or(0);
+                let n = ((b - a) / 4).min(room / 8) * 4;
+                let cells = first.map(|f| row[f..][..2 * n].as_chunks::<8>().0);
+                for j in 0..n / 4 {
+                    store(sum(cells.map(|c| F4::evens(&c[j]))));
+                }
+                n
+            };
             for m in a + n..b {
                 one(m, out);
             }
@@ -442,6 +483,13 @@ fn grid_planes(
 /// at a kink, research section 3.E) must stay under this many levels.
 const MASK_LEVELS: f32 = 0.5;
 
+/// Turbo's [`MASK_LEVELS`] for noise layers' blob shapes: 2 levels, so the nebula's mask is made
+/// on a grid of 5 pixels at 1080p (where Fast's rule asks for every pixel, then sums the cells)
+/// and read bilinearly at each noise grid's cell centres. The mask multiplies noise that is
+/// blurred afterwards, by about a cell or more: on the bench scenes it cost under 0.02 dB of
+/// PSNR and at most a level at the worst pixel (Task 11 round 14).
+const TURBO_MASK_LEVELS: f32 = 2.0;
+
 /// One fill of a noise layers' shape evaluated directly ([`direct_shape`]): an ellipse filled
 /// with a radial gradient that fades to transparent inside it, so its alpha is the gradient's
 /// alpha everywhere (zero outside the ellipse).
@@ -641,7 +689,12 @@ fn direct_shape(shape: &[Op], user: ts::Transform) -> Option<(Vec<Blob>, f32)> {
 /// The largest grid step the [`MASK_LEVELS`] rule allows for a mask whose alpha changes slope by
 /// at most `kink` levels per device pixel: `8 MASK_LEVELS / kink`, 1 to [`MAX_STEP`].
 fn mask_step(kink: f32) -> usize {
-    let h = 8.0 * MASK_LEVELS / kink;
+    mask_step_for(kink, MASK_LEVELS)
+}
+
+/// [`mask_step`] for an error of `levels` in place of [`MASK_LEVELS`].
+fn mask_step_for(kink: f32, levels: f32) -> usize {
+    let h = 8.0 * levels / kink;
     if h.is_nan() {
         1
     } else {
@@ -764,6 +817,13 @@ fn apply_cover(p: &mut [f32], g: &Grid, b: Bounds) {
     }
 }
 
+/// [`bilinear`] from `from` to `to`, each cell then weighted by its share of the box `b`.
+fn resample(p: &[f32], from: &Grid, to: &Grid, b: Bounds) -> Result<Vec<f32>, Error> {
+    let mut out = bilinear(p, from, to)?;
+    apply_cover(&mut out, to, b);
+    Ok(out)
+}
+
 /// `p` (cell centre values on `from`) interpolated bilinearly at the cell centres of `to`
 /// (clamped at the edges of `from`).
 fn bilinear(p: &[f32], from: &Grid, to: &Grid) -> Result<Vec<f32>, Error> {
@@ -826,6 +886,7 @@ fn normalise_edges(
     sigma: f32,
     inside: &Inside,
     b: Bounds,
+    hold: bool,
 ) -> Option<Edge> {
     let _p = profile::span(Stage::Blur);
     let kernels = pass_kernels(sigma, g.s);
@@ -849,12 +910,12 @@ fn normalise_edges(
     let valid = |q: &[f32]| q.iter().any(|&v| v >= MIN_SHARE);
     if !valid(&qx) || !valid(&qy) {
         for p in planes.iter_mut() {
-            extend_edges(p, g, inside);
+            extend_edges(p, g, inside, hold);
         }
         return None;
     }
     for p in planes.iter_mut() {
-        extend_edges_by(p, g, &qx, &qy);
+        extend_edges_by(p, g, &qx, &qy, hold);
     }
     Some(Edge {
         x0: b.x0,
@@ -915,19 +976,20 @@ fn grid_blur(buf: &mut [f32], g: &Grid, sigma: f32, inside: &Inside, tmp: &mut V
 /// is divided by the share; cells outside (or barely inside) are extrapolated linearly from the
 /// two nearest inside ones, per axis. Only pixels inside the box are written, so these cells
 /// only steer the interpolation; without this it would lean towards the zeros past the edge and
-/// darken the last pixels inside.
-fn extend_edges(buf: &mut [f32], g: &Grid, inside: &Inside) {
+/// darken the last pixels inside. With `hold` (Turbo, see [`turbo_holds_edges`]) the cells
+/// outside copy the nearest inside one instead.
+fn extend_edges(buf: &mut [f32], g: &Grid, inside: &Inside, hold: bool) {
     let _p = profile::span(Stage::Blur);
-    extend_edges_by(buf, g, &inside.x, &inside.y);
+    extend_edges_by(buf, g, &inside.x, &inside.y, hold);
 }
 
 /// [`extend_edges`] with the given weights per column (`wx`) and row (`wy`) in place of the
 /// cells' share of the box. Along y the same steps run a row at a time.
-fn extend_edges_by(buf: &mut [f32], g: &Grid, wx: &[f32], wy: &[f32]) {
+fn extend_edges_by(buf: &mut [f32], g: &Grid, wx: &[f32], wy: &[f32], hold: bool) {
     let w = g.gw;
     let fx = EdgeFix::new(wx);
     for row in buf.chunks_exact_mut(w) {
-        fx.line(row);
+        fx.line(row, hold);
     }
     let fy = EdgeFix::new(wy);
     for &(y, f) in &fy.divide {
@@ -946,7 +1008,7 @@ fn extend_edges_by(buf: &mut [f32], g: &Grid, wx: &[f32], wy: &[f32]) {
         };
         let off = if y < a { a * w } else { 0 };
         let va = &src[a * w - off..][..w];
-        if a == b {
+        if a == b || hold {
             dst.copy_from_slice(va);
         } else {
             let vb = &src[b * w - off..][..w];
@@ -986,7 +1048,7 @@ impl EdgeFix {
         EdgeFix { divide, ends }
     }
 
-    fn line(&self, line: &mut [f32]) {
+    fn line(&self, line: &mut [f32], hold: bool) {
         for &(i, f) in &self.divide {
             line[i] /= f;
         }
@@ -995,7 +1057,7 @@ impl EdgeFix {
         };
         let extrapolate = |line: &[f32], a: usize, b: usize, d: f32| {
             let va = line[a];
-            if a == b {
+            if a == b || hold {
                 va
             } else {
                 (va + (va - line[b]) * d).max(0.0)
@@ -1116,7 +1178,11 @@ pub(crate) fn group_layer(
     pool: &mut Pool,
 ) -> Result<Option<ts::Pixmap>, Error> {
     let _p = profile::span(Stage::Group);
-    let s = step(opts.blur);
+    let s = if ctx.turbo && opts.blur >= TURBO_WIDE_SIGMA {
+        (0.75 * opts.blur).round().min(TURBO_MAX_STEP as f32) as usize
+    } else {
+        step(opts.blur)
+    };
     let g = Grid::covering(b, s, ctx.anchor);
     let flat = if opts.color_matrix.is_none() {
         flat_color(children)
@@ -1148,7 +1214,7 @@ pub(crate) fn group_layer(
     let mut tmp = Vec::new();
     for p in planes.iter_mut() {
         grid_blur(p, &g, opts.blur, &inside, &mut tmp);
-        extend_edges(p, &g, &inside);
+        extend_edges(p, &g, &inside, false);
     }
     if let (Some(c), Some(opacity), true) = (flat, direct, strips.is_empty()) {
         let layers = [Layer {
@@ -1427,14 +1493,17 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 .then_some(off)
         })
         .collect();
-    // Per layer whose step is a whole number of target pixels: its taps by phase.
+    // Per layer whose taps repeat (see `Phases::of`): its taps by phase.
     let phases: Vec<Option<Phases>> = layers
         .iter()
         .zip(&tx)
         .zip(&shift)
         .map(|((l, t), sh)| {
             let k = k as usize;
-            (sh.is_none() && l.grid.s % k == 0).then(|| Phases::new(t, l.grid.s / k))
+            if sh.is_some() {
+                return None;
+            }
+            Phases::of(t, l.grid.s, k)
         })
         .collect();
     // Per layer with an edge: its profile per target column and row (the mean over a cell's
@@ -1499,6 +1568,7 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
         }
         for (li, l) in layers.iter().enumerate() {
             let t = ty[li][yy];
+            let flat = l.color.is_some();
             let gw = l.grid.gw;
             // A cell centre on the target's centre: the interpolated row is exactly this one.
             let at = t.i[1] as usize * gw;
@@ -1509,49 +1579,23 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                     &rows[li][pi]
                 }
             };
-            // The alpha plane is the last one; only pixels whose taps reach a cell with alpha
-            // are computed.
-            let last = l.planes.len() - 1;
-            let alpha = row(last);
-            span[li] = match (
-                alpha.iter().position(|&v| v > 0.0),
-                alpha.iter().rposition(|&v| v > 0.0),
-            ) {
-                (Some(c0), Some(c1)) => {
-                    let taps = &tx[li];
-                    let s0 = taps.partition_point(|t| (t.i[3] as usize) < c0);
-                    let s1 = taps.partition_point(|t| (t.i[0] as usize) <= c1);
-                    (s0, s1.max(s0))
+            // The alpha plane is the last one; only pixels whose taps reach a cell with
+            // alpha are computed.
+            let (s0, s1) = reach(row(l.planes.len() - 1), &tx[li]);
+            // A flat layer's identity taps are read in place by the merge, and its edge
+            // profile is applied there.
+            if s0 < s1 && !(flat && shift[li].is_some()) {
+                for (pi, u) in up[li].iter_mut().enumerate() {
+                    let ph = phases[li].as_ref();
+                    upsample_x(row(pi), u, &tx[li], shift[li], ph, s0, s1);
                 }
-                _ => (0, 0),
-            };
-            let (s0, s1) = span[li];
+            }
+            span[li] = (s0, s1);
             if s0 >= s1 {
                 continue;
             }
             x_min = x_min.min(s0);
             x_max = x_max.max(s1);
-            // A flat layer's identity taps are read in place by the merge, and its edge profile
-            // is applied there.
-            let flat = l.color.is_some();
-            if flat && shift[li].is_some() {
-                continue;
-            }
-            for (pi, u) in up[li].iter_mut().enumerate() {
-                let r = row(pi);
-                if let Some(off) = shift[li] {
-                    // Identity taps on consecutive cells: a copy, exactly what `apply` gives.
-                    u[s0..s1].copy_from_slice(&r[s0 + off..s1 + off]);
-                    continue;
-                }
-                if let Some(ph) = &phases[li] {
-                    ph.apply(&tx[li], r, u, s0, s1);
-                    continue;
-                }
-                for (o, t) in u[s0..s1].iter_mut().zip(&tx[li][s0..s1]) {
-                    *o = t.apply(r);
-                }
-            }
             if !flat && let Some((ex, ey)) = &edges[li] {
                 let fy = ey[yy];
                 let ex = &ex[s0..s1];
@@ -1667,6 +1711,46 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
                 px[k] = (c[k] * opacity * 255.0 + f32::from(px[k]) * ia + 0.5) as u8;
             }
             px[3] = (a * 255.0 + f32::from(px[3]) * ia + 0.5) as u8;
+        }
+    }
+}
+
+/// The target pixels (by their taps along x, `tx`) whose taps reach a cell where `alpha` is
+/// above 0.
+#[inline(never)]
+fn reach(alpha: &[f32], tx: &[Tap]) -> (usize, usize) {
+    match (
+        alpha.iter().position(|&v| v > 0.0),
+        alpha.iter().rposition(|&v| v > 0.0),
+    ) {
+        (Some(c0), Some(c1)) => {
+            let s0 = tx.partition_point(|t| (t.i[3] as usize) < c0);
+            let s1 = tx.partition_point(|t| (t.i[0] as usize) <= c1);
+            (s0, s1.max(s0))
+        }
+        _ => (0, 0),
+    }
+}
+
+/// Row `r` upsampled along x (taps `tx`) into `u` over `s0..s1`: a copy for identity taps on
+/// consecutive cells (from cell `shift`, exactly what the taps give), by phase (`ph`), else tap
+/// by tap.
+fn upsample_x(
+    r: &[f32],
+    u: &mut [f32],
+    tx: &[Tap],
+    shift: Option<usize>,
+    ph: Option<&Phases>,
+    s0: usize,
+    s1: usize,
+) {
+    if let Some(off) = shift {
+        u[s0..s1].copy_from_slice(&r[s0 + off..s1 + off]);
+    } else if let Some(ph) = ph {
+        ph.apply(tx, r, u, s0, s1);
+    } else {
+        for (o, t) in u[s0..s1].iter_mut().zip(&tx[s0..s1]) {
+            *o = t.apply(r);
         }
     }
 }
@@ -2337,6 +2421,48 @@ pub(crate) fn too_narrow(opts: &NoiseLayersOpts, b: Bounds) -> bool {
 /// See [`too_narrow`].
 const NARROW_CELLS: usize = 4;
 
+/// Whether a noise layer on step `s` (blur `sigma`) holds the cells outside its box at the
+/// nearest inside cell's value instead of extrapolating them linearly ([`extend_edges_by`]):
+/// only Turbo's layers [`turbo_step`] made coarser. Over their 3 pixel cells the linear step
+/// overshot at a canvas edge (the nebula at 1179 x 2556 read 12 levels off in red at x = 0,
+/// rows 1401 to 1422, where Fast reads 3); held, the worst there is 10, as before the coarser
+/// step (Task 11 round 14, fix round 1).
+fn turbo_holds_edges(turbo: bool, s: usize, sigma: f32) -> bool {
+    turbo && s != layer_step(sigma)
+}
+
+/// Turbo's grid step for a noise layer on `src` that Fast puts on step `s`: the finest grids
+/// (steps 2 to 4, the filaments' layers, about 1.35 blur deviations per cell) half as coarse
+/// again, about 0.9 deviations per cell, so they take under half the turbulence samples and
+/// cells to blur. The filaments are most of the noise work (Task 11 round 14: the nebula's
+/// turbulence at step 2 is 751 x 542 cells against 252 x 182 for the soft layers at step 6).
+///
+/// Only where the noise's finest octave stays at most [`TURBO_CYCLES`] cycles per new cell: a
+/// cell samples the noise at its centre, and an octave near the sampling rate folds onto a slow
+/// wave the blur keeps (the effects tests' gas, whose turbulence makes 0.3 cycles a pixel, read
+/// 46.9 dB at step 3; the nebula's makes 0.05). Coarser still (step 4 for 2) read 12 levels off
+/// at the nebula's canvas edge, where the blur's falloff is extrapolated from the cells, against
+/// 9 at Fast's step.
+fn turbo_step(s: usize, src: &NoiseSource, user: ts::Transform) -> usize {
+    let t = s + s / 2;
+    let (sx, sy) = user.get_scale();
+    let f = (src.base_frequency[0] / sx)
+        .abs()
+        .max((src.base_frequency[1] / sy).abs())
+        * 2f32.powi(src.octaves.clamp(1, 32) as i32 - 1);
+    if (2..=TURBO_COARSEN_MAX).contains(&s) && f * t as f32 <= TURBO_CYCLES {
+        t
+    } else {
+        s
+    }
+}
+
+/// See [`turbo_step`].
+const TURBO_COARSEN_MAX: usize = 4;
+
+/// See [`turbo_step`]: 4 samples or more per cycle of the finest octave.
+const TURBO_CYCLES: f32 = 0.25;
+
 /// The grid step of a noise layer blurred by `blur` (1 when it is not blurred).
 fn layer_step(blur: f32) -> usize {
     if blur >= blur::MIN_SIGMA {
@@ -2365,7 +2491,17 @@ pub(crate) fn noise_layers(
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<(), Error> {
-    let steps: Vec<usize> = opts.layers.iter().map(|l| layer_step(l.blur)).collect();
+    let steps: Vec<usize> = opts
+        .layers
+        .iter()
+        .map(|l| {
+            let s = layer_step(l.blur);
+            match opts.sources.get(l.source as usize) {
+                Some(src) if ctx.turbo => turbo_step(s, src, user),
+                _ => s,
+            }
+        })
+        .collect();
     // One grid, with the shape's alpha on it, per distinct step.
     let mut grids: Vec<(usize, Grid, Vec<f32>)> = Vec::new();
     let mut full = None;
@@ -2426,8 +2562,26 @@ pub(crate) fn noise_layers(
     // A shape of radial-gradient blobs is evaluated directly, never finer than the grids below
     // and coarser where its gradients allow (`MASK_LEVELS`), then interpolated onto them.
     let direct = direct_shape(shape, user);
-    let shared = if distinct.len() > 1 {
-        let f = distinct.iter().fold(0, |a, &b| gcd(a, b));
+    // Turbo: a direct shape on one coarse grid (`TURBO_MASK_LEVELS`), read at every grid's cell
+    // centres.
+    let turbo_mask = match &direct {
+        Some((blobs, kink)) if ctx.turbo => {
+            let h = mask_step_for(*kink, TURBO_MASK_LEVELS);
+            if h > 1 {
+                #[cfg(feature = "measure")]
+                COARSE_MASKS.set(COARSE_MASKS.get() + 1);
+                let gh = Grid::covering(b, h, ctx.anchor);
+                Some((gh, blob_alpha(blobs, &gh, 1, None)?))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let f = distinct.iter().fold(0, |a, &b| gcd(a, b));
+    // Turbo's steps can share no divisor (3 with Fast's 6 and 10): then each grid takes its own
+    // mask, as one drawn at every pixel cost more than the noise saved.
+    let shared = if turbo_mask.is_none() && distinct.len() > 1 && (f > 1 || !ctx.turbo) {
         let gf = Grid::covering(b, f, ctx.anchor);
         let fine = match &direct {
             Some((blobs, kink)) => {
@@ -2439,9 +2593,7 @@ pub(crate) fn noise_layers(
                     COARSE_MASKS.set(COARSE_MASKS.get() + 1);
                     let gh = Grid::covering(b, h, ctx.anchor);
                     let coarse = blob_alpha(blobs, &gh, 1, None)?;
-                    let mut fine = bilinear(&coarse, &gh, &gf)?;
-                    apply_cover(&mut fine, &gf, b);
-                    fine
+                    resample(&coarse, &gh, &gf, b)?
                 }
             }
             None => {
@@ -2455,6 +2607,10 @@ pub(crate) fn noise_layers(
     };
     for &s in &distinct {
         let g = Grid::covering(b, s, ctx.anchor);
+        if let Some((gh, coarse)) = &turbo_mask {
+            grids.push((s, g, resample(coarse, gh, &g, b)?));
+            continue;
+        }
         let a = match (&shared, &direct) {
             (Some((gf, fine)), _) => nest(fine, gf, &g)?,
             (None, Some((blobs, kink))) => {
@@ -2535,6 +2691,7 @@ pub(crate) fn noise_layers(
         let color = flat.then(|| [m[4], m[9], m[14]].map(trunc8));
         let mut edge = None;
         if l.blur >= blur::MIN_SIGMA {
+            let hold = turbo_holds_edges(ctx.turbo, s, l.blur);
             let inside = Inside::new(g, b);
             let cut = planes
                 .last()
@@ -2543,10 +2700,10 @@ pub(crate) fn noise_layers(
                 grid_blur(p, g, l.blur, &inside, &mut tmp);
             }
             if cut {
-                edge = normalise_edges(&mut planes, g, l.blur, &inside, b);
+                edge = normalise_edges(&mut planes, g, l.blur, &inside, b, hold);
             } else {
                 for p in planes.iter_mut() {
-                    extend_edges(p, g, &inside);
+                    extend_edges(p, g, &inside, hold);
                 }
             }
         }
@@ -3292,18 +3449,33 @@ mod tests {
     #[test]
     fn phases_match_one_tap_at_a_time() {
         let mut rng = crate::rng::Rng::new(5.0);
-        let mut vector = 0;
-        for case in 0..400 {
+        let (mut vector, mut odd) = (0, 0);
+        for case in 0..600 {
             let k = [1usize, 2][case % 2];
-            let s = k * (1 + case / 2 % 8);
-            let n = [1usize, 2, 3, 5, 40, 173][case % 6];
+            // Every third case on 2 pixel cells: an odd step (cells two further per period).
+            let s = if k == 2 && case % 3 == 0 {
+                [3, 5, 7][case / 6 % 3]
+            } else {
+                k * (1 + case / 2 % 8)
+            };
+            let n = if s % k != 0 {
+                [40usize, 173, 9][case / 18 % 3]
+            } else {
+                [1usize, 2, 3, 5, 40, 173][case % 6]
+            };
             let origin = -(s as f64) * 2.0 + [0.0, 0.5, 0.25, 1.0 / 3.0][case % 4] * k as f64;
             let nx = (n * s / k + 8).max(1);
             let centres = (0..nx).map(|i| (i * k) as f64 + 0.5 * k as f64);
             let t = taps(origin, s, n, centres);
             let row: Vec<f32> = (0..n).map(|_| rng.next() as f32 * 2.0 - 0.5).collect();
-            let ph = Phases::new(&t, s / k);
-            vector += ph.runs.iter().filter(|r| r.m1 - r.m0 >= 4).count();
+            let Some(ph) = Phases::of(&t, s, k) else {
+                panic!("case {case}: no phases for step {s} on {k}");
+            };
+            let long = ph.runs.iter().filter(|r| r.m1 - r.m0 >= 4).count();
+            vector += long;
+            if s % k != 0 {
+                odd += long;
+            }
             let s0 = (rng.next() * nx as f64) as usize % nx;
             let s1 = s0 + (rng.next() * (nx - s0 + 1) as f64) as usize % (nx - s0 + 1);
             let mut got = vec![f32::NAN; nx];
@@ -3321,6 +3493,105 @@ mod tests {
             }
         }
         assert!(vector > 100, "runs four or more long: {vector}");
+        assert!(odd > 20, "odd steps' runs four or more long: {odd}");
+    }
+
+    /// On the layers Turbo coarsened, cells past the box copy the nearest valid cell instead of
+    /// extrapolating; every other layer keeps the linear path.
+    #[test]
+    fn only_turbo_s_coarser_layers_hold_their_edges() {
+        // The nebula's filaments at 1080p: blur 2.7, Fast's step 2, Turbo's 3.
+        let sigma = 2.7;
+        assert_eq!(layer_step(sigma), 2);
+        assert!(turbo_holds_edges(true, 3, sigma));
+        assert!(!turbo_holds_edges(true, 2, sigma));
+        assert!(!turbo_holds_edges(false, 3, sigma));
+        // Held cells copy the nearest valid one; linear ones carry its slope on.
+        let g = Grid {
+            x0: 0.0,
+            y0: 0.0,
+            s: 3,
+            gw: 4,
+            gh: 4,
+        };
+        let share = [0.0, 1.0, 1.0, 0.0];
+        let ramp: Vec<f32> = (0..16).map(|k| (1 + k % 4 + 4 * (k / 4)) as f32).collect();
+        let mut held = ramp.clone();
+        extend_edges_by(&mut held, &g, &share, &share, true);
+        let mut linear = ramp.clone();
+        extend_edges_by(&mut linear, &g, &share, &share, false);
+        // Row 1 (inside): 5 6 7 8 -> held 6 6 7 7, linear 5 6 7 8.
+        assert_eq!(&held[4..8], &[6.0, 6.0, 7.0, 7.0]);
+        assert_eq!(&linear[4..8], &[5.0, 6.0, 7.0, 8.0]);
+        // Row 0 (outside) copies row 1 when held.
+        assert_eq!(&held[0..4], &held[4..8]);
+        assert_ne!(&linear[0..4], &linear[4..8]);
+    }
+
+    /// Turbo coarsens only the finest noise grids, and only for noise slow against the new cell
+    /// (`turbo_step`): the nebula's turbulence at 1080p and 4K, not the effects tests' gas.
+    #[test]
+    fn turbo_step_coarsens_only_slow_noise() {
+        let src = |f: f32, octaves: u32| NoiseSource {
+            kind: NoiseKind::Turbulence,
+            base_frequency: [f, f],
+            octaves,
+            seed: 1,
+            stitch: false,
+        };
+        let id = ts::Transform::identity();
+        // The nebula's filaments at 1080p (step 2) and 4K (step 4), and its soft layers.
+        assert_eq!(turbo_step(2, &src(0.006173, 4), id), 3);
+        assert_eq!(turbo_step(4, &src(0.003086, 4), id), 6);
+        assert_eq!(turbo_step(6, &src(0.005051, 2), id), 6);
+        assert_eq!(turbo_step(1, &src(0.005, 1), id), 1);
+        // The effects tests' gas: 0.3 cycles a pixel in its finest octave.
+        assert_eq!(turbo_step(2, &src(0.037, 4), id), 2);
+        // Frequencies are in user units: a scene drawn at twice the size has noise half as fast.
+        assert_eq!(turbo_step(2, &src(0.0125, 4), id), 2);
+        assert_eq!(
+            turbo_step(2, &src(0.0125, 4), ts::Transform::from_scale(2.0, 2.0)),
+            3
+        );
+        // Either axis; no frequency or no scale to speak of.
+        let mut aniso = src(0.001, 4);
+        aniso.base_frequency[1] = 0.04;
+        assert_eq!(turbo_step(2, &aniso, id), 2);
+        assert_eq!(turbo_step(2, &src(f32::NAN, 4), id), 2);
+        assert_eq!(
+            turbo_step(2, &src(0.006, 4), ts::Transform::from_scale(0.0, 1.0)),
+            2
+        );
+    }
+
+    /// Turbo's mask for the nebula's blobs (made on a grid of `TURBO_MASK_LEVELS` and read at the
+    /// noise grids' cell centres) is within 3 levels of Fast's (the cell means of the shape at
+    /// up to 4 x 4 samples per cell), measured worst 2.7, on grids of steps 3 to 16 at 1080p, 4K and
+    /// 1179 x 2556. The noise it multiplies is blurred afterwards.
+    #[test]
+    fn turbo_mask_stays_near_fast_s() {
+        for (w, h) in [(1920, 1080), (3840, 2160), (1179, 2556)] {
+            let (shape, b, user) = gas_shape(w, h);
+            let Some((blobs, kink)) = direct_shape(&shape, user) else {
+                panic!("{w}x{h}: blobs");
+            };
+            let hs = mask_step_for(kink, TURBO_MASK_LEVELS);
+            assert!(hs > 1, "{w}x{h}: a coarse mask");
+            let gh = Grid::covering(b, hs, (0.0, 0.0));
+            let coarse = blob_alpha(&blobs, &gh, 1, None).unwrap();
+            for s in [3, 6, 9, 10, 13, 16] {
+                let g = Grid::covering(b, s, (0.0, 0.0));
+                let got = resample(&coarse, &gh, &g, b).unwrap();
+                let want = blob_alpha(&blobs, &g, s.min(SUPERSAMPLE), Some(b)).unwrap();
+                let worst = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs() * 255.0)
+                    .fold(0f32, f32::max);
+                println!("{w}x{h} step {s} (mask grid {hs}): worst {worst:.3} levels");
+                assert!(worst <= 3.0, "{w}x{h} step {s}: {worst} levels");
+            }
+        }
     }
 
     /// Bilinear onto another grid keeps a constant and a linear ramp.
@@ -3593,12 +3864,12 @@ mod tests {
                         assert_eq!(bits(&got), bits(&want), "blur {b:?} {s} {sigma}");
 
                         blur_reference::extend_edges_by(&mut want, &g, &inside.x, &inside.y);
-                        extend_edges(&mut got, &g, &inside);
+                        extend_edges(&mut got, &g, &inside, false);
                         assert_eq!(bits(&got), bits(&want), "extend {b:?} {s} {sigma}");
 
                         let mut want = [plane.clone()];
                         let mut got = vec![plane];
-                        let edge = normalise_edges(&mut got, &g, sigma, &inside, b);
+                        let edge = normalise_edges(&mut got, &g, sigma, &inside, b, false);
                         // The reference: the same profile, then the reference extension.
                         let kernels = pass_kernels(sigma, g.s);
                         let profile = |share: &[f32]| {
@@ -3805,10 +4076,10 @@ mod tests {
         let inside = Inside::new(&g, b);
         let plane: Vec<f32> = (0..g.len()).map(|k| (k % 5) as f32 * 0.1).collect();
         let mut got = vec![plane.clone()];
-        let edge = normalise_edges(&mut got, &g, 9.0, &inside, b);
+        let edge = normalise_edges(&mut got, &g, 9.0, &inside, b, false);
         assert!(edge.is_none(), "no per-pixel profile on a sub-cell box");
         let mut want = plane;
-        extend_edges(&mut want, &g, &inside);
+        extend_edges(&mut want, &g, &inside, false);
         assert_eq!(got[0], want);
     }
 
@@ -3824,7 +4095,7 @@ mod tests {
         let g = Grid::covering(b, 7, (0.0, 0.0));
         let inside = Inside::new(&g, b);
         let mut planes = vec![vec![0.5f32; g.len()]];
-        assert!(normalise_edges(&mut planes, &g, 9.0, &inside, b).is_some());
+        assert!(normalise_edges(&mut planes, &g, 9.0, &inside, b, false).is_some());
     }
 
     /// `fine_sample` one channel at a time, as a8bf351's `noise_planes` wrote it.
