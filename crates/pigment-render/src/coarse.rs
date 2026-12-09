@@ -73,7 +73,7 @@ use crate::render::{
     content_bounds, draw_full, draw_ops, layer_limit, region_bounds,
 };
 use crate::simd::F4;
-use crate::simd::fixed::AlphaClamp;
+use crate::simd::fixed::Pack;
 
 /// Device pixels per cell side.
 pub(crate) const STEP: u32 = 2;
@@ -680,11 +680,11 @@ impl<'a> Upsampler<'a> {
         let (o16, rest) = out.as_chunks_mut::<16>();
         // Four pixels at a time, two cells further each: the cells they read are `v[k - 1]`
         // to `v[k + 2]` (`d` even) or `v[k]` to `v[k + 2]` (`d` odd), the last two read again
-        // by the next four. Each pixel's colour is kept at most its alpha (`AlphaClamp`, and
+        // by the next four. Each pixel's colour is kept at most its alpha (`Pack::premul`, and
         // `pack4_premul` for the last few): the sharpen overshoots at soft edges, and on a
         // transparent canvas that can lift a colour above its alpha, which is not
         // premultiplied RGBA, as the output image promises and the ops drawn after it assume.
-        let premul = AlphaClamp::new();
+        let pack = Pack::new();
         let (mut p, mut c) = (v(k0 - 1), v(k0));
         // The two new cells of each four pixels, `k + 1` and `k + 2`.
         let n = o16.len() * 2;
@@ -695,11 +695,11 @@ impl<'a> Upsampler<'a> {
             .zip(bn.as_chunks::<2>().0)
         {
             let (n1, n2) = (vab(an[0], bn[0]), vab(an[1], bn[1]));
-            *o = premul.four(F4::pack4(if d0 & 1 == 0 {
+            *o = pack.premul(if d0 & 1 == 0 {
                 [even(p, c), odd(c, n1), even(c, n1), odd(n1, n2)]
             } else {
                 [odd(c, n1), even(c, n1), odd(n1, n2), even(n1, n2)]
-            }));
+            });
             (p, c) = (n1, n2);
         }
         let done = o16.len() * 4;
