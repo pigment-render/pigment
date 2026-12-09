@@ -71,7 +71,8 @@ mod imp {
 
     /// [`Consts`], hidden from LLVM: as constants the swizzle becomes an `i8x16.shuffle` whose
     /// pattern V8 materialises in the loop body on every pass; as values they stay in
-    /// registers. The bytes are the same either way.
+    /// registers. The bytes are the same either way. Perf only: do not replace this with plain
+    /// constants without re-measuring the upsample in V8.
     pub(super) fn consts() -> Consts {
         core::hint::black_box(Consts {
             spread: spread(),
@@ -188,7 +189,7 @@ mod tests {
         m.round_ties_even() as u32 as u8
     }
 
-    /// The model gives `pack4`'s byte for a spread of every f32 bit pattern (one in 1009, which
+    /// The model gives `pack4`'s byte for a spread of every f32 bit pattern (one in 61, which
     /// lands on every exponent and both signs), the floats from -2 to 258 one in 127, the ties,
     /// both zeros, the infinities and NaN. The wasm32 code itself was checked against
     /// `pack4_premul` on every f32 bit pattern inside V8 (task 11 round 13 CU's report).
