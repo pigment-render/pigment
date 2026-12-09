@@ -1908,37 +1908,6 @@ fn noise_planes(
     let (ucx, ucy) = (user_of(&cx, user.tx, sx), user_of(&cy, user.ty, sy));
     let (uqx, uqy) = (user_of(&qx, user.tx, sx), user_of(&qy, user.ty, sy));
     let fractal = src.kind == NoiseKind::FractalNoise;
-    // 8-bit levels (whole numbers held in f32), as resvg stores the turbulence.
-    let value = |v: f32| {
-        let n = if fractal {
-            (v * 255.0 + 255.0) / 2.0
-        } else {
-            v * 255.0
-        };
-        (n.clamp(0.0, 255.0) + 0.5).floor()
-    };
-    // resvg's turbulence image is premultiplied 8-bit, and the colour matrix demultiplies it
-    // again: where the noise's alpha is small that round trip moves the colour a long way (at
-    // alpha 2/255 a colour can only come back as 0, 128 or 255), and the matrix, often a
-    // threshold, turns that into specks a pixel wide. Skipping it left a 23-level hole in the
-    // benchmark's noise texture at 4K. `round_trip` applies it: the same f32 steps as
-    // `layer::multiply` and `layer::demultiply` (truncating casts), on levels. Cells where it
-    // can move a colour by more than SPECK_LEVELS through the matrices are sampled at `q` x `q`
-    // points with it; elsewhere the centre sample goes without (it moves less, and the moves
-    // average out over a cell).
-    let round_trip = |l: [f32; 4]| {
-        let a = l[3] / 255.0;
-        let rt = |c: f32| {
-            let m = (c * a + 0.5).trunc();
-            if a > 0.0 {
-                (m / a + 0.5).trunc().min(255.0)
-            } else {
-                0.0
-            }
-        };
-        [rt(l[0]), rt(l[1]), rt(l[2]), l[3]]
-    };
-    let unit = |l: [f32; 4]| l.map(|c| c / 255.0);
     let t = Turbulence::new(src.seed);
     // resvg's own lattice, for stitched tiles only.
     let te = src.stitch.then(|| ExactTurbulence::new(src.seed));
@@ -2131,8 +2100,8 @@ fn noise_planes(
         let (i, j) = (k % g.gw, k / g.gw);
         for c in 0..q {
             for a in 0..q {
-                let l = sums(&qxa, &qya, (&qx, &qy, &uqx, &uqy), i * q + a, j * q + c).map(value);
-                fine.push(unit(round_trip(l)));
+                let x = sums(&qxa, &qya, (&qx, &qy, &uqx, &uqy), i * q + a, j * q + c);
+                fine.push(fine_sample(x, fractal));
             }
         }
     }
@@ -2162,6 +2131,40 @@ fn noise_planes(
         }
     }
     Ok(planes)
+}
+
+/// A sample's turbulence sums `x` as [`noise_planes`] takes them where it samples a cell `q` x
+/// `q` times: 8-bit levels (whole numbers held in f32, as resvg stores the turbulence), then
+/// resvg's premultiplied 8-bit round trip, then 0..1.
+///
+/// resvg's turbulence image is premultiplied 8-bit, and the colour matrix demultiplies it again:
+/// where the noise's alpha is small that round trip moves the colour a long way (at alpha 2/255
+/// a colour can only come back as 0, 128 or 255), and the matrix, often a threshold, turns that
+/// into specks a pixel wide. Skipping it left a 23-level hole in the benchmark's noise texture at
+/// 4K. The round trip is the same f32 steps as `layer::multiply` and `layer::demultiply`
+/// (truncating casts), on levels. Cells where it can move a colour by more than SPECK_LEVELS
+/// through the matrices are sampled at `q` x `q` points with it; elsewhere the centre sample
+/// goes without (it moves less, and the moves average out over a cell).
+///
+/// Four channels at a time, the same operations lane by lane as one channel at a time
+/// (`tests::fine_sample_reference`): `(x 255 + 255) / 2` as `(x 255 + 255) 0.5` (both the nearest
+/// float to the same number); `trunc` as `floor` (every value it meets is 0.5 or more); a NaN
+/// level comes back from the round trip as 255, as `f32::min` gives it.
+#[inline(always)]
+fn fine_sample(x: [f32; 4], fractal: bool) -> [f32; 4] {
+    let (v255, half) = (F4::splat(255.0), F4::splat(0.5));
+    let s = F4::load(&x).mul(v255);
+    let n = if fractal { s.add(v255).mul(half) } else { s };
+    let l = n.clamp(F4::splat(0.0), v255).add(half).floor().to_array();
+    let a = l[3] / 255.0;
+    let mut o = [0.0; 4];
+    if a > 0.0 {
+        let a4 = F4::splat(a);
+        let m = F4::load(&l).mul(a4).add(half).floor();
+        o = m.div(a4).add(half).floor().min_num(v255).to_array();
+    }
+    o[3] = l[3];
+    F4::load(&o).div(v255).to_array()
 }
 
 /// resvg's colour matrix `m` (outputs truncated to 8 bits) on one noise sample `v`, times the
@@ -3822,6 +3825,77 @@ mod tests {
         let inside = Inside::new(&g, b);
         let mut planes = vec![vec![0.5f32; g.len()]];
         assert!(normalise_edges(&mut planes, &g, 9.0, &inside, b).is_some());
+    }
+
+    /// `fine_sample` one channel at a time, as a8bf351's `noise_planes` wrote it.
+    fn fine_sample_reference(x: [f32; 4], fractal: bool) -> [f32; 4] {
+        let value = |v: f32| {
+            let n = if fractal {
+                (v * 255.0 + 255.0) / 2.0
+            } else {
+                v * 255.0
+            };
+            (n.clamp(0.0, 255.0) + 0.5).floor()
+        };
+        let round_trip = |l: [f32; 4]| {
+            let a = l[3] / 255.0;
+            let rt = |c: f32| {
+                let m = (c * a + 0.5).trunc();
+                if a > 0.0 {
+                    (m / a + 0.5).trunc().min(255.0)
+                } else {
+                    0.0
+                }
+            };
+            [rt(l[0]), rt(l[1]), rt(l[2]), l[3]]
+        };
+        let unit = |l: [f32; 4]| l.map(|c| c / 255.0);
+        unit(round_trip(x.map(value)))
+    }
+
+    /// `fine_sample` matches the reference to the bit: every alpha level against colour sums
+    /// around every level boundary, random sums, signed zeros, infinities and NaN, both kinds.
+    #[test]
+    fn fine_sample_matches_the_reference() {
+        let mut rng = crate::rng::Rng::new(41.0);
+        let specials = [
+            0.0,
+            -0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e-30,
+            -1e-30,
+        ];
+        let check = |x: [f32; 4]| {
+            for fractal in [false, true] {
+                let (got, want) = (fine_sample(x, fractal), fine_sample_reference(x, fractal));
+                assert_eq!(bits(&got), bits(&want), "{x:?} fractal {fractal}");
+            }
+        };
+        for l in 0..=512 {
+            // Sums whose levels land on and next to every level, for both kinds.
+            let a = (l as f32 - 0.5) / 255.0;
+            let fa = (l as f32 - 255.5) / 255.0;
+            for d in [-1i32, 0, 1] {
+                let nb = |v: f32| f32::from_bits((v.to_bits() as i32 + d) as u32);
+                for &c in &[0.3f32, 0.0, 1.0, 0.77] {
+                    check([c, nb(a), 1.0 - c, nb(a)]);
+                    check([nb(fa), c - 0.5, -c, nb(fa)]);
+                }
+            }
+        }
+        for _ in 0..200_000 {
+            let mut x = [0f32; 4];
+            for v in x.iter_mut() {
+                *v = if rng.next() < 0.05 {
+                    specials[(rng.next() * specials.len() as f64) as usize % specials.len()]
+                } else {
+                    rng.range(-1.2, 1.2) as f32
+                };
+            }
+            check(x);
+        }
     }
 
     /// A seed whose lattice has a gradient that is not finite on some channel.
