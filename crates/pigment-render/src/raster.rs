@@ -29,9 +29,11 @@
 //!
 //! It applies only where tiny-skia takes its simple route: the shape's pixel box is inside the
 //! pixmap (no edge clipping), the pixmap is under 8192 pixels a side (no tiling), and with a
-//! gradient the box is at most [`MAX_RADIAL_SIDE`] pixels a side; a gradient must be a simple
-//! radial (focus on the centre, pad). Otherwise [`Outline::ellipse_within`], [`fill_path`] or
-//! [`Radial::new`] declines and the caller draws with tiny-skia.
+//! gradient the box is at most [`MAX_RADIAL_SIDE`] pixels a side. A simple radial (focus on the
+//! centre, pad) is [`Radial`]; every other linear or radial gradient is `crate::gradient`'s
+//! (round 16), which picks tiny-skia's lowp or highp pipeline per shader. Otherwise
+//! [`Outline::ellipse_within`], [`fill_path`], [`Radial::new`] or `crate::gradient` declines
+//! and the caller draws with tiny-skia.
 //!
 //! Adapted from tiny-skia 0.12.0 (`scan/path_aa.rs`, `scan/path.rs`, `edge.rs`,
 //! `edge_builder.rs`, `alpha_runs.rs`, `fixed_point.rs`, `path_geometry.rs`, `pipeline/lowp.rs`,

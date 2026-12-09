@@ -306,21 +306,7 @@ fn raster_paint(paint: &Paint, opacity: f32, ts: ts::Transform) -> Option<raster
     if opacity == 0.0 {
         return None;
     }
-    // As `ts_stops`: clamped colours with opacity, offsets made non-decreasing; and the last
-    // stop's colour.
-    let list = |stops: &[Stop]| {
-        if stops.len() > MAX_STOPS {
-            return None;
-        }
-        let last = color(&stops.last()?.color, opacity)?;
-        let mut list = [(0f32, ts::Color::TRANSPARENT); MAX_STOPS];
-        let mut prev = 0.0f32;
-        for (slot, s) in list.iter_mut().zip(stops) {
-            prev = unit(s.offset).max(prev);
-            *slot = (prev, color(&s.color, opacity)?);
-        }
-        Some((list, last))
-    };
+    let mut buf = [(0f32, ts::Color::TRANSPARENT); MAX_STOPS];
     let shader = match paint {
         Paint::Solid(c) => return Some(raster::Paint::Solid(color(c, opacity)?)),
         Paint::Linear {
@@ -332,7 +318,7 @@ fn raster_paint(paint: &Paint, opacity: f32, ts: ts::Transform) -> Option<raster
             transform: t,
             stops,
         } => {
-            let (list, last) = list(stops)?;
+            let (list, last) = own_stops(stops, opacity, &mut buf)?;
             if x1 == x2 && y1 == y2 {
                 // SVG: a zero length vector paints the last stop's colour.
                 return Some(raster::Paint::Solid(last));
@@ -340,7 +326,7 @@ fn raster_paint(paint: &Paint, opacity: f32, ts: ts::Transform) -> Option<raster
             gradient::linear(
                 ts::Point::from_xy(*x1, *y1),
                 ts::Point::from_xy(*x2, *y2),
-                &list[..stops.len()],
+                list,
                 spread_mode(*spread),
                 gradient_transform(t)?,
                 ts,
@@ -356,14 +342,13 @@ fn raster_paint(paint: &Paint, opacity: f32, ts: ts::Transform) -> Option<raster
             transform: t,
             stops,
         } => {
-            let (list, last) = list(stops)?;
+            let (list, last) = own_stops(stops, opacity, &mut buf)?;
             if *r <= 0.0 {
                 // SVG: a zero radius paints the last stop's colour.
                 return Some(raster::Paint::Solid(last));
             }
             let (focus, centre) = (ts::Point::from_xy(*fx, *fy), ts::Point::from_xy(*cx, *cy));
             let gt = gradient_transform(t)?;
-            let list = &list[..stops.len()];
             // The simple radial (focus on the centre, pad, a few stops) has its own faster copy.
             if *spread == Spread::Pad
                 && stops.len() <= raster::MAX_STOPS
@@ -371,13 +356,31 @@ fn raster_paint(paint: &Paint, opacity: f32, ts: ts::Transform) -> Option<raster
             {
                 return Some(raster::Paint::Radial(g));
             }
-            gradient::radial(focus, 0.0, centre, *r, list, spread_mode(*spread), gt, ts)?
+            gradient::radial(focus, centre, *r, list, spread_mode(*spread), gt, ts)?
         }
     };
     Some(match shader {
         Shader::Solid(c) => raster::Paint::Solid(c),
         Shader::Gradient(g) => raster::Paint::Gradient(g),
     })
+}
+
+/// `stops` as [`ts_stops`] makes them (clamped colours with `opacity`, offsets made
+/// non-decreasing), in `buf`, and the last stop's colour. `None` when there are none, or more
+/// than `buf` holds.
+fn own_stops<'a>(
+    stops: &[Stop],
+    opacity: f32,
+    buf: &'a mut [(f32, ts::Color); crate::gradient::MAX_STOPS],
+) -> Option<(&'a [(f32, ts::Color)], ts::Color)> {
+    let list = buf.get_mut(..stops.len())?;
+    let last = color(&stops.last()?.color, opacity)?;
+    let mut prev = 0.0f32;
+    for (slot, s) in list.iter_mut().zip(stops) {
+        prev = unit(s.offset).max(prev);
+        *slot = (prev, color(&s.color, opacity)?);
+    }
+    Some((list, last))
 }
 
 /// Stroke `shape` with `paint`. The fill rule of a path is ignored.

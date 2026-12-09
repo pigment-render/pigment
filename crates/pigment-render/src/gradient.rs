@@ -6,8 +6,12 @@
 //! What is copied, step for step:
 //! - the shader factories: `LinearGradient::new` (a degenerate vector paints a solid: the last
 //!   stop's colour for pad, the stops' average for reflect and repeat) and `RadialGradient::new`
-//!   with its `create` (concentric circles, the strip of equal radii, and the focal cases with
-//!   `FocalData`: well behaved, focal on the circle, the focus outside it, swapped radii);
+//!   with its `create`, for a start radius of 0 (SVG's focus, the only radial the command buffer
+//!   has): a simple radial on the focus or on the centre (coincident or nearly coincident
+//!   centres), the strip (a radius too small to tell from 0), and the focal cases of
+//!   `FocalData` (the focus inside the circle, on it, outside it). With a start radius of 0
+//!   tiny-skia never swaps the radii, negates or compensates `t`, or scales and biases a
+//!   concentric one, so those stages are not copied;
 //! - `Gradient::new` and `push_stages`: the dummy first and last stops, positions made
 //!   monotonic and pinned, the uniform-spacing test that decides whether pad clamps `t`, the
 //!   intervals (factor and bias per stop pair, the dummies folded into the end colours), the
@@ -66,33 +70,18 @@ enum Kind {
     Linear,
     /// `xy_to_radius` (lowp).
     Radial,
-    /// `xy_to_radius`, then `apply_concentric_scale_bias` with `(p0, p1)` (highp).
-    Concentric(f32, f32),
     /// `xy_to_2pt_conical_strip` with `p0`, then `mask_2pt_conical_nan` (highp).
     Strip(f32),
-    /// The focal stages (highp).
-    Focal(Focal),
+    /// The focal stage with `p0` (`1 / r1`), then `mask_2pt_conical_degenerates` unless it is
+    /// well behaved (highp).
+    Focal(Conical, f32),
 }
 
-/// `FocalData` as `push_stages` turns it into stages.
-#[derive(Clone, Copy)]
-struct Focal {
-    stage: Conical,
-    /// `1 / r1` and `focal_x`.
-    p0: f32,
-    p1: f32,
-    /// `mask_2pt_conical_degenerates` (not well behaved).
-    degenerates: bool,
-    negate: bool,
-    compensate: bool,
-    unswap: bool,
-}
-
-#[derive(Clone, Copy)]
+/// The focal stage `push_stages` picks.
+#[derive(Clone, Copy, PartialEq)]
 enum Conical {
     OnCircle,
     WellBehaved,
-    Smaller,
     Greater,
 }
 
@@ -206,20 +195,18 @@ fn average(stops: &[(f32, Color)]) -> Option<Color> {
     Color::from_rgba(blend[0], blend[1], blend[2], blend[3])
 }
 
-/// `RadialGradient::new(start, r0, end, r1, stops, mode, gt)` (two-point conical) drawn with
-/// `device`. `stops` as for [`linear`].
-#[allow(clippy::too_many_arguments)]
+/// `RadialGradient::new(focus, 0, centre, r, stops, mode, gt)` (two-point conical, from a
+/// point) drawn with `device`. `stops` as for [`linear`].
 pub(crate) fn radial(
-    start: Point,
-    r0: f32,
-    end: Point,
-    r1: f32,
+    focus: Point,
+    centre: Point,
+    r: f32,
     stops: &[(f32, Color)],
     mode: SpreadMode,
     gt: Transform,
     device: Transform,
 ) -> Option<Shader> {
-    if r0 < 0.0 || r1 < 0.0 {
+    if r < 0.0 {
         return None;
     }
     match stops {
@@ -228,69 +215,49 @@ pub(crate) fn radial(
         _ => {}
     }
     gt.invert()?;
-    let length = (start - end).length();
+    let length = (focus - centre).length();
     if !length.is_finite() {
         return None;
     }
-    // `new_radial_unchecked`: a simple radial on `start`.
-    let simple = |stops: &[(f32, Color)]| {
-        let inv = 1.0 / r1;
-        let unit = Transform::from_translate(-start.x, -start.y).post_scale(inv, inv);
-        Gradient::new(stops, mode, gt, device, unit, Kind::Radial).map(Shader::Gradient)
-    };
-    if length.abs() <= DEGENERATE {
-        if (r0 - r1).abs() <= DEGENERATE {
-            // An infinitely thin ring: the first colour, then the last past it.
-            if mode == SpreadMode::Pad && r1 > DEGENERATE {
-                let (first, last) = (stops[0].1, stops[stops.len() - 1].1);
-                return simple(&[(0.0, first), (1.0, first), (1.0, last)]);
-            }
+    let (kind, unit) = if length.abs() <= DEGENERATE {
+        // The radii (0 and `r`) nearly equal: nothing (no hard ring for a start radius of 0).
+        if r.abs() <= DEGENERATE {
             return None;
         }
-        if r0.abs() <= DEGENERATE {
-            return simple(stops);
-        }
-    }
-    // `create`.
-    let (c0, c1) = (start, end);
-    let (kind, unit) = if nearly_zero((c0 - c1).length()) {
-        if nearly_zero(r0.max(r1)) || (r0 - r1).abs() <= NEARLY_ZERO {
+        // `new_radial_unchecked`: a simple radial on the focus.
+        let inv = 1.0 / r;
+        let unit = Transform::from_translate(-focus.x, -focus.y).post_scale(inv, inv);
+        (Kind::Radial, unit)
+    } else if nearly_zero(length) {
+        // `create`'s concentric case: a simple radial on the centre.
+        if nearly_zero(r) {
             return None;
         }
-        // Concentric: a radial, scaled and biased so `t` is 0 at `r0` and 1 at `r1`.
-        let scale = 1.0 / r0.max(r1);
-        let unit = Transform::from_translate(-c1.x, -c1.y).post_scale(scale, scale);
-        let kind = if r0 == 0.0 {
-            Kind::Radial
-        } else {
-            let d = r1 - r0;
-            Kind::Concentric(r0.max(r1) / d, -r0 / d)
-        };
-        (kind, unit)
+        let scale = 1.0 / r;
+        let unit = Transform::from_translate(-centre.x, -centre.y).post_scale(scale, scale);
+        (Kind::Radial, unit)
     } else {
-        let mut m = poly_to_poly(c0, c1, Point::from_xy(0.0, 0.0), Point::from_xy(1.0, 0.0))?;
-        let d_center = (c0 - c1).length();
-        if nearly_zero(r0 - r1) {
-            let scaled_r0 = r0 / d_center;
+        let mut m = poly_to_poly(
+            focus,
+            centre,
+            Point::from_xy(0.0, 0.0),
+            Point::from_xy(1.0, 0.0),
+        )?;
+        if nearly_zero(-r) {
+            // The strip: `scaled_r0` is `0 / d`.
+            let scaled_r0 = 0.0 / length;
             (Kind::Strip(scaled_r0 * scaled_r0), m)
         } else {
-            let f = focal(r0 / d_center, r1 / d_center, &mut m)?;
-            (Kind::Focal(f), m)
+            (focal(r / length, &mut m)?, m)
         }
     };
     Gradient::new(stops, mode, gt, device, unit, kind).map(Shader::Gradient)
 }
 
-/// `FocalData::set` on `matrix`, then the stages `push_stages` picks for it.
-fn focal(mut r0: f32, mut r1: f32, matrix: &mut Transform) -> Option<Focal> {
-    let mut swapped = false;
-    let mut focal_x = r0 / (r0 - r1);
-    if nearly_zero(focal_x - 1.0) {
-        *matrix = matrix.post_translate(-1.0, 0.0).post_scale(-1.0, 1.0);
-        std::mem::swap(&mut r0, &mut r1);
-        focal_x = 0.0;
-        swapped = true;
-    }
+/// `FocalData::set(0, r1, matrix)` (`focal_x` is `0 / -r1`, so the radii are never swapped and
+/// the focus is natively focal), then the stage `push_stages` picks.
+fn focal(r1: f32, matrix: &mut Transform) -> Option<Kind> {
+    let focal_x = 0.0 / (0.0 - r1);
     let to_focal = poly_to_poly(
         Point::from_xy(focal_x, 0.0),
         Point::from_xy(1.0, 0.0),
@@ -298,33 +265,23 @@ fn focal(mut r0: f32, mut r1: f32, matrix: &mut Transform) -> Option<Focal> {
         Point::from_xy(1.0, 0.0),
     )?;
     *matrix = matrix.post_concat(to_focal);
-    let r1 = r1 / (1.0 - focal_x).abs();
-    let on_circle = nearly_zero(1.0 - r1);
-    if on_circle {
-        *matrix = matrix.post_scale(0.5, 0.5);
-    } else {
-        *matrix = matrix.post_scale(r1 / (r1 * r1 - 1.0), 1.0 / (r1 * r1 - 1.0).abs().sqrt());
-    }
     let k = (1.0 - focal_x).abs();
+    let r1 = r1 / k;
+    let on_circle = nearly_zero(1.0 - r1);
+    *matrix = if on_circle {
+        matrix.post_scale(0.5, 0.5)
+    } else {
+        matrix.post_scale(r1 / (r1 * r1 - 1.0), 1.0 / (r1 * r1 - 1.0).abs().sqrt())
+    };
     *matrix = matrix.post_scale(k, k);
-    let well_behaved = !on_circle && r1 > 1.0;
-    Some(Focal {
-        stage: if on_circle {
-            Conical::OnCircle
-        } else if well_behaved {
-            Conical::WellBehaved
-        } else if swapped || (1.0 - focal_x) < 0.0 {
-            Conical::Smaller
-        } else {
-            Conical::Greater
-        },
-        p0: 1.0 / r1,
-        p1: focal_x,
-        degenerates: !well_behaved,
-        negate: (1.0 - focal_x) < 0.0,
-        compensate: !nearly_zero(focal_x),
-        unswap: swapped,
-    })
+    let stage = if on_circle {
+        Conical::OnCircle
+    } else if r1 > 1.0 {
+        Conical::WellBehaved
+    } else {
+        Conical::Greater
+    };
+    Some(Kind::Focal(stage, 1.0 / r1))
 }
 
 /// `ts_from_poly_to_poly` for two points.
@@ -397,9 +354,8 @@ impl Gradient {
         let rgba = |c: Color| [c.red(), c.green(), c.blue(), c.alpha()];
         let (highp, masked) = match kind {
             Kind::Linear | Kind::Radial => (false, false),
-            Kind::Concentric(..) => (true, false),
             Kind::Strip(_) => (true, true),
-            Kind::Focal(f) => (true, f.degenerates),
+            Kind::Focal(stage, _) => (true, stage != Conical::WellBehaved),
         };
         let mut g = Gradient {
             ts: None,
@@ -471,8 +427,8 @@ impl Gradient {
     }
 
     /// `t` at the device point (`x`, `y`), a pixel centre, after the tile stage, and whether
-    /// the vector mask keeps it.
-    #[inline(always)]
+    /// the vector mask keeps it. One copy, shared by both pipelines' pixel paths.
+    #[inline(never)]
     fn t(&self, x: f32, y: f32) -> (f32, bool) {
         let (t, keep) = self.unit_t(x, y);
         let floor = |v: f32| {
@@ -496,7 +452,6 @@ impl Gradient {
 
     /// `t` at the device point (`x`, `y`) before the tile stage, and whether the vector mask
     /// keeps it: the `transform` stage, then the kind's stages.
-    #[inline(always)]
     fn unit_t(&self, x: f32, y: f32) -> (f32, bool) {
         // `transform`: `mad(x, sx, mad(y, kx, tx))`.
         let (x, y) = match &self.ts {
@@ -507,37 +462,21 @@ impl Gradient {
         let t = match self.kind {
             Kind::Linear => x,
             Kind::Radial => (x * x + y * y).sqrt(),
-            Kind::Concentric(p0, p1) => (x * x + y * y).sqrt() * p0 + p1,
             Kind::Strip(p0) => {
                 let t = x + (p0 - y * y).sqrt();
                 // `mask_2pt_conical_nan`.
                 keep = !t.is_nan();
                 if keep { t } else { 0.0 }
             }
-            Kind::Focal(f) => {
-                let mut t = match f.stage {
+            Kind::Focal(stage, p0) => {
+                let t = match stage {
                     Conical::OnCircle => x + y * y / x,
-                    Conical::WellBehaved => (x * x + y * y).sqrt() - x * f.p0,
-                    Conical::Greater => (x * x - y * y).sqrt() - x * f.p0,
-                    Conical::Smaller => -(x * x - y * y).sqrt() - x * f.p0,
+                    Conical::WellBehaved => (x * x + y * y).sqrt() - x * p0,
+                    Conical::Greater => (x * x - y * y).sqrt() - x * p0,
                 };
-                if f.degenerates {
-                    // `mask_2pt_conical_degenerates`.
-                    keep = t > 0.0;
-                    if !keep {
-                        t = 0.0;
-                    }
-                }
-                if f.negate {
-                    t = -t;
-                }
-                if f.compensate {
-                    t += f.p1;
-                }
-                if f.unswap {
-                    t = 1.0 - t;
-                }
-                t
+                // `mask_2pt_conical_degenerates`.
+                keep = stage == Conical::WellBehaved || t > 0.0;
+                if keep { t } else { 0.0 }
             }
         };
         (t, keep)
@@ -554,7 +493,6 @@ impl Gradient {
     }
 
     /// The lowp pipeline's premultiplied colour (0..255 in 16-bit lanes) at (`x`, `y`).
-    #[inline(always)]
     fn lowp(&self, x: f32, y: f32) -> [u16; 4] {
         let (t, _) = self.t(x, y);
         let i = self.interval(t);
@@ -575,7 +513,6 @@ impl Gradient {
     }
 
     /// The highp pipeline's premultiplied colour (0..1 floats) at (`x`, `y`).
-    #[inline(always)]
     fn highp(&self, x: f32, y: f32) -> [f32; 4] {
         let (t, keep) = self.t(x, y);
         let i = self.interval(t);
@@ -596,7 +533,6 @@ impl Gradient {
 
     /// Blend the gradient onto `p`, the pixel whose centre is (`x`, `y`), at coverage `a` (1 to
     /// 255): tiny-skia's `blit_anti_h` (or, at 255, `blit_h`) for one pixel.
-    #[inline(always)]
     pub(crate) fn blend(&self, p: &mut [u8; 4], x: f32, y: f32, a: u8) {
         if self.highp {
             over_highp(p, self.highp(x, y), a);
@@ -791,14 +727,10 @@ mod tests {
             match self.kind {
                 Kind::Linear => "linear",
                 Kind::Radial => "radial",
-                Kind::Concentric(..) => "concentric",
                 Kind::Strip(_) => "strip",
-                Kind::Focal(f) => match f.stage {
-                    Conical::OnCircle => "focal on circle",
-                    Conical::WellBehaved => "focal inside",
-                    Conical::Greater => "focal outside",
-                    Conical::Smaller => "focal swapped",
-                },
+                Kind::Focal(Conical::OnCircle, _) => "focal on circle",
+                Kind::Focal(Conical::WellBehaved, _) => "focal inside",
+                Kind::Focal(Conical::Greater, _) => "focal outside",
             }
         }
     }
@@ -1143,15 +1075,11 @@ mod tests {
             };
             let end = near(&mut rng, c.x, c.y, size * 0.3);
             let r1 = match rng.next() {
+                // Tiny (a strip, or nothing), on the thresholds, zero, ordinary.
                 v if v < 0.05 => r(&mut rng, 0.0, 1e-4) * size,
+                v if v < 0.08 => [DEGENERATE, NEARLY_ZERO][(rng.next() * 2.0) as usize],
                 v if v < 0.1 => 0.0,
                 _ => r(&mut rng, 0.05, 1.5) * size,
-            };
-            let r0 = match rng.next() {
-                v if v < 0.6 => 0.0,
-                v if v < 0.7 => r1,
-                v if v < 0.75 => r1 + r(&mut rng, -1.0, 1.0) * 1e-4,
-                _ => r(&mut rng, 0.0, 1.5) * size,
             };
             let a = r(&mut rng, 0.0, 6.3);
             let dir = Point::from_xy(a.cos(), a.sin());
@@ -1168,10 +1096,10 @@ mod tests {
             };
             let stops = random_stops(&mut rng);
             let mode = spread(&mut rng);
-            let shader = ts::RadialGradient::new(start, r0, end, r1, ts_stops(&stops), mode, gt);
-            let mine = radial(start, r0, end, r1, &stops, mode, gt, device);
+            let shader = ts::RadialGradient::new(start, 0.0, end, r1, ts_stops(&stops), mode, gt);
+            let mine = radial(start, end, r1, &stops, mode, gt, device);
             let case = format!(
-                "radial case {i}: {start:?} {r0} {end:?} {r1} {mode:?} {gt:?} {device:?} {stops:?}"
+                "radial case {i}: {start:?} {end:?} {r1} {mode:?} {gt:?} {device:?} {stops:?}"
             );
             check(
                 &case,
@@ -1199,21 +1127,19 @@ mod tests {
         assert!(t.drawn["solid"] > 100, "{t:?}");
     }
 
-    /// Two-point conical gradients against tiny-skia's fill: simple radials (lowp), concentric
-    /// circles, strips, and the focus inside, on and outside the circle, coincident and nearly
-    /// coincident centres, zero and tiny radii, every spread.
+    /// Radial gradients with a focus (two-point conical from a point) against tiny-skia's fill:
+    /// simple radials (lowp; the focus on, or within either threshold of, the centre), strips,
+    /// and the focus inside, on and outside the circle, zero and tiny radii, every spread.
     #[test]
     fn radial_matches_tiny_skia() {
         let t = radial_cases(5.0, 8000, 60.0);
         println!("{t:?}");
         for kind in [
             "radial",
-            "concentric",
             "strip",
             "focal on circle",
             "focal inside",
             "focal outside",
-            "focal swapped",
         ] {
             assert!(t.drawn.get(kind).is_some_and(|&n| n > 50), "{kind}: {t:?}");
         }
@@ -1461,20 +1387,20 @@ mod tests {
                     ts::LinearGradient::new(start, end, ts_stops(&stops), mode, gt),
                     linear(start, end, &stops, mode, gt, device),
                 )
-            } else if i % 4 == 1 {
-                let r0 = if rng.next() < 0.3 { len * 0.5 } else { 0.0 };
-                (
-                    ts::RadialGradient::new(start, r0, end, len, ts_stops(&stops), mode, gt),
-                    radial(start, r0, end, len, &stops, mode, gt, device),
-                )
             } else {
-                // Concentric rings of nearly equal radii: the scale-bias stage multiplies the
-                // radius by up to 4096.
-                let (r1, e) = (r(&mut rng, 0.5, 2.0), r(&mut rng, 2.5e-4, 2e-3));
-                let r0 = if rng.next() < 0.5 { r1 - e } else { r1 + e };
+                // The focus just past `create`'s concentric threshold from the centre: the focal
+                // matrix divides by that distance, and by `r1^2 - 1` with the focus near the
+                // circle, or the strip's by the distance alone.
+                let d = r(&mut rng, 2.5e-4, 2e-3);
+                let end = start + at(Point::from_xy(a.cos(), a.sin()), d);
+                let r1 = match rng.next() {
+                    v if v < 0.3 => r(&mut rng, 0.0, 2e-4),
+                    v if v < 0.7 => d * (1.0 + r(&mut rng, -0.01, 0.01)),
+                    _ => d * r(&mut rng, 0.2, 3.0),
+                };
                 (
-                    ts::RadialGradient::new(start, r0, start, r1, ts_stops(&stops), mode, gt),
-                    radial(start, r0, start, r1, &stops, mode, gt, device),
+                    ts::RadialGradient::new(start, 0.0, end, r1, ts_stops(&stops), mode, gt),
+                    radial(start, end, r1, &stops, mode, gt, device),
                 )
             };
             if let Some(Shader::Gradient(g)) = &mine {
