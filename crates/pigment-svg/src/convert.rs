@@ -751,11 +751,11 @@ impl<'d, 'a> Converter<'d, 'a> {
         let name = self.doc.name(id);
         match name {
             "g" | "a" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline"
-            | "polygon" | "use" | "svg" => {}
+            | "polygon" | "use" | "svg" | "switch" => {}
             // Not rendered directly, or nothing to draw.
             "defs" | "linearGradient" | "radialGradient" | "clipPath" | "mask" | "filter"
             | "symbol" | "style" | "title" | "desc" | "metadata" | "stop" => return,
-            "switch" | "text" | "image" | "pattern" | "marker" | "foreignObject" => {
+            "text" | "image" | "pattern" | "marker" | "foreignObject" => {
                 self.warn(format!("unsupported element <{name}>"));
                 return;
             }
@@ -765,6 +765,9 @@ impl<'d, 'a> Converter<'d, 'a> {
                 }
                 return;
             }
+        }
+        if !condition_passed(self.doc, id) {
+            return;
         }
         if self.depth >= MAX_DEPTH {
             self.warn("elements nest too deep; the rest is skipped");
@@ -801,6 +804,18 @@ impl<'d, 'a> Converter<'d, 'a> {
                 self.group_effects(b, id, &style, ctm, &|c, b, ctm| {
                     c.children(b, id, &style, ctm)
                 });
+            }
+            "switch" => {
+                // The first child element whose conditions pass.
+                let doc = self.doc;
+                if let Some(child) = doc
+                    .children(id)
+                    .find(|&c| doc.is_element(c) && condition_passed(doc, c))
+                {
+                    self.group_effects(b, id, &style, ctm, &|c, b, ctm| {
+                        c.element(b, child, &style, ctm)
+                    });
+                }
             }
             _ => {
                 self.group_effects(b, id, &style, ctm, &|c, b, ctm| c.shape(b, id, &style, ctm));
@@ -965,7 +980,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             body(self, b, ctm);
             return;
         }
-        let is_shape = !matches!(self.doc.name(id), "g" | "a" | "svg" | "use");
+        let is_shape = !matches!(self.doc.name(id), "g" | "a" | "svg" | "use" | "switch");
         if filter.is_none()
             && clip.is_none()
             && mask.is_none()
@@ -2506,6 +2521,59 @@ fn is_ancestor(doc: &Document, a: NodeId, b: NodeId) -> bool {
         p = doc.node(p).parent;
     }
     false
+}
+
+/// SVG 1.1 conditional processing, as usvg does it: `requiredExtensions` always fails,
+/// `requiredFeatures` passes for the SVG 1.1 static feature strings, and `systemLanguage` matches
+/// the language "en" (exactly, or as the prefix before a `-`).
+fn condition_passed(doc: &Document, id: NodeId) -> bool {
+    const FEATURES: &[&str] = &[
+        "SVGDOM-static",
+        "SVG-static",
+        "CoreAttribute",
+        "Structure",
+        "BasicStructure",
+        "ContainerAttribute",
+        "ConditionalProcessing",
+        "Image",
+        "Style",
+        "Shape",
+        "Text",
+        "BasicText",
+        "PaintAttribute",
+        "BasicPaintAttribute",
+        "OpacityAttribute",
+        "GraphicsAttribute",
+        "BasicGraphicsAttribute",
+        "Marker",
+        "Gradient",
+        "Pattern",
+        "Clip",
+        "BasicClip",
+        "Mask",
+        "Filter",
+        "BasicFilter",
+        "XlinkAttribute",
+    ];
+    if doc.attr(id, "requiredExtensions").is_some() {
+        return false;
+    }
+    if let Some(f) = doc.attr(id, "requiredFeatures") {
+        let ok = f.split(' ').all(|f| {
+            f.strip_prefix("http://www.w3.org/TR/SVG11/feature#")
+                .is_some_and(|n| FEATURES.contains(&n))
+        });
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(langs) = doc.attr(id, "systemLanguage") {
+        return langs
+            .split(',')
+            .map(str::trim)
+            .any(|l| l == "en" || l.split_once('-').is_some_and(|(p, _)| p == "en"));
+    }
+    true
 }
 
 /// Whether `name` is a presentation attribute this reader looks at.
