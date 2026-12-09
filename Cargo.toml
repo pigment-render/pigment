@@ -1,12 +1,9 @@
 [workspace]
-members = ["crates/*", "crates/pigment-wasm/crc32fast"]
+members = ["crates/*"]
 resolver = "3"
 
-# Size (Task 11): `png` hashes chunks with crc32fast, whose wasm32 path compiles a 16 KiB table
-# into the WASM (about 12.5 KB of its gzip size). This stand-in keeps its API, values and
-# slice-by-16 speed, and builds the table at first use instead.
-[patch.crates-io]
-crc32fast = { path = "crates/pigment-wasm/crc32fast" }
+# No crate has a runtime dependency outside std and alloc: every crates.io crate is a
+# dev-dependency (a test oracle or a test decoder). scripts/check-deps.sh fails otherwise.
 
 # Native builds keep the default `panic = "unwind"`.
 [profile.release]

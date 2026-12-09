@@ -12,10 +12,13 @@ profile = []
 # tests: never enabled by the WASM build.
 measure = []
 
+# None: Pigment's runtime is std and alloc only (scripts/check-deps.sh).
 [dependencies]
-tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 
 [dev-dependencies]
+# The tests' oracle: Pigment's fills, strokes, gradients and types are checked byte for byte
+# against tiny-skia's.
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 # Decodes PNGs in the tests (an inflate independent of `crate::deflate`), and is the "small"
 # encode's size reference.
 png = "0.18"

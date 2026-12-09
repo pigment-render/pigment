@@ -15,8 +15,3 @@ profile = ["pigment-render/profile"]
 
 [dependencies]
 pigment-render = { path = "../pigment-render" }
-
-# Size (Task 11): tiny-skia's `log::warn!` calls, and their strings, compile to nothing in the WASM
-# build, which never installs a logger. Native builds keep their logging.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-log = { version = "0.4", features = ["max_level_off", "release_max_level_off"] }
