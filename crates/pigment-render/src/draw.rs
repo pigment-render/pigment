@@ -363,20 +363,19 @@ pub(crate) fn stroke(
         canvas.stroke_path(&path, &paint, &stroke, ts, None);
         return;
     }
-    // tiny-skia's `stroke_path` for a stroke wider than a pixel: dash, outline, fill.
+    // tiny-skia's `stroke_path` for a stroke wider than a pixel: dash, outline, fill. The
+    // outline is `crate::stroke`'s (tiny-skia's points), which skips one the fill would draw
+    // nothing of.
     let res_scale = ts::PathStroker::compute_resolution_scale(&ts);
-    let dashed;
-    let path = match &stroke.dash {
-        Some(d) => {
-            let Some(p) = path.dash(d, res_scale) else {
-                return;
-            };
-            dashed = p;
-            &dashed
-        }
-        None => &path,
-    };
-    let Some(outline) = path.stroke(&stroke, res_scale) else {
+    let Some(outline) = crate::stroke::outline(
+        &path,
+        stroke.dash.as_ref(),
+        &(&stroke).into(),
+        ts,
+        res_scale,
+        canvas.width(),
+        canvas.height(),
+    ) else {
         return;
     };
     fill_path(
