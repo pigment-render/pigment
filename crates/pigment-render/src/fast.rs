@@ -3496,8 +3496,8 @@ mod tests {
         assert!(odd > 20, "odd steps' runs four or more long: {odd}");
     }
 
-    /// Turbo coarsens only the finest noise grids, and only for noise slow against the new cell
-    /// (`turbo_step`): the nebula's turbulence at 1080p and 4K, not the effects tests' gas.
+    /// On the layers Turbo coarsened, cells past the box copy the nearest valid cell instead of
+    /// extrapolating; every other layer keeps the linear path.
     #[test]
     fn only_turbo_s_coarser_layers_hold_their_edges() {
         // The nebula's filaments at 1080p: blur 2.7, Fast's step 2, Turbo's 3.
@@ -3528,6 +3528,8 @@ mod tests {
         assert_ne!(&linear[0..4], &linear[4..8]);
     }
 
+    /// Turbo coarsens only the finest noise grids, and only for noise slow against the new cell
+    /// (`turbo_step`): the nebula's turbulence at 1080p and 4K, not the effects tests' gas.
     #[test]
     fn turbo_step_coarsens_only_slow_noise() {
         let src = |f: f32, octaves: u32| NoiseSource {
