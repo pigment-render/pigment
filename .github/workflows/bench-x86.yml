@@ -22,7 +22,8 @@ jobs:
 
       # The nebula scenes use Seedwall's params and rng (public repo, main). Its pigment-nebula branch
       # is local only, so bench/scenes/nebula.ts falls back to docs/contract-check/nebula.draw.ts,
-      # which draws the same picture; it expects Seedwall beside this checkout.
+      # which draws the same picture; it expects Seedwall beside this checkout, and its CommonJS
+      # requires of .ts files need tsx's full loader (`node --import tsx`).
       - uses: actions/checkout@v4
         with:
           repository: Suryansh-Codes2209/Seedwall
@@ -68,14 +69,14 @@ jobs:
       - name: Task 11 perf (nebula violet 1080p, Turbo, per stage)
         run: |
           set -o pipefail
-          node bench/perf.mjs | tee perf.txt
+          (cd bench && node --import tsx perf.mjs) | tee perf.txt
           { echo '## bench/perf.mjs'; echo '```'; cat perf.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Full public benchmark
         if: ${{ inputs.full }}
         run: |
           set -o pipefail
-          node bench/run.mjs --check | tee run.txt
+          (cd bench && node --import tsx run.mjs --check) | tee run.txt
           { echo '## bench/run.mjs --check'; echo '```'; cat run.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
