@@ -1,9 +1,13 @@
 // loadPigment: the WASM renderer, loaded once.
 //
+// Pigment's own glue (no wasm-bindgen): `wasm/{node,web}/pigment_wasm.js` copy inputs into the
+// .wasm's linear memory, call its raw exports and copy the output back (see
+// crates/pigment-wasm/js/glue.js); `../wasm/api.mjs` turns those into the contract functions.
+//
 // - Node: the Node build (`wasm/node/pigment_wasm.js`, CommonJS, reads its .wasm from disk).
-// - Browsers and edge runtimes: the web build (`wasm/web/pigment_wasm.js`), which fetches
-//   `pigment_wasm_bg.wasm` next to itself, or instantiates the `module` given. Cloudflare Workers
-//   import a .wasm file as a `WebAssembly.Module`: pass it as `{ module }` on the first call.
+// - Browsers and edge runtimes: the web build (`wasm/web/pigment_wasm.js`, an ES module), which
+//   fetches `pigment_wasm_bg.wasm` next to itself, or instantiates the `module` given. Cloudflare
+//   Workers import a .wasm file as a `WebAssembly.Module`: pass it as `{ module }` on the first call.
 //
 // Both builds come from `scripts/build-wasm.sh`. The result is cached per build: later calls get
 // the same instance (a `module` passed after the web build is loaded is ignored).
@@ -63,7 +67,8 @@ async function loadNode(): Promise<PigmentApi> {
 }
 
 interface WebGlue {
-  default(init?: { module_or_path: unknown }): Promise<unknown>;
+  /** Instantiates the web build once (from `module`, or by fetching it) and returns its functions. */
+  default(module?: WebAssembly.Module | BufferSource): Promise<unknown>;
 }
 
 async function loadWeb(module?: WebAssembly.Module | BufferSource): Promise<PigmentApi> {
@@ -75,6 +80,5 @@ async function loadWeb(module?: WebAssembly.Module | BufferSource): Promise<Pigm
     const code = (e as { code?: string }).code;
     throw loadError(e, code === "ERR_MODULE_NOT_FOUND" || /Cannot find module|Failed to fetch dynamically imported module/.test(String(e)));
   }
-  await glue.default(module === undefined ? undefined : { module_or_path: module });
-  return bindApi(glue);
+  return bindApi(await glue.default(module));
 }
