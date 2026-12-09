@@ -67,10 +67,12 @@ pub(crate) fn fill(
         && rx.max(0.0) == 0.0
         && let Some(rect) = ts::Rect::from_xywh(x, y, w, h)
         && raster::covers(rect, ts, canvas.width(), canvas.height())
+        && near(rect, ts)
         && let Some(raster::Paint::Radial(g)) = raster_paint(paint, opts.opacity, ts)
     {
         // A radial gradient over the whole canvas (the nebula's sky): tiny-skia's bytes, the
-        // colour straight per pixel (`crate::raster::fill_cover`).
+        // colour straight per pixel (`crate::raster::fill_cover`). A rect reaching past
+        // `PAIR_EXTENT` goes to tiny-skia, which drops one reaching about 5.4e8 pixels out.
         raster::fill_cover(canvas, &g, None);
         return;
     }
@@ -201,6 +203,20 @@ fn tile_in_range(l: f32, t: f32, r: f32, b: f32, tw: u32, th: u32) -> bool {
 /// `fill_pair_matches_two_fills` checks at and past it.
 const PAIR_EXTENT: f32 = (1 << 24) as f32;
 
+/// Whether `rect`'s device extents under `ts` (a scale and translate, mapped as
+/// `crate::raster::covers` maps them) are all within [`PAIR_EXTENT`] pixels: past it, a
+/// covering rect is left to tiny-skia's anti-aliased fill, which drops a rect reaching about
+/// 5.4e8 pixels out (`crate::raster::fill_cover` would not know).
+fn near(rect: ts::Rect, ts: ts::Transform) -> bool {
+    let ends = [
+        rect.left() * ts.sx + ts.tx,
+        rect.right() * ts.sx + ts.tx,
+        rect.top() * ts.sy + ts.ty,
+        rect.bottom() * ts.sy + ts.ty,
+    ];
+    ends.iter().all(|v| v.abs() <= PAIR_EXTENT)
+}
+
 /// Fill `under`, then `over`, in one pass when that gives the same bytes, and say whether it
 /// did (else nothing is drawn): `under` an opaque solid square-cornered rect and `over` a
 /// radial rect that [`fill`] draws with `crate::raster::fill_cover`, both covering the canvas
@@ -229,16 +245,7 @@ pub(crate) fn fill_pair(
         };
         let ts = full_transform(opts, base)?;
         let rect = ts::Rect::from_xywh(x, y, rw, rh)?;
-        // Device extents past `PAIR_EXTENT` are declined: tiny-skia's anti-aliased fill drops a
-        // rect reaching about 5.4e8 pixels out, which `fill_cover` would not know.
-        let ends = [
-            rect.left() * ts.sx + ts.tx,
-            rect.right() * ts.sx + ts.tx,
-            rect.top() * ts.sy + ts.ty,
-            rect.bottom() * ts.sy + ts.ty,
-        ];
-        let near = ends.iter().all(|v| v.abs() <= PAIR_EXTENT);
-        (rx.max(0.0) == 0.0 && near && raster::covers(rect, ts, w, h)).then_some(ts)
+        (rx.max(0.0) == 0.0 && raster::covers(rect, ts, w, h) && near(rect, ts)).then_some(ts)
     };
     let Paint::Solid(c) = under.1 else {
         return false;
@@ -871,6 +878,73 @@ mod tests {
                 fill(&mut got.as_mut(), &over_shape, &over_paint, &o, base);
             }
             assert!(got.data() == want.data(), "extent {m}");
+        }
+    }
+
+    /// The sky path (`fill` of a radial rect covering the canvas) draws tiny-skia's bytes at
+    /// every extent: through `raster::fill_cover` up to `PAIR_EXTENT` device pixels, through
+    /// tiny-skia past it. From 2^24 up to 5.3e8 `fill_cover` gives tiny-skia's bytes too (so the
+    /// bound changes nothing there); at 1e9 tiny-skia draws nothing, as `fill` now does, where
+    /// `fill_cover` painted the canvas.
+    #[test]
+    fn sky_matches_tiny_skia_at_every_extent() {
+        let (w, h) = (40u32, 30u32);
+        let paint = Paint::Radial {
+            cx: 0.4,
+            cy: 0.4,
+            r: 0.8,
+            fx: 0.4,
+            fy: 0.4,
+            spread: Spread::Pad,
+            transform: Some([40.0, 0.0, 0.0, 30.0, 0.0, 0.0]),
+            stops: vec![
+                Stop {
+                    offset: 0.0,
+                    color: [0.1, 0.2, 0.3, 1.0],
+                },
+                Stop {
+                    offset: 1.0,
+                    color: [0.0, 1.0, 0.0, 0.2],
+                },
+            ],
+        };
+        let o = DrawOpts::default();
+        let mut extents = vec![PAIR_EXTENT.next_down(), PAIR_EXTENT, PAIR_EXTENT.next_up()];
+        let mut m = PAIR_EXTENT;
+        while m < 5.3e8 {
+            extents.extend([m.next_down(), m, m.next_up()]);
+            m *= 1.05;
+        }
+        let mut bg = ts::Pixmap::new(w, h).unwrap();
+        bg.fill(ts::Color::from_rgba8(10, 200, 30, 255));
+        for base in [
+            ts::Transform::identity(),
+            ts::Transform::from_scale(0.5, 0.5),
+        ] {
+            let k = 1.0 / base.sx;
+            for (m, same) in extents.iter().map(|&m| (m, true)).chain([(1e9, false)]) {
+                let shape = Shape::Rect {
+                    x: -m * k,
+                    y: -m * k,
+                    w: 2.0 * m * k,
+                    h: 2.0 * m * k,
+                    rx: 0.0,
+                };
+                let mut want = bg.clone();
+                let path = path(&shape).unwrap();
+                let tp = ts_paint(&paint, 1.0).unwrap();
+                want.fill_path(&path, &tp, ts::FillRule::Winding, base, None);
+                let mut got = bg.clone();
+                fill(&mut got.as_mut(), &shape, &paint, &o, base);
+                assert!(got.data() == want.data(), "extent {m}");
+                // What the sky path drew before it was bounded.
+                let Some(raster::Paint::Radial(g)) = raster_paint(&paint, 1.0, base) else {
+                    panic!()
+                };
+                let mut old = bg.clone();
+                raster::fill_cover(&mut old.as_mut(), &g, None);
+                assert_eq!(old.data() == want.data(), same, "extent {m}");
+            }
         }
     }
 
