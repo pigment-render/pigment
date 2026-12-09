@@ -44,7 +44,9 @@ use std::fmt;
 
 use tiny_skia as ts;
 
-use crate::cmd::{DecodeError, DrawOpts, GroupOpts, Op, Paint, Region, Shape};
+use crate::cmd::{
+    DecodeError, DrawOpts, GroupOpts, MAX_NOISE_DEPTH, MAX_OCTAVES, Op, Paint, Region, Shape,
+};
 use crate::encode::{EncodeError, EncodeMode, SpeedPng, encode_png};
 use crate::layer::{self, Pool};
 use crate::profile::{self, Stage};
@@ -100,7 +102,8 @@ pub enum Error {
     /// The scene uses an op this renderer does not draw yet.
     Unsupported(&'static str),
     /// The scene is well formed but breaks a drawing rule: a group with a transform and an
-    /// effect (blur or colour matrix).
+    /// effect (blur or colour matrix), a noise source with more than [`crate::cmd::MAX_OCTAVES`]
+    /// octaves, or noise layers nested more than [`crate::cmd::MAX_NOISE_DEPTH`] deep.
     Invalid(&'static str),
     /// PNG encoding failed (`render_png`).
     Encode(EncodeError),
@@ -834,10 +837,22 @@ fn composite_external(
     Ok(())
 }
 
+/// A noise source with more than [`MAX_OCTAVES`] octaves, or noise layers nested more than
+/// [`MAX_NOISE_DEPTH`] deep. Each octave is a pass over every pixel (and Fast builds a table per
+/// octave first), so a huge count would loop for hours (as resvg does) or exhaust memory; each
+/// nested level takes about 20 KB of stack in Fast, and WASM has 1 MiB. Either is a trap in WASM.
+const NOISE: Error = Error::Invalid("noise past 255 octaves or 16 nested layers");
+
 /// Check the scene before drawing anything: every external slot (in masks, children and noise
-/// shape bodies too, visible or not) and the rule that a group's transform cannot go with an
-/// effect (blur and colour matrix run in the parent's pixel grid, which a transform would bend).
+/// shape bodies too, visible or not), the rule that a group's transform cannot go with an
+/// effect (blur and colour matrix run in the parent's pixel grid, which a transform would bend),
+/// the octave limit of every noise source (used or not), and how deep noise layers nest.
 pub(crate) fn check(ops: &[Op], ctx: &Ctx) -> Result<(), Error> {
+    check_in(ops, ctx, 0)
+}
+
+/// [`check`] for `ops` inside `noise` noise layers' shape bodies.
+fn check_in(ops: &[Op], ctx: &Ctx, noise: usize) -> Result<(), Error> {
     for op in ops {
         match op {
             Op::External { slot, bounds } => {
@@ -852,11 +867,18 @@ pub(crate) fn check(ops: &[Op], ctx: &Ctx) -> Result<(), Error> {
                     return Err(Error::Invalid("group transform with blur or colour matrix"));
                 }
                 if let Some(m) = mask {
-                    check(m, ctx)?;
+                    check_in(m, ctx, noise)?;
                 }
-                check(children, ctx)?;
+                check_in(children, ctx, noise)?;
             }
-            Op::NoiseLayers { shape, .. } => check(shape, ctx)?,
+            Op::NoiseLayers { opts, shape } => {
+                if noise == MAX_NOISE_DEPTH || opts.sources.iter().any(|s| s.octaves > MAX_OCTAVES)
+                {
+                    return Err(NOISE);
+                }
+                check_in(shape, ctx, noise + 1)?
+            }
+            Op::Grain(g) if g.source.octaves > MAX_OCTAVES => return Err(NOISE),
             Op::Fill { .. } | Op::Stroke { .. } | Op::Grain(_) => {}
         }
     }

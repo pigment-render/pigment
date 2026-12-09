@@ -4,7 +4,13 @@
 //! The decoder checks only the format, so everything here tolerates well formed but degenerate
 //! values (SVG's rules): a rect or ellipse with no area, an empty path, a stroke width of zero, a
 //! gradient with no stops or a singular transform draws nothing. Colours, opacities and stop
-//! offsets are clamped to 0..1. Nothing here panics.
+//! offsets are clamped to 0..1. Nothing here panics: a path so large that tiny-skia's fill would
+//! index past the pixmap (it numbers rows and sizes its coverage runs in `i32` from the path's
+//! box, which wraps or saturates for a box reaching about 2^29 pixels out) draws nothing
+//! ([`in_range`]). tiny-skia, and so resvg, panics on many such paths and draws wrong coverage
+//! on the rest (one row of a 20-row rect, say); telling the two apart would take its own scan
+//! conversion, so declining all of them is a deliberate deviation (docs/command-buffer.md, "Far
+//! paths").
 
 use tiny_skia as ts;
 
@@ -64,10 +70,12 @@ pub(crate) fn fill(
         && rx.max(0.0) == 0.0
         && let Some(rect) = ts::Rect::from_xywh(x, y, w, h)
         && raster::covers(rect, ts, canvas.width(), canvas.height())
+        && near(rect, ts)
         && let Some(raster::Paint::Radial(g)) = raster_paint(paint, opts.opacity, ts)
     {
         // A radial gradient over the whole canvas (the nebula's sky): tiny-skia's bytes, the
-        // colour straight per pixel (`crate::raster::fill_cover`).
+        // colour straight per pixel (`crate::raster::fill_cover`). A rect reaching past
+        // `PAIR_EXTENT` goes to tiny-skia, which drops one reaching about 5.4e8 pixels out.
         raster::fill_cover(canvas, &g, None);
         return;
     }
@@ -78,13 +86,142 @@ pub(crate) fn fill(
         return;
     };
     profile::retag(&p, || path_stage(&path, ts));
-    canvas.fill_path(&path, &paint, fill_rule(shape), ts, None);
+    fill_path(canvas, &path, paint, fill_rule(shape), ts);
+}
+
+/// tiny-skia's anti-aliased `fill_path`, except that a path it would walk past the pixmap with
+/// draws nothing (see [`in_range`]). The steps it takes for a transform are taken here
+/// (the path and the shader moved to device space, then filled with the identity), so the bytes
+/// are its own and nothing is done twice.
+fn fill_path(
+    canvas: &mut ts::PixmapMut,
+    path: &ts::Path,
+    mut paint: ts::Paint,
+    rule: ts::FillRule,
+    ts: ts::Transform,
+) {
+    let moved;
+    let path = if ts.is_identity() {
+        path
+    } else {
+        let Some(p) = path.clone().transform(ts) else {
+            return;
+        };
+        paint.shader.transform(ts);
+        moved = p;
+        &moved
+    };
+    if !in_range(path.bounds(), canvas.width(), canvas.height()) {
+        return;
+    }
+    canvas.fill_path(path, &paint, rule, ts::Transform::identity(), None);
+}
+
+/// tiny-skia's largest tile side: it fills a wider or taller pixmap one tile at a time.
+const TILE: u32 = 8191;
+
+/// Whether tiny-skia's anti-aliased fill of a device-space path with bounds `b` on a `w` x `h`
+/// pixmap stays on it. From the path's box, rounded out to `i32`, it numbers supersampled rows
+/// (four per pixel) and sizes its coverage runs. A box reaching about 2^29 pixels above or below
+/// the pixmap wraps the row numbers, and the walk starts or stops on the wrong row: past the
+/// pixmap's bottom it panics (an index past the pixmap in `lowp::load_dst`, a trap in WASM), and
+/// on the pixmap it walks edges from rows they do not start on (a panic in `AlphaRuns`). A box
+/// wider than `i32::MAX` has its width saturated, so its runs can end short of spans on the
+/// pixmap (a panic in `AlphaRuns` too). Its steps are copied: the tiles, each with the path
+/// moved onto it (the bounds move as the points do, since rounding is monotonic), the box
+/// (`round_out`), the clip, the shift and the clamp to the tile. `false` when on some tile the
+/// wrapped rows differ from the true ones (and do not end the fill before the walk), or the box
+/// ends left of the path on the tile. This is wider than "tiny-skia would panic": a wrapped walk
+/// whose stale edges stay on the runs, or a saturated box whose spans on the pixmap's rows stay
+/// left of its end, draws (wrong coverage, or the right pixels) where this declines
+/// (`tests/r_robust.rs`, `far_*`). Exactness would need tiny-skia's edge builder and walk.
+fn in_range(b: ts::Rect, w: u32, h: u32) -> bool {
+    let tiled = w > TILE || h > TILE;
+    let (mut l, mut t, mut r, mut bt) = (b.left(), b.top(), b.right(), b.bottom());
+    let mut y = 0;
+    while y < h {
+        let th = if tiled { (h - y).min(TILE) } else { h };
+        let mut x = 0;
+        while x < w {
+            let tw = if tiled { (w - x).min(TILE) } else { w };
+            let (dx, dy) = (x as f32, y as f32);
+            [l, r] = [l, r].map(|v| v + -dx);
+            [t, bt] = [t, bt].map(|v| v + -dy);
+            if !tile_in_range(l, t, r, bt, tw, th) {
+                return false;
+            }
+            [l, r] = [l, r].map(|v| v + dx);
+            [t, bt] = [t, bt].map(|v| v + dy);
+            x += tw;
+        }
+        y += th;
+    }
+    true
+}
+
+/// The largest `i32` an `f32` holds exactly: tiny-skia's float to int casts saturate here.
+const SATURATE: f32 = 2_147_483_520.0;
+
+/// One tile of [`in_range`]: `scan::path_aa::fill_path` and `scan::path::fill_path_impl`.
+fn tile_in_range(l: f32, t: f32, r: f32, b: f32, tw: u32, th: u32) -> bool {
+    let Some(ir) =
+        ts::Rect::from_ltrb(l.floor(), t.floor(), r.ceil(), b.ceil()).and_then(|r| r.round_out())
+    else {
+        return true;
+    };
+    let Some(clip) = ts::IntRect::from_xywh(0, 0, tw, th) else {
+        return true;
+    };
+    // Off the tile: nothing is walked. (A tile is at most 8191 pixels, so neither the fallback
+    // for boxes past 8191 nor the 32767 clip limit applies.)
+    if ir.intersect(&clip).is_none() {
+        return true;
+    }
+    // The box's width saturates at `i32::MAX`, which can end it short of the path's right edge
+    // on the tile: the walk's coverage runs, as wide as the box, then end before spans reaching
+    // past it (an index past them in `AlphaRuns`). As `round_out` rounds the right edge.
+    let right = r.ceil().clamp(-SATURATE, SATURATE) as i32;
+    if ir.right() < right.min(tw as i32) {
+        return false;
+    }
+    let contained = ir.x() >= 0 && ir.y() >= 0 && clip.contains(&ir);
+    let rows = (th << 2) as i32;
+    // The rows walked: from the first to the last (tiny-skia shifts in `i32`, which wraps).
+    let walk = |start: i64, stop: i64| {
+        if contained {
+            (start, stop)
+        } else {
+            (start.max(0), stop.min(i64::from(rows)))
+        }
+    };
+    let wrapped = walk(
+        i64::from(ir.y().wrapping_shl(2)),
+        i64::from(ir.bottom().wrapping_shl(2)),
+    );
+    // A negative row ends the fill before the walk.
+    wrapped.0 < 0
+        || wrapped.1 < 0
+        || wrapped == walk(i64::from(ir.y()) << 2, i64::from(ir.bottom()) << 2)
 }
 
 /// The farthest device coordinate (pixels) of a rect [`fill_pair`] draws: 2^24, far inside where
 /// tiny-skia's fill of a covering rect still covers every pixel (up to about 5.4e8, measured);
 /// `fill_pair_matches_two_fills` checks at and past it.
 const PAIR_EXTENT: f32 = (1 << 24) as f32;
+
+/// Whether `rect`'s device extents under `ts` (a scale and translate, mapped as
+/// `crate::raster::covers` maps them) are all within [`PAIR_EXTENT`] pixels: past it, a
+/// covering rect is left to tiny-skia's anti-aliased fill, which drops a rect reaching about
+/// 5.4e8 pixels out (`crate::raster::fill_cover` would not know).
+fn near(rect: ts::Rect, ts: ts::Transform) -> bool {
+    let ends = [
+        rect.left() * ts.sx + ts.tx,
+        rect.right() * ts.sx + ts.tx,
+        rect.top() * ts.sy + ts.ty,
+        rect.bottom() * ts.sy + ts.ty,
+    ];
+    ends.iter().all(|v| v.abs() <= PAIR_EXTENT)
+}
 
 /// Fill `under`, then `over`, in one pass when that gives the same bytes, and say whether it
 /// did (else nothing is drawn): `under` an opaque solid square-cornered rect and `over` a
@@ -114,16 +251,7 @@ pub(crate) fn fill_pair(
         };
         let ts = full_transform(opts, base)?;
         let rect = ts::Rect::from_xywh(x, y, rw, rh)?;
-        // Device extents past `PAIR_EXTENT` are declined: tiny-skia's anti-aliased fill drops a
-        // rect reaching about 5.4e8 pixels out, which `fill_cover` would not know.
-        let ends = [
-            rect.left() * ts.sx + ts.tx,
-            rect.right() * ts.sx + ts.tx,
-            rect.top() * ts.sy + ts.ty,
-            rect.bottom() * ts.sy + ts.ty,
-        ];
-        let near = ends.iter().all(|v| v.abs() <= PAIR_EXTENT);
-        (rx.max(0.0) == 0.0 && near && raster::covers(rect, ts, w, h)).then_some(ts)
+        (rx.max(0.0) == 0.0 && raster::covers(rect, ts, w, h) && near(rect, ts)).then_some(ts)
     };
     let Paint::Solid(c) = under.1 else {
         return false;
@@ -210,7 +338,46 @@ pub(crate) fn stroke(
         return;
     };
     profile::retag(&p, || path_stage(&path, ts));
-    canvas.stroke_path(&path, &paint, &stroke, ts, None);
+    if hairline(&stroke, ts) {
+        canvas.stroke_path(&path, &paint, &stroke, ts, None);
+        return;
+    }
+    // tiny-skia's `stroke_path` for a stroke wider than a pixel: dash, outline, fill.
+    let res_scale = ts::PathStroker::compute_resolution_scale(&ts);
+    let dashed;
+    let path = match &stroke.dash {
+        Some(d) => {
+            let Some(p) = path.dash(d, res_scale) else {
+                return;
+            };
+            dashed = p;
+            &dashed
+        }
+        None => &path,
+    };
+    let Some(outline) = path.stroke(&stroke, res_scale) else {
+        return;
+    };
+    fill_path(canvas, &outline, paint, ts::FillRule::Winding, ts);
+}
+
+/// Whether tiny-skia draws an anti-aliased stroke of positive width as a hairline (its
+/// `treat_as_hairline`): the width, mapped by `ts` without its translation, at most a pixel
+/// both ways.
+fn hairline(stroke: &ts::Stroke, mut ts: ts::Transform) -> bool {
+    let fast_len = |p: ts::Point| {
+        let (x, y) = (p.x.abs(), p.y.abs());
+        let (x, y) = if x < y { (y, x) } else { (x, y) };
+        x + y * 0.5
+    };
+    ts.tx = 0.0;
+    ts.ty = 0.0;
+    let mut points = [
+        ts::Point::from_xy(stroke.width, 0.0),
+        ts::Point::from_xy(0.0, stroke.width),
+    ];
+    ts.map_points(&mut points);
+    fast_len(points[0]) <= 1.0 && fast_len(points[1]) <= 1.0
 }
 
 /// The profile stage of a top-level path: `Stars` when its device box is small.
@@ -718,5 +885,223 @@ mod tests {
             }
             assert!(got.data() == want.data(), "extent {m}");
         }
+    }
+
+    /// The sky path (`fill` of a radial rect covering the canvas) draws tiny-skia's bytes at
+    /// every extent: through `raster::fill_cover` up to `PAIR_EXTENT` device pixels, through
+    /// tiny-skia past it. From 2^24 up to 5.3e8 `fill_cover` gives tiny-skia's bytes too (so the
+    /// bound changes nothing there); at 1e9 tiny-skia draws nothing, as `fill` now does, where
+    /// `fill_cover` painted the canvas.
+    #[test]
+    fn sky_matches_tiny_skia_at_every_extent() {
+        let (w, h) = (40u32, 30u32);
+        let paint = Paint::Radial {
+            cx: 0.4,
+            cy: 0.4,
+            r: 0.8,
+            fx: 0.4,
+            fy: 0.4,
+            spread: Spread::Pad,
+            transform: Some([40.0, 0.0, 0.0, 30.0, 0.0, 0.0]),
+            stops: vec![
+                Stop {
+                    offset: 0.0,
+                    color: [0.1, 0.2, 0.3, 1.0],
+                },
+                Stop {
+                    offset: 1.0,
+                    color: [0.0, 1.0, 0.0, 0.2],
+                },
+            ],
+        };
+        let o = DrawOpts::default();
+        let mut extents = vec![PAIR_EXTENT.next_down(), PAIR_EXTENT, PAIR_EXTENT.next_up()];
+        let mut m = PAIR_EXTENT;
+        while m < 5.3e8 {
+            extents.extend([m.next_down(), m, m.next_up()]);
+            m *= 1.05;
+        }
+        let mut bg = ts::Pixmap::new(w, h).unwrap();
+        bg.fill(ts::Color::from_rgba8(10, 200, 30, 255));
+        for base in [
+            ts::Transform::identity(),
+            ts::Transform::from_scale(0.5, 0.5),
+        ] {
+            let k = 1.0 / base.sx;
+            for (m, same) in extents.iter().map(|&m| (m, true)).chain([(1e9, false)]) {
+                let shape = Shape::Rect {
+                    x: -m * k,
+                    y: -m * k,
+                    w: 2.0 * m * k,
+                    h: 2.0 * m * k,
+                    rx: 0.0,
+                };
+                let mut want = bg.clone();
+                let path = path(&shape).unwrap();
+                let tp = ts_paint(&paint, 1.0).unwrap();
+                want.fill_path(&path, &tp, ts::FillRule::Winding, base, None);
+                let mut got = bg.clone();
+                fill(&mut got.as_mut(), &shape, &paint, &o, base);
+                assert!(got.data() == want.data(), "extent {m}");
+                // What the sky path drew before it was bounded.
+                let Some(raster::Paint::Radial(g)) = raster_paint(&paint, 1.0, base) else {
+                    panic!()
+                };
+                let mut old = bg.clone();
+                raster::fill_cover(&mut old.as_mut(), &g, None);
+                assert_eq!(old.data() == want.data(), same, "extent {m}");
+            }
+        }
+    }
+
+    /// A device-space path reaching `t` pixels out (`kind` picks which way), and its transform.
+    fn far_path(kind: u32, t: f32) -> (ts::Path, ts::Transform) {
+        let mut pb = ts::PathBuilder::new();
+        let mut ts = ts::Transform::identity();
+        match kind {
+            0 => pb.push_rect(ts::Rect::from_ltrb(5.0, -t, 15.0, t).unwrap()),
+            1 => pb.push_rect(ts::Rect::from_ltrb(5.0, -t, 15.0, 20.0).unwrap()),
+            2 => pb.push_rect(ts::Rect::from_ltrb(5.0, 5.0, 15.0, t).unwrap()),
+            3 => pb.push_rect(ts::Rect::from_ltrb(-t, 5.0, t, 15.0).unwrap()),
+            4 => {
+                pb.move_to(3.0, -t);
+                pb.line_to(30.0, 25.0);
+                pb.line_to(7.0, 28.0);
+                pb.close();
+            }
+            5 => {
+                pb.move_to(-7.0, t);
+                pb.cubic_to(40.0, -t, -20.0, t, 30.0, -t);
+                pb.close();
+            }
+            7 => pb.push_rect(ts::Rect::from_ltrb(-t, 0.5, t, 2.5).unwrap()),
+            8 => {
+                // The fuzz test's: a sliver from far right to far left across the pixmap.
+                pb.move_to(0.0, 0.0);
+                pb.line_to(2e9, 1.4464523);
+                pb.line_to(-t, 37.96109);
+                pb.close();
+            }
+            9 => {
+                // A sliver on the left of the pixmap only, from a box wider than `i32::MAX`.
+                pb.move_to(-t, 0.0);
+                pb.line_to(t, 0.0);
+                pb.line_to(-t, 1e-6 * t);
+                pb.close();
+            }
+            _ => {
+                // The same rect as kind 1, a thousandth the size, scaled up by the transform.
+                pb.push_rect(ts::Rect::from_ltrb(0.005, -t / 1e3, 0.015, 0.02).unwrap());
+                ts = ts::Transform::from_scale(1e3, 1e3);
+            }
+        }
+        (pb.finish().unwrap(), ts)
+    }
+
+    const FAR_KINDS: u32 = 10;
+
+    /// Extents around where tiny-skia's supersampled rows wrap (2^29, 2^30 and 2^31 pixels).
+    fn far_extents() -> Vec<f32> {
+        let mut v = vec![
+            1e8, 5.3e8, 5.5e8, 7e8, 1.08e9, 1.5e9, 1.74e9, 2e9, 3e9, 1e10, 1e20,
+        ];
+        for p in [29, 30, 31] {
+            let c = (1u64 << p) as f32;
+            v.extend([c.next_down(), c, c.next_up(), c - 64.0, c + 128.0]);
+        }
+        v
+    }
+
+    /// Pixmap sizes: small, tall (rows that wrap can land on it), wide enough to be tiled, and
+    /// wider than the 127 columns a saturated box can end at.
+    const FAR_SIZES: [(u32, u32); 4] = [(40, 30), (40, 100), (8200, 3), (300, 40)];
+
+    /// Run by `far_paths_match_tiny_skia` in a child process: tiny-skia's own fill of one far
+    /// path (`R_FAR="kind extent size"`), printing whether it drew. A panic aborts the child
+    /// (tiny-skia panics again while unwinding), which the parent reads as a panic.
+    #[test]
+    #[ignore]
+    fn far_path_child() {
+        let Ok(arg) = std::env::var("R_FAR") else {
+            return;
+        };
+        let v: Vec<&str> = arg.split(' ').collect();
+        let (kind, t, size) = (
+            v[0].parse().unwrap(),
+            v[1].parse().unwrap(),
+            v[2].parse::<usize>().unwrap(),
+        );
+        let (w, h) = FAR_SIZES[size];
+        let (path, ts) = far_path(kind, t);
+        let mut pm = ts::Pixmap::new(w, h).unwrap();
+        let paint = ts::Paint {
+            shader: ts::Shader::SolidColor(ts::Color::from_rgba8(200, 10, 10, 200)),
+            anti_alias: true,
+            ..ts::Paint::default()
+        };
+        pm.fill_path(&path, &paint, ts::FillRule::Winding, ts, None);
+        let drew = pm.data().iter().any(|&b| b != 0);
+        println!("R_FAR_RESULT {drew}");
+    }
+
+    /// `fill_path` against tiny-skia's own fill, for paths reaching past where tiny-skia's
+    /// supersampled row numbers wrap. Where `fill_path` draws, its bytes are tiny-skia's (drawn
+    /// in this process, so a panic there fails the test). Where it declines, tiny-skia, run in
+    /// a child process, either panics or draws nothing.
+    #[test]
+    fn far_paths_match_tiny_skia() {
+        let paint = ts::Paint {
+            shader: ts::Shader::SolidColor(ts::Color::from_rgba8(200, 10, 10, 200)),
+            anti_alias: true,
+            ..ts::Paint::default()
+        };
+        let exe = std::env::current_exe().unwrap();
+        let (mut drawn, mut declined, mut panics) = (0, 0, 0);
+        for kind in 0..FAR_KINDS {
+            for &t in &far_extents() {
+                for (size, &(w, h)) in FAR_SIZES.iter().enumerate() {
+                    let (path, ts) = far_path(kind, t);
+                    let mut got = ts::Pixmap::new(w, h).unwrap();
+                    fill_path(
+                        &mut got.as_mut(),
+                        &path,
+                        paint.clone(),
+                        ts::FillRule::Winding,
+                        ts,
+                    );
+                    let dev = path.clone().transform(ts).unwrap();
+                    if in_range(dev.bounds(), w, h) {
+                        let mut want = ts::Pixmap::new(w, h).unwrap();
+                        want.fill_path(&path, &paint, ts::FillRule::Winding, ts, None);
+                        assert!(
+                            got.data() == want.data(),
+                            "kind {kind} extent {t} size {size}"
+                        );
+                        drawn += 1;
+                        continue;
+                    }
+                    assert!(got.data().iter().all(|&b| b == 0));
+                    let out = std::process::Command::new(&exe)
+                        .args(["--ignored", "--exact", "draw::tests::far_path_child"])
+                        .args(["--nocapture", "--test-threads=1"])
+                        .env("R_FAR", format!("{kind} {t} {size}"))
+                        .output()
+                        .unwrap();
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    match text.lines().find_map(|l| l.strip_prefix("R_FAR_RESULT ")) {
+                        Some("false") => {}
+                        Some(_) => panic!("kind {kind} extent {t} size {size}: tiny-skia drew"),
+                        None => panics += 1,
+                    }
+                    declined += 1;
+                }
+            }
+        }
+        // 709 drawn, 331 declined, every one a panic in tiny-skia. On other paths a declined fill
+        // is one tiny-skia draws (the deliberate deviation `tests/r_robust.rs` pins, `far_*`).
+        assert!(
+            drawn > 700 && declined > 300 && panics == declined,
+            "{drawn} {declined} {panics}"
+        );
     }
 }

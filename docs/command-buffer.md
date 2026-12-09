@@ -142,7 +142,7 @@ A `source` is 18 bytes:
 | type | `u8` (0 turbulence, 1 fractalNoise) |
 | fx, fy | `f32`, `f32` (a single `baseFrequency` is written twice) |
 | octaves | `u32` |
-| seed | `i32` (the writer truncates toward zero, as usvg does with `seed.trunc() as i32`) |
+| seed | `i32` (the writer truncates toward zero, as usvg does with `seed.trunc() as i32`; `i32::MIN` is read as -2, which Skia's seed rule maps to the same lattice seed, 3) |
 | stitch | `flag` |
 
 A `layer` is 92 bytes: `u32 source` (index into this op's sources), `colorMatrix matrix`,
@@ -253,8 +253,36 @@ through to the renderer, which handles them:
   solid.
 - A linear gradient with `x1, y1` equal to `x2, y2`, or a radial gradient with `r` at most 0,
   paints its last stop's colour (SVG).
-- Other degenerate values (zero blur, huge octave counts, a transform together with blur) are the
-  renderer's to handle: it draws nothing or returns its own error.
+- A noise source (in `noise_layers` or `grain`) with more than 255 octaves (`cmd::MAX_OCTAVES`,
+  Skia's limit), or `noise_layers` nested more than 16 deep in each other's shape bodies
+  (`cmd::MAX_NOISE_DEPTH`, counted through groups and masks), makes `render` return
+  `Error::Invalid` before drawing anything.
+- Other degenerate values (zero blur, a transform together with blur) are the renderer's to
+  handle: it draws nothing or returns its own error.
+
+### Far paths
+
+Pigment fills with tiny-skia, which rounds a path's device-space box out to whole pixels in
+32-bit integers. Far enough out that arithmetic overflows: tiny-skia then aborts on some paths and
+draws wrong coverage on others (resvg, which uses it, does the same). Telling the two apart would
+take tiny-skia's own scan conversion, so Pigment draws nothing for every fill where the overflow
+changes what tiny-skia does. This is a deliberate deviation from tiny-skia and resvg. It needs a
+device coordinate past about ±5e8 pixels; nothing nearer is affected.
+
+The exact condition, for a fill, and for a stroke wider than a pixel (drawn as a filled outline;
+hairlines are not affected). Take the path's box in device pixels (after its transform), rounded
+out to whole pixels, each edge held to ±2,147,483,520. A pixmap wider or taller than 8191 pixels
+is checked one 8191-pixel tile at a time, as tiny-skia draws it, with the box moved onto the
+tile; if any tile fails, the whole fill draws nothing. A box that misses the tile passes.
+
+- Rows: tiny-skia numbers four sample rows per pixel, so a box top or bottom at 2^29 pixels
+  (536,870,912) or more from row 0 overflows and wraps. The fill draws nothing when the first or
+  last sample row tiny-skia walks after the wrap differs from the one it would walk without it.
+  Both are clamped to the tile, unless the box lies wholly inside it. A wrapped row that comes out
+  negative passes, since tiny-skia then stops before drawing.
+- Columns: a box wider than 2,147,483,647 pixels is cut to that width from its left edge. The fill
+  draws nothing when the cut box ends left of both the tile's right edge and the box's true right
+  edge.
 
 ## Worked example
 
