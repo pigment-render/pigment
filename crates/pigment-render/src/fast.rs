@@ -886,6 +886,7 @@ fn normalise_edges(
     sigma: f32,
     inside: &Inside,
     b: Bounds,
+    hold: bool,
 ) -> Option<Edge> {
     let _p = profile::span(Stage::Blur);
     let kernels = pass_kernels(sigma, g.s);
@@ -909,12 +910,12 @@ fn normalise_edges(
     let valid = |q: &[f32]| q.iter().any(|&v| v >= MIN_SHARE);
     if !valid(&qx) || !valid(&qy) {
         for p in planes.iter_mut() {
-            extend_edges(p, g, inside);
+            extend_edges(p, g, inside, hold);
         }
         return None;
     }
     for p in planes.iter_mut() {
-        extend_edges_by(p, g, &qx, &qy);
+        extend_edges_by(p, g, &qx, &qy, hold);
     }
     Some(Edge {
         x0: b.x0,
@@ -975,19 +976,20 @@ fn grid_blur(buf: &mut [f32], g: &Grid, sigma: f32, inside: &Inside, tmp: &mut V
 /// is divided by the share; cells outside (or barely inside) are extrapolated linearly from the
 /// two nearest inside ones, per axis. Only pixels inside the box are written, so these cells
 /// only steer the interpolation; without this it would lean towards the zeros past the edge and
-/// darken the last pixels inside.
-fn extend_edges(buf: &mut [f32], g: &Grid, inside: &Inside) {
+/// darken the last pixels inside. With `hold` (Turbo, see [`turbo_holds_edges`]) the cells
+/// outside copy the nearest inside one instead.
+fn extend_edges(buf: &mut [f32], g: &Grid, inside: &Inside, hold: bool) {
     let _p = profile::span(Stage::Blur);
-    extend_edges_by(buf, g, &inside.x, &inside.y);
+    extend_edges_by(buf, g, &inside.x, &inside.y, hold);
 }
 
 /// [`extend_edges`] with the given weights per column (`wx`) and row (`wy`) in place of the
 /// cells' share of the box. Along y the same steps run a row at a time.
-fn extend_edges_by(buf: &mut [f32], g: &Grid, wx: &[f32], wy: &[f32]) {
+fn extend_edges_by(buf: &mut [f32], g: &Grid, wx: &[f32], wy: &[f32], hold: bool) {
     let w = g.gw;
     let fx = EdgeFix::new(wx);
     for row in buf.chunks_exact_mut(w) {
-        fx.line(row);
+        fx.line(row, hold);
     }
     let fy = EdgeFix::new(wy);
     for &(y, f) in &fy.divide {
@@ -1006,7 +1008,7 @@ fn extend_edges_by(buf: &mut [f32], g: &Grid, wx: &[f32], wy: &[f32]) {
         };
         let off = if y < a { a * w } else { 0 };
         let va = &src[a * w - off..][..w];
-        if a == b {
+        if a == b || hold {
             dst.copy_from_slice(va);
         } else {
             let vb = &src[b * w - off..][..w];
@@ -1046,7 +1048,7 @@ impl EdgeFix {
         EdgeFix { divide, ends }
     }
 
-    fn line(&self, line: &mut [f32]) {
+    fn line(&self, line: &mut [f32], hold: bool) {
         for &(i, f) in &self.divide {
             line[i] /= f;
         }
@@ -1055,7 +1057,7 @@ impl EdgeFix {
         };
         let extrapolate = |line: &[f32], a: usize, b: usize, d: f32| {
             let va = line[a];
-            if a == b {
+            if a == b || hold {
                 va
             } else {
                 (va + (va - line[b]) * d).max(0.0)
@@ -1212,7 +1214,7 @@ pub(crate) fn group_layer(
     let mut tmp = Vec::new();
     for p in planes.iter_mut() {
         grid_blur(p, &g, opts.blur, &inside, &mut tmp);
-        extend_edges(p, &g, &inside);
+        extend_edges(p, &g, &inside, false);
     }
     if let (Some(c), Some(opacity), true) = (flat, direct, strips.is_empty()) {
         let layers = [Layer {
@@ -2419,6 +2421,16 @@ pub(crate) fn too_narrow(opts: &NoiseLayersOpts, b: Bounds) -> bool {
 /// See [`too_narrow`].
 const NARROW_CELLS: usize = 4;
 
+/// Whether a noise layer on step `s` (blur `sigma`) holds the cells outside its box at the
+/// nearest inside cell's value instead of extrapolating them linearly ([`extend_edges_by`]):
+/// only Turbo's layers [`turbo_step`] made coarser. Over their 3 pixel cells the linear step
+/// overshot at a canvas edge (the nebula at 1179 x 2556 read 12 levels off in red at x = 0,
+/// rows 1401 to 1422, where Fast reads 3); held, the worst there is 10, as before the coarser
+/// step (Task 11 round 14, fix round 1).
+fn turbo_holds_edges(turbo: bool, s: usize, sigma: f32) -> bool {
+    turbo && s != layer_step(sigma)
+}
+
 /// Turbo's grid step for a noise layer on `src` that Fast puts on step `s`: the finest grids
 /// (steps 2 to 4, the filaments' layers, about 1.35 blur deviations per cell) half as coarse
 /// again, about 0.9 deviations per cell, so they take under half the turbulence samples and
@@ -2679,6 +2691,7 @@ pub(crate) fn noise_layers(
         let color = flat.then(|| [m[4], m[9], m[14]].map(trunc8));
         let mut edge = None;
         if l.blur >= blur::MIN_SIGMA {
+            let hold = turbo_holds_edges(ctx.turbo, s, l.blur);
             let inside = Inside::new(g, b);
             let cut = planes
                 .last()
@@ -2687,10 +2700,10 @@ pub(crate) fn noise_layers(
                 grid_blur(p, g, l.blur, &inside, &mut tmp);
             }
             if cut {
-                edge = normalise_edges(&mut planes, g, l.blur, &inside, b);
+                edge = normalise_edges(&mut planes, g, l.blur, &inside, b, hold);
             } else {
                 for p in planes.iter_mut() {
-                    extend_edges(p, g, &inside);
+                    extend_edges(p, g, &inside, hold);
                 }
             }
         }
@@ -3486,6 +3499,36 @@ mod tests {
     /// Turbo coarsens only the finest noise grids, and only for noise slow against the new cell
     /// (`turbo_step`): the nebula's turbulence at 1080p and 4K, not the effects tests' gas.
     #[test]
+    fn only_turbo_s_coarser_layers_hold_their_edges() {
+        // The nebula's filaments at 1080p: blur 2.7, Fast's step 2, Turbo's 3.
+        let sigma = 2.7;
+        assert_eq!(layer_step(sigma), 2);
+        assert!(turbo_holds_edges(true, 3, sigma));
+        assert!(!turbo_holds_edges(true, 2, sigma));
+        assert!(!turbo_holds_edges(false, 3, sigma));
+        // Held cells copy the nearest valid one; linear ones carry its slope on.
+        let g = Grid {
+            x0: 0.0,
+            y0: 0.0,
+            s: 3,
+            gw: 4,
+            gh: 4,
+        };
+        let share = [0.0, 1.0, 1.0, 0.0];
+        let ramp: Vec<f32> = (0..16).map(|k| (1 + k % 4 + 4 * (k / 4)) as f32).collect();
+        let mut held = ramp.clone();
+        extend_edges_by(&mut held, &g, &share, &share, true);
+        let mut linear = ramp.clone();
+        extend_edges_by(&mut linear, &g, &share, &share, false);
+        // Row 1 (inside): 5 6 7 8 -> held 6 6 7 7, linear 5 6 7 8.
+        assert_eq!(&held[4..8], &[6.0, 6.0, 7.0, 7.0]);
+        assert_eq!(&linear[4..8], &[5.0, 6.0, 7.0, 8.0]);
+        // Row 0 (outside) copies row 1 when held.
+        assert_eq!(&held[0..4], &held[4..8]);
+        assert_ne!(&linear[0..4], &linear[4..8]);
+    }
+
+    #[test]
     fn turbo_step_coarsens_only_slow_noise() {
         let src = |f: f32, octaves: u32| NoiseSource {
             kind: NoiseKind::Turbulence,
@@ -3819,12 +3862,12 @@ mod tests {
                         assert_eq!(bits(&got), bits(&want), "blur {b:?} {s} {sigma}");
 
                         blur_reference::extend_edges_by(&mut want, &g, &inside.x, &inside.y);
-                        extend_edges(&mut got, &g, &inside);
+                        extend_edges(&mut got, &g, &inside, false);
                         assert_eq!(bits(&got), bits(&want), "extend {b:?} {s} {sigma}");
 
                         let mut want = [plane.clone()];
                         let mut got = vec![plane];
-                        let edge = normalise_edges(&mut got, &g, sigma, &inside, b);
+                        let edge = normalise_edges(&mut got, &g, sigma, &inside, b, false);
                         // The reference: the same profile, then the reference extension.
                         let kernels = pass_kernels(sigma, g.s);
                         let profile = |share: &[f32]| {
@@ -4031,10 +4074,10 @@ mod tests {
         let inside = Inside::new(&g, b);
         let plane: Vec<f32> = (0..g.len()).map(|k| (k % 5) as f32 * 0.1).collect();
         let mut got = vec![plane.clone()];
-        let edge = normalise_edges(&mut got, &g, 9.0, &inside, b);
+        let edge = normalise_edges(&mut got, &g, 9.0, &inside, b, false);
         assert!(edge.is_none(), "no per-pixel profile on a sub-cell box");
         let mut want = plane;
-        extend_edges(&mut want, &g, &inside);
+        extend_edges(&mut want, &g, &inside, false);
         assert_eq!(got[0], want);
     }
 
@@ -4050,7 +4093,7 @@ mod tests {
         let g = Grid::covering(b, 7, (0.0, 0.0));
         let inside = Inside::new(&g, b);
         let mut planes = vec![vec![0.5f32; g.len()]];
-        assert!(normalise_edges(&mut planes, &g, 9.0, &inside, b).is_some());
+        assert!(normalise_edges(&mut planes, &g, 9.0, &inside, b, false).is_some());
     }
 
     /// `fine_sample` one channel at a time, as a8bf351's `noise_planes` wrote it.
