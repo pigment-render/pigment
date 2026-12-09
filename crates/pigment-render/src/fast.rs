@@ -3812,4 +3812,488 @@ mod tests {
         let mut planes = vec![vec![0.5f32; g.len()]];
         assert!(normalise_edges(&mut planes, &g, 9.0, &inside, b).is_some());
     }
+
+    /// A seed whose lattice has a gradient that is not finite on some channel.
+    fn nonfinite_seed() -> i32 {
+        (1..)
+            .find(|&s| (0..4).any(|c| !Turbulence::new(s).finite(c)))
+            .unwrap()
+    }
+
+    /// `noise_planes` against [`noise_planes_reference`], plane by plane, to the bit.
+    fn check_noise_planes(
+        src: &NoiseSource,
+        layers: &[NoiseLayer],
+        g: &Grid,
+        alpha: &[f32],
+        b: Bounds,
+        user: ts::Transform,
+        what: &str,
+    ) {
+        let ls: Vec<&NoiseLayer> = layers.iter().collect();
+        let gain = layers
+            .iter()
+            .flat_map(|o| (0..4).flat_map(move |r| o.matrix[r * 5..r * 5 + 3].iter()))
+            .fold(0.0f32, |a, v| a.max(v.abs()));
+        let q = NOISE_SAMPLES.min(g.s);
+        let got = noise_planes(src, &ls, g, q, gain, alpha, b, user).unwrap();
+        let want = noise_planes_reference(src, &ls, g, q, gain, alpha, b, user).unwrap();
+        assert_eq!(got.len(), want.len(), "{what}");
+        for (k, (gl, wl)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(gl.len(), wl.len(), "{what} layer {k}");
+            for (c, (gp, wp)) in gl.iter().zip(wl).enumerate() {
+                if bits(gp) != bits(wp) {
+                    let i = (0..gp.len()).find(|&i| gp[i].to_bits() != wp[i].to_bits());
+                    let i = i.unwrap();
+                    panic!(
+                        "{what} layer {k} plane {c} cell {i}: {} against {}",
+                        gp[i], wp[i]
+                    );
+                }
+            }
+        }
+    }
+
+    /// The nebula's own noise calls, at 1080p and 1179x2556, on the masks Fast makes for them.
+    #[test]
+    fn noise_planes_matches_the_reference_on_the_nebula() {
+        for (w, h) in [(1920, 1080), (1179, 2556)] {
+            let scene = crate::cmd::decode(&crate::scenes::nebula_violet(w, h).cmds).unwrap();
+            let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
+            for op in scene.ops {
+                let Op::NoiseLayers { opts, shape } = op else {
+                    continue;
+                };
+                let b = crate::render::region_bounds(opts.region, user).unwrap();
+                let (blobs, _) = direct_shape(&shape, user).unwrap();
+                for (si, src) in opts.sources.iter().enumerate() {
+                    let mut steps: Vec<usize> = opts
+                        .layers
+                        .iter()
+                        .filter(|l| l.source as usize == si)
+                        .map(|l| layer_step(l.blur))
+                        .filter(|&s| s > 1)
+                        .collect();
+                    steps.sort_unstable();
+                    steps.dedup();
+                    for s in steps {
+                        let g = Grid::covering(b, s, (0.0, 0.0));
+                        let alpha = blob_alpha(&blobs, &g, 1, Some(b)).unwrap();
+                        let layers: Vec<NoiseLayer> = opts
+                            .layers
+                            .iter()
+                            .filter(|l| l.source as usize == si && layer_step(l.blur) == s)
+                            .cloned()
+                            .collect();
+                        let what = format!("{w}x{h} source {si} step {s}");
+                        check_noise_planes(src, &layers, &g, &alpha, b, user, &what);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Random sources (both kinds, 0 to 4 octaves, lattices from finer than a cell to wider than
+    /// the box, stitched or not, a seed with a gradient that is not finite), layers (one-channel
+    /// tints, flat matrices with signed zeros, general matrices, all zeros), steps, transforms
+    /// and masks (empty rows, tiny alphas).
+    #[test]
+    fn noise_planes_matches_the_reference_on_random_inputs() {
+        let mut rng = crate::rng::Rng::new(23.0);
+        let bad = nonfinite_seed();
+        let mut r = |lo: f64, hi: f64| rng.range(lo, hi);
+        for case in 0..240 {
+            let x0 = r(-40.0, 40.0) as i64;
+            let y0 = r(-40.0, 40.0) as i64;
+            let b = Bounds {
+                x0,
+                y0,
+                x1: x0 + r(8.0, 260.0) as i64,
+                y1: y0 + r(8.0, 200.0) as i64,
+            };
+            let sc = [1.0f32, 0.5, 2.3, 1.7][case % 4];
+            let user = ts::Transform::from_row(
+                sc,
+                0.0,
+                0.0,
+                sc * [1.0, 0.8][case / 4 % 2],
+                r(-30.0, 30.0) as f32,
+                r(-30.0, 30.0) as f32,
+            );
+            let kind = if r(0.0, 1.0) < 0.5 {
+                NoiseKind::FractalNoise
+            } else {
+                NoiseKind::Turbulence
+            };
+            let freq = [0.003f32, 0.012, 0.04, 0.2, 0.9][(r(0.0, 5.0) as usize).min(4)];
+            let src = NoiseSource {
+                kind,
+                base_frequency: [freq, freq * [1.0, 1.3][case % 2] as f32],
+                octaves: (r(0.0, 5.0) as u32).min(4),
+                seed: if case % 7 == 3 {
+                    bad
+                } else {
+                    r(-1000.0, 100000.0) as i32
+                },
+                stitch: case % 9 == 4,
+            };
+            let s = [2usize, 3, 4, 6, 10][case % 5];
+            let anchor = if case % 3 == 0 {
+                (0.3, 0.7)
+            } else {
+                (0.0, 0.0)
+            };
+            let g = Grid::covering(b, s, anchor);
+            let mut alpha = vec![0f32; g.len()];
+            for j in 0..g.gh {
+                if r(0.0, 1.0) < 0.15 {
+                    continue;
+                }
+                for i in 0..g.gw {
+                    let u = r(0.0, 1.0);
+                    alpha[j * g.gw + i] = if u < 0.3 {
+                        0.0
+                    } else if u < 0.6 {
+                        r(0.0, 0.05) as f32
+                    } else {
+                        r(0.0, 1.0) as f32
+                    };
+                }
+            }
+            let n = 1 + (r(0.0, 4.0) as usize).min(3);
+            let mut layers = Vec::new();
+            for _ in 0..n {
+                let mut m = [0f32; 20];
+                let kind = (r(0.0, 5.0) as usize).min(4);
+                let z = |r: &mut dyn FnMut(f64, f64) -> f64| {
+                    let u = r(0.0, 1.0);
+                    if u < 0.4 {
+                        0.0
+                    } else if u < 0.55 {
+                        -0.0
+                    } else {
+                        r(-6.0, 6.0) as f32
+                    }
+                };
+                match kind {
+                    // A one-channel tint, as the nebula's.
+                    0 | 1 => {
+                        m[4] = r(0.0, 1.0) as f32;
+                        m[9] = r(0.0, 1.0) as f32;
+                        m[14] = r(0.0, 1.0) as f32;
+                        m[15 + (r(0.0, 4.0) as usize).min(3)] = r(-6.0, 6.0) as f32;
+                        m[19] = if kind == 1 {
+                            -0.0
+                        } else {
+                            -r(-1.0, 3.0) as f32
+                        };
+                    }
+                    // Flat, every alpha coefficient possibly a signed zero.
+                    2 => {
+                        for k in [4, 9, 14] {
+                            m[k] = r(-0.5, 1.5) as f32;
+                        }
+                        for k in 15..20 {
+                            m[k] = z(&mut r);
+                        }
+                    }
+                    // A general matrix.
+                    3 => {
+                        for v in m.iter_mut() {
+                            *v = z(&mut r);
+                        }
+                    }
+                    // Nothing at all, or only signed zeros.
+                    _ => {
+                        for v in m.iter_mut() {
+                            *v = if r(0.0, 1.0) < 0.5 { 0.0 } else { -0.0 };
+                        }
+                    }
+                }
+                layers.push(NoiseLayer {
+                    source: 0,
+                    matrix: m,
+                    opacity: r(0.0, 1.0) as f32,
+                    blur: 0.0,
+                });
+            }
+            check_noise_planes(&src, &layers, &g, &alpha, b, user, &format!("case {case}"));
+        }
+    }
+
+    /// `noise_planes` as of a8bf351: the reference the one in use must match to the bit.
+    #[allow(clippy::too_many_arguments)]
+    fn noise_planes_reference(
+        src: &NoiseSource,
+        layers: &[&NoiseLayer],
+        g: &Grid,
+        q: usize,
+        gain: f32,
+        alpha: &[f32],
+        b: Bounds,
+        user: ts::Transform,
+    ) -> Result<Vec<Vec<Vec<f32>>>, Error> {
+        let (sx, sy) = user.get_scale();
+        let (sx, sy) = (f64::from(sx), f64::from(sy));
+        let sf = g.s as f64;
+        // Device positions of `n` cells' samples, `q` per cell spread evenly over it (the cell
+        // centre when q = 1, the pixel centres when q = s), and the same in user space.
+        let devs = |o: f64, n: usize, q: usize| -> Vec<f64> {
+            (0..n * q)
+                .map(|k| o + ((k / q) as f64 + ((k % q) as f64 + 0.5) / q as f64) * sf - 0.5)
+                .collect()
+        };
+        let user_of = |d: &[f64], t: f32, sc: f64| -> Vec<f64> {
+            d.iter().map(|&d| (d - f64::from(t)) / sc).collect()
+        };
+        let (cx, cy) = (devs(g.x0, g.gw, 1), devs(g.y0, g.gh, 1));
+        let (qx, qy) = (devs(g.x0, g.gw, q), devs(g.y0, g.gh, q));
+        let (ucx, ucy) = (user_of(&cx, user.tx, sx), user_of(&cy, user.ty, sy));
+        let (uqx, uqy) = (user_of(&qx, user.tx, sx), user_of(&qy, user.ty, sy));
+        let fractal = src.kind == NoiseKind::FractalNoise;
+        // 8-bit levels (whole numbers held in f32), as resvg stores the turbulence.
+        let value = |v: f32| {
+            let n = if fractal {
+                (v * 255.0 + 255.0) / 2.0
+            } else {
+                v * 255.0
+            };
+            (n.clamp(0.0, 255.0) + 0.5).floor()
+        };
+        // resvg's turbulence image is premultiplied 8-bit, and the colour matrix demultiplies it
+        // again: where the noise's alpha is small that round trip moves the colour a long way (at
+        // alpha 2/255 a colour can only come back as 0, 128 or 255), and the matrix, often a
+        // threshold, turns that into specks a pixel wide. Skipping it left a 23-level hole in the
+        // benchmark's noise texture at 4K. `round_trip` applies it: the same f32 steps as
+        // `layer::multiply` and `layer::demultiply` (truncating casts), on levels. Cells where it
+        // can move a colour by more than SPECK_LEVELS through the matrices are sampled at `q` x `q`
+        // points with it; elsewhere the centre sample goes without (it moves less, and the moves
+        // average out over a cell).
+        let round_trip = |l: [f32; 4]| {
+            let a = l[3] / 255.0;
+            let rt = |c: f32| {
+                let m = (c * a + 0.5).trunc();
+                if a > 0.0 {
+                    (m / a + 0.5).trunc().min(255.0)
+                } else {
+                    0.0
+                }
+            };
+            [rt(l[0]), rt(l[1]), rt(l[2]), l[3]]
+        };
+        let unit = |l: [f32; 4]| l.map(|c| c / 255.0);
+        let t = Turbulence::new(src.seed);
+        let te = ExactTurbulence::new(src.seed);
+        let (fx, fy) = (
+            f64::from(src.base_frequency[0]),
+            f64::from(src.base_frequency[1]),
+        );
+        let pe = ExactParams::new(
+            (fx, fy),
+            src.octaves,
+            fractal,
+            src.stitch,
+            f64::from(b.width()),
+            f64::from(b.height()),
+        );
+        let tables = |xs: &[f64], ys: &[f64]| {
+            if src.stitch {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    t.axis(xs, fx, src.octaves, true),
+                    t.axis(ys, fy, src.octaves, false),
+                )
+            }
+        };
+        let (cxa, cya) = tables(&ucx, &ucy);
+        // The turbulence sums at sample i, j of the positions (dx, dy) / (ux, uy) / tables
+        // (xa, ya). Called through `dyn`, so its kernels are compiled once for both callers below.
+        type Pos<'a> = (&'a [f64], &'a [f64], &'a [f64], &'a [f64]);
+        type Sums<'a> =
+            dyn Fn(&[crate::turb::Axis], &[crate::turb::Axis], Pos, usize, usize) -> [f32; 4] + 'a;
+        let sums: &Sums = &|xa, ya, pos, i, j| {
+            let (dx, dy, ux, uy) = pos;
+            if src.stitch {
+                // resvg's stitch wrap depends on the pixel's place in the region.
+                let s = te.sums(ux[i], uy[j], dx[i] - b.x0 as f64, dy[j] - b.y0 as f64, &pe);
+                s.map(|v| v as f32)
+            } else if fractal {
+                t.sum_at::<true>(xa, ya, i, j)
+            } else {
+                t.sum_at::<false>(xa, ya, i, j)
+            }
+        };
+        let qq = q * q;
+        // Where the noise's alpha is low enough for the round trip, through the matrices' gain, to
+        // move a colour by more than SPECK_LEVELS, a cell takes `q` x `q` samples as well (the matrix
+        // is applied to each and averaged).
+        let a_min = gain * 128.0 / SPECK_LEVELS;
+        let mut fine_cells = Vec::new();
+        // The channels to sample: those a matrix reads, alpha when it picks the cells sampled `q` x
+        // `q` times, and any whose gradients are not finite (a NaN times a 0 coefficient is NaN).
+        // Every other channel reads as 0 at every cell: the matrices multiply it by 0 and so do
+        // they the samples it stands for (0 or more), to the same signed zero.
+        let mut chans = Vec::with_capacity(4);
+        for c in 0..4 {
+            let read = layers
+                .iter()
+                .any(|l| (0..4).any(|r| l.matrix[r * 5 + c] != 0.0));
+            if read || (c == 3 && q > 1) || !t.finite(c) {
+                chans.push(c);
+            }
+        }
+        let flat: Vec<bool> = layers.iter().map(|l| flat_matrix(&l.matrix)).collect();
+        let mut planes = Vec::with_capacity(layers.len());
+        for &f in &flat {
+            let n = if f { 1 } else { 4 };
+            let mut p = Vec::with_capacity(n);
+            for _ in 0..n {
+                p.push(zeros::<f32>(g.len())?);
+            }
+            planes.push(p);
+        }
+        // One row: the turbulence sums, then in place its levels / 255, per channel; the alpha
+        // levels; the shape's alpha; a flat layer's row. Padded to whole groups of four cells.
+        let gw4 = g.gw.next_multiple_of(4);
+        let mut v: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0.0; gw4]);
+        let (mut lev3, mut lev) = (vec![0f32; gw4], vec![0f32; gw4]);
+        let frac = M4::splat(if fractal { !0 } else { 0 });
+        let mut sa_row = vec![0f32; gw4];
+        let mut out_row = vec![0f32; gw4];
+        let poly = !src.stitch && poly_rows(src, g.s, user);
+        let mut cache = crate::turb::RowCache::default();
+        let (v255, v0, v1, half) = (
+            V4::splat(255.0),
+            V4::splat(0.0),
+            V4::splat(1.0),
+            V4::splat(0.5),
+        );
+        for j in 0..g.gh {
+            let row = &alpha[j * g.gw..(j + 1) * g.gw];
+            let (Some(i0), Some(i1)) = (
+                row.iter().position(|&a| a > 0.0),
+                row.iter().rposition(|&a| a > 0.0),
+            ) else {
+                continue;
+            };
+            if poly {
+                let range = i0..i1 + 1;
+                t.row_lanes(&cxa, &cya, j, range, &chans, &mut v, &mut cache, fractal);
+            } else {
+                for i in i0..=i1 {
+                    if row[i] <= 0.0 {
+                        continue;
+                    }
+                    let sum = sums(&cxa, &cya, (&cx, &cy, &ucx, &ucy), i, j);
+                    for &c in &chans {
+                        v[c][i] = sum[c];
+                    }
+                }
+            }
+            // `value` then `unit`, four cells at a time: `(x 255 + 255) / 2` as `(x 255 + 255) 0.5`
+            // (both the nearest float to the same number).
+            let (g0, g1) = (i0 / 4, (i1 + 1).div_ceil(4));
+            for &c in &chans {
+                let vc = &mut v[c].as_chunks_mut::<4>().0[g0..g1];
+                // Alpha's levels are kept, for the cells sampled `q` x `q` times.
+                let lv = if c == 3 { &mut lev3 } else { &mut lev };
+                let lv = &mut lv.as_chunks_mut::<4>().0[g0..g1];
+                for (x, lv) in vc.iter_mut().zip(lv) {
+                    let s = V4::load(x).mul(v255);
+                    let n = s.add(v255).mul(half).select(frac, s);
+                    let l = n.clamp(v0, v255).add(half).floor();
+                    l.store(lv);
+                    l.div(v255).store(x);
+                }
+            }
+            if q > 1 {
+                for i in i0..=i1 {
+                    if row[i] > 0.0 && lev3[i] < a_min {
+                        fine_cells.push(j * g.gw + i);
+                    }
+                }
+            }
+            sa_row[..g.gw].copy_from_slice(row);
+            let base = j * g.gw;
+            for ((l, &f), p) in layers.iter().zip(&flat).zip(planes.iter_mut()) {
+                let (m, k1) = (&l.matrix, l.opacity);
+                if f {
+                    // `trunc8(k1 row(v, 15) sa)` where the shape shows, as below.
+                    let mv: [V4; 5] = std::array::from_fn(|k| V4::splat(m[15 + k]));
+                    let k1v = V4::splat(k1);
+                    let trunc8 = |x: V4| x.clamp(v0, v1).mul(v255).floor().div(v255);
+                    let sa = sa_row.as_chunks::<4>().0;
+                    let vs: [&[[f32; 4]]; 4] = std::array::from_fn(|c| v[c].as_chunks::<4>().0);
+                    let out = out_row.as_chunks_mut::<4>().0;
+                    for k in g0..g1 {
+                        let r = V4::load(&vs[0][k])
+                            .mul(mv[0])
+                            .add(V4::load(&vs[1][k]).mul(mv[1]))
+                            .add(V4::load(&vs[2][k]).mul(mv[2]))
+                            .add(V4::load(&vs[3][k]).mul(mv[3]))
+                            .add(mv[4]);
+                        let sa = V4::load(&sa[k]);
+                        trunc8(k1v.mul(trunc8(r)).mul(sa))
+                            .keep(sa.gt0())
+                            .store(&mut out[k]);
+                    }
+                    p[0][base + i0..=base + i1].copy_from_slice(&out_row[i0..=i1]);
+                } else {
+                    for i in i0..=i1 {
+                        let sa = sa_row[i];
+                        if sa > 0.0 {
+                            let o = cell_matrix(m, k1, &[v[0][i], v[1][i], v[2][i], v[3][i]], sa);
+                            for (pc, o) in p.iter_mut().zip(o) {
+                                pc[base + i] = o;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if fine_cells.is_empty() {
+            return Ok(planes);
+        }
+        let mut fine = Vec::new();
+        fine.try_reserve_exact(fine_cells.len() * qq)
+            .map_err(|_| Error::Size)?;
+        let (qxa, qya) = tables(&uqx, &uqy);
+        for &k in &fine_cells {
+            let (i, j) = (k % g.gw, k / g.gw);
+            for c in 0..q {
+                for a in 0..q {
+                    let l =
+                        sums(&qxa, &qya, (&qx, &qy, &uqx, &uqy), i * q + a, j * q + c).map(value);
+                    fine.push(unit(round_trip(l)));
+                }
+            }
+        }
+        // Cells sampled several times: the mean of the samples' results.
+        for ((l, &f), p) in layers.iter().zip(&flat).zip(planes.iter_mut()) {
+            let (m, k1) = (&l.matrix, l.opacity);
+            for (&k, vs) in fine_cells.iter().zip(fine.chunks_exact(qq)) {
+                let sa = alpha[k];
+                if f {
+                    let ca = |v: &[f32; 4]| {
+                        trunc8(v[0] * m[15] + v[1] * m[16] + v[2] * m[17] + v[3] * m[18] + m[19])
+                    };
+                    let sum: f32 = vs.iter().map(|v| trunc8(k1 * ca(v) * sa)).sum();
+                    p[0][k] = sum / vs.len() as f32;
+                    continue;
+                }
+                let mut sum = [0f32; 4];
+                for v in vs {
+                    for (s, o) in sum.iter_mut().zip(cell_matrix(m, k1, v, sa)) {
+                        *s += o;
+                    }
+                }
+                let inv = 1.0 / vs.len() as f32;
+                for (pc, v) in p.iter_mut().zip(sum) {
+                    pc[k] = v * inv;
+                }
+            }
+        }
+        Ok(planes)
+    }
 }
