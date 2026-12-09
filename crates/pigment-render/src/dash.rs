@@ -61,7 +61,7 @@ impl Dash {
     /// `StrokeDash::new`: `None` unless `array` has an even number (at least two) of entries,
     /// none negative, with a positive finite sum, and `offset` is finite.
     pub(crate) fn new(array: Vec<f32>, offset: f32) -> Option<Dash> {
-        if !offset.is_finite() || array.len() < 2 || array.len() % 2 != 0 {
+        if !offset.is_finite() || array.len() < 2 || !array.len().is_multiple_of(2) {
             return None;
         }
         if array.iter().any(|n| *n < 0.0) {
@@ -137,7 +137,7 @@ pub(crate) fn dash(path: Verbs, dash: &Dash, res_scale: f32) -> Option<Builder> 
         let mut d_len = dash.first_len;
         while distance < length {
             added_segment = false;
-            if index % 2 == 0 && !skip_first_segment {
+            if index.is_multiple_of(2) && !skip_first_segment {
                 added_segment = true;
                 contour.push_segment(distance, distance + d_len, true, &mut pb);
             }
@@ -150,7 +150,7 @@ pub(crate) fn dash(path: Verbs, dash: &Dash, res_scale: f32) -> Option<Builder> 
             d_len = dash.array[index];
         }
         // A closed contour that ended in a dash joins it with the skipped first one.
-        if contour.is_closed && dash.first_index % 2 == 0 && dash.first_len >= 0.0 {
+        if contour.is_closed && dash.first_index.is_multiple_of(2) && dash.first_len >= 0.0 {
             contour.push_segment(0.0, dash.first_len, !added_segment, &mut pb);
         }
     }
@@ -291,7 +291,8 @@ impl Measure {
             stop_d = self.length;
         }
         // NaN fails too.
-        if !(start_d <= stop_d) || self.segments.is_empty() {
+        // Not `start_d <= stop_d`, a NaN included.
+        if start_d.partial_cmp(&stop_d).is_none_or(|o| o.is_gt()) || self.segments.is_empty() {
             return;
         }
         let Some((seg_index, mut start_t)) = self.distance_to_segment(start_d) else {
