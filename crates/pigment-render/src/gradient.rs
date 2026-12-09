@@ -378,18 +378,28 @@ impl Gradient {
         points_to_unit: Transform,
         kind: Kind,
     ) -> Option<Gradient> {
-        // Dummy first and last stops, so the positions span 0..1.
-        let mut st = Vec::with_capacity(stops.len() + 2);
+        // Dummy first and last stops, so the positions span 0..1. On the stack for up to
+        // `INLINE_STOPS` stops, on the heap past that.
         let dummy_first = stops[0].0 != 0.0;
         let dummy_last = stops[stops.len() - 1].0 != 1.0;
+        let n = stops.len() + usize::from(dummy_first) + usize::from(dummy_last);
+        let mut small = [(0f32, Color::TRANSPARENT); INLINE_STOPS + 2];
+        let mut big = Vec::new();
+        let st: &mut [(f32, Color)] = match small.get_mut(..n) {
+            Some(s) => s,
+            None => {
+                big.resize(n, (0f32, Color::TRANSPARENT));
+                &mut big
+            }
+        };
+        let first = usize::from(dummy_first);
+        st[first..first + stops.len()].copy_from_slice(stops);
         if dummy_first {
-            st.push((0.0, stops[0].1));
+            st[0] = (0.0, stops[0].1);
         }
-        st.extend_from_slice(stops);
         if dummy_last {
-            st.push((1.0, stops[stops.len() - 1].1));
+            st[n - 1] = (1.0, stops[stops.len() - 1].1);
         }
-        let n = st.len();
         let colors_are_opaque = st.iter().all(|s| s.1.is_opaque());
         // The last position pinned to 1, the others monotonic (`bound(prev, 1)`).
         let start_index = if dummy_first { 0 } else { 1 };

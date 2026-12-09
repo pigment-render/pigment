@@ -402,22 +402,34 @@ fn own_paint(
         (p1, p2, None) => gradient::linear(p1, p2, l, mode, gt, device),
         (focus, centre, Some(r)) => gradient::radial(focus, centre, r, l, mode, gt, device),
     };
+    let Some(o) = hair_opacity else {
+        return Some(match make(list)? {
+            Shader::Solid(c) => raster::Paint::Solid(c),
+            Shader::Gradient(g) => raster::Paint::Gradient(g),
+        });
+    };
+    // `apply_opacity` scales a gradient's stops. For a solid the factory makes, scaling first
+    // is the same, except for the average a degenerate reflected or repeated linear gradient
+    // paints: tiny-skia scales that after averaging, so it is made again from the stops as
+    // they were.
+    for s in list.iter_mut() {
+        s.1.apply_opacity(o);
+    }
     Some(match make(list)? {
-        Shader::Solid(c) => finish(c),
-        Shader::Gradient(g) => match hair_opacity {
-            None => raster::Paint::Gradient(g),
-            // A gradient's stops take the opacity (its solids above take it after the shader is
-            // made: a degenerate gradient's average of scaled stops would differ).
-            Some(o) => {
-                for s in list.iter_mut() {
-                    s.1.apply_opacity(o);
-                }
-                match make(list)? {
-                    Shader::Gradient(g) => raster::Paint::Gradient(g),
-                    Shader::Solid(c) => raster::Paint::Solid(c),
-                }
+        Shader::Gradient(g) => raster::Paint::Gradient(g),
+        Shader::Solid(_) if matches!(paint, Paint::Linear { .. }) && spread != Spread::Pad => {
+            let (mut small, mut big) = ([(0f32, ts::Color::TRANSPARENT); INLINE_STOPS], Vec::new());
+            let stops = match paint {
+                Paint::Linear { stops, .. } => stops,
+                _ => return None,
+            };
+            let (list, _) = own_stops(stops, opacity, &mut small, &mut big)?;
+            match make(list)? {
+                Shader::Solid(c) => finish(c),
+                Shader::Gradient(g) => raster::Paint::Gradient(g),
             }
-        },
+        }
+        Shader::Solid(c) => raster::Paint::Solid(c),
     })
 }
 

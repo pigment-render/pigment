@@ -1409,6 +1409,67 @@ pub(crate) mod tests {
         }
     }
 
+    /// Thin hairlines (coverage below 1, so tiny-skia scales the paint's opacity) painted with
+    /// degenerate linear gradients (a vector shorter than 2^-15 but not zero): pad paints the
+    /// last stop, reflect and repeat the stops' average, which tiny-skia scales after averaging.
+    #[test]
+    fn thin_degenerate_gradients_match_tiny_skia() {
+        let mut rng = Rng::new(13.0);
+        let r = |rng: &mut Rng, a: f64, b: f64| rng.range(a, b) as f32;
+        let mut bg = ts::Pixmap::new(40, 30).unwrap();
+        bg.fill(ts::Color::from_rgba8(40, 120, 200, 160));
+        let mut drawn = 0;
+        for i in 0..300 {
+            let mut pb = ts::PathBuilder::new();
+            pb.move_to(r(&mut rng, 0.0, 40.0), r(&mut rng, 0.0, 30.0));
+            pb.line_to(r(&mut rng, 0.0, 40.0), r(&mut rng, 0.0, 30.0));
+            pb.quad_to(
+                r(&mut rng, 0.0, 40.0),
+                r(&mut rng, 0.0, 30.0),
+                r(&mut rng, 0.0, 40.0),
+                r(&mut rng, 0.0, 30.0),
+            );
+            let path = pb.finish().unwrap();
+            let (x1, y1) = (r(&mut rng, 0.0, 40.0), r(&mut rng, 0.0, 30.0));
+            let n = 2 + i % 5;
+            let stops = (0..n)
+                .map(|k| Stop {
+                    offset: k as f32 / (n - 1) as f32 * r(&mut rng, 0.5, 1.0),
+                    color: [
+                        rng.next() as f32,
+                        rng.next() as f32,
+                        rng.next() as f32,
+                        rng.next() as f32,
+                    ],
+                })
+                .collect();
+            let paint = Paint::Linear {
+                x1,
+                y1,
+                x2: x1 + r(&mut rng, 1e-6, 2e-5),
+                y2: y1,
+                spread: [Spread::Pad, Spread::Reflect, Spread::Repeat][i % 3],
+                transform: None,
+                stops,
+            };
+            let width = r(&mut rng, 0.1, 0.95);
+            let base = ts::Transform::identity();
+            let (same, did) = check(
+                &bg,
+                &path,
+                &paint,
+                width,
+                i % 3,
+                &(Vec::new(), 0.0),
+                1.0,
+                base,
+            );
+            assert!(same, "case {i}: {paint:?} width {width}");
+            drawn += usize::from(did);
+        }
+        assert!(drawn > 250, "{drawn}");
+    }
+
     /// Lines longer than 511 pixels on the pixmap, which tiny-skia halves until they are not:
     /// shallow and steep, across a 1100 x 1100 pixmap, as polylines and curves.
     #[test]
