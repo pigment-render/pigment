@@ -73,7 +73,7 @@ use crate::render::{
     content_bounds, draw_full, draw_ops, layer_limit, region_bounds,
 };
 use crate::simd::F4;
-use crate::simd::fixed::Pack;
+use crate::simd::fixed::{self, Pack, Q4};
 
 /// Device pixels per cell side.
 pub(crate) const STEP: u32 = 2;
@@ -593,17 +593,34 @@ pub(crate) struct Upsampler<'a> {
     hx: [(usize, Vec<F4>); 3],
     /// Cell rows sharpened along both axes, by row index modulo 2.
     hs: [(usize, Vec<F4>); 2],
+    /// Turbo: the final pass in 16-bit fixed point ([`Upsampler::row_q`]).
+    turbo: bool,
+    /// Turbo: `hs` in [`fixed::Q`]ths of a level, by row index modulo 2.
+    hq: [(usize, Vec<Q4>); 2],
+    /// Turbo: the two cell rows an output row reads, mixed along y.
+    mixed: Vec<Q4>,
 }
 
 impl<'a> Upsampler<'a> {
     /// Over `cells`' grid (float, premultiplied RGBA, 0..1, `gw` x `gh`) for `ctx`'s canvas.
     pub(crate) fn new(cells: &'a [[f32; 4]], g: &Cells, ctx: &Ctx) -> Upsampler<'a> {
-        Self::with(cells, g, ctx.width as usize)
+        Self::with(cells, g, ctx.width as usize, ctx.turbo)
     }
 
-    fn with(cells: &'a [[f32; 4]], g: &Cells, width: usize) -> Upsampler<'a> {
-        let row = || (usize::MAX, vec![F4::splat(0.0); g.gw]);
+    /// `turbo`: the final pass in fixed point ([`Upsampler::row_q`]).
+    fn with(cells: &'a [[f32; 4]], g: &Cells, width: usize, turbo: bool) -> Upsampler<'a> {
+        // Fast's rows, or Turbo's; empty otherwise.
+        let (f, q) = if turbo {
+            (0, fixed::row_len(g.gw))
+        } else {
+            (g.gw, 0)
+        };
+        let row = || (usize::MAX, vec![F4::splat(0.0); f]);
+        let qrow = || (usize::MAX, vec![[0; 4]; q]);
         Upsampler {
+            turbo,
+            hq: [qrow(), qrow()],
+            mixed: vec![[0; 4]; q],
             cells,
             gw: g.gw,
             gh: g.gh,
@@ -656,8 +673,67 @@ impl<'a> Upsampler<'a> {
         }
     }
 
+    /// Turbo: cell row `j` sharpened in one pass, `(1 + 4a) c - a (l + r + u + d)` (the
+    /// separable sharpen of [`Upsampler::sharpen`] less its corner terms, `a^2` of each corner,
+    /// which moved no bench scene by more than 0.01 dB), in 8-bit levels times [`fixed::Q`],
+    /// rounded to [`fixed::Q`]ths of a level into ring slot `j % 2`. The edges repeat, as there.
+    fn sharpen_q(&mut self, j: usize) {
+        if self.hq[j % 2].0 == j {
+            return;
+        }
+        let (gw, gh) = (self.gw, self.gh);
+        let row = |k: usize| &self.cells[k * gw..(k + 1) * gw];
+        let (u, c, d) = (row(j.saturating_sub(1)), row(j), row((j + 1).min(gh - 1)));
+        let k = 255.0 * fixed::Q;
+        let (c0, a) = (F4::splat((1.0 + 4.0 * SHARPEN) * k), F4::splat(SHARPEN * k));
+        let at = |p: &[f32; 4]| F4::load(p);
+        let s = |l: F4, c: F4, r: F4, u: &[f32; 4], d: &[f32; 4]| {
+            c.mul(c0).sub(l.add(r).add(at(u).add(at(d))).mul(a))
+        };
+        let slot = &mut self.hq[j % 2];
+        slot.0 = j;
+        // Two cells at a time while both have a right neighbour; each cell is loaded once and
+        // slides from the right neighbour to the centre to the left one.
+        let (o2, _) = slot.1.as_chunks_mut::<2>();
+        let (u2, _) = u.as_chunks::<2>();
+        let (d2, _) = d.as_chunks::<2>();
+        let (n2, _) = c[1..].as_chunks::<2>();
+        let (mut l, mut m) = (at(&c[0]), at(&c[0]));
+        let mut done = 0;
+        for (((o, u), d), n) in o2.iter_mut().zip(u2).zip(d2).zip(n2) {
+            let (r1, r2) = (at(&n[0]), at(&n[1]));
+            *o = fixed::quant2(s(l, m, r1, &u[0], &d[0]), s(m, r1, r2, &u[1], &d[1]));
+            (l, m) = (r1, r2);
+            done += 2;
+        }
+        // The last one or two (the last cell is its own right neighbour).
+        for i in done..gw {
+            let (l, r) = (at(&c[i.saturating_sub(1)]), at(&c[(i + 1).min(gw - 1)]));
+            let v = s(l, at(&c[i]), r, &u[i], &d[i]);
+            slot.1[i] = fixed::quant2(v, v)[0];
+        }
+    }
+
+    /// Turbo's output row `y`: [`Upsampler::row`]'s weights in 16-bit fixed point (the sharpened
+    /// cells in 16ths of a level, mixed along y and rounded, then along x, rounded to 8 bits),
+    /// eight channels at a time where `row` does four. Within a level of `row`, a sixteenth of a
+    /// level or less before the last rounding.
+    fn row_q(&mut self, y: usize, out: &mut [u8]) {
+        let (ka, kb, wa, _) = pair(y as i64 - self.oy);
+        self.sharpen_q(ka);
+        self.sharpen_q(kb);
+        let (a, b) = (&self.hq[ka % 2].1, &self.hq[kb % 2].1);
+        // The nearer cell row weighs 3/4.
+        let (light, heavy) = if wa < 0.5 { (a, b) } else { (b, a) };
+        fixed::mix_rows(light, heavy, &mut self.mixed);
+        fixed::upsample_row(&self.mixed, (-self.ox) as usize, &mut out[..self.width * 4]);
+    }
+
     /// Output row `y` (device) into `out` (`width` premultiplied RGBA8 pixels).
     pub(crate) fn row(&mut self, y: usize, out: &mut [u8]) {
+        if self.turbo {
+            return self.row_q(y, out);
+        }
         // The pixel centre sits a quarter cell from the nearer cell centre: weights (3, 1) / 4.
         let (ka, kb, wa, wb) = pair(y as i64 - self.oy);
         self.sharpen(ka);
@@ -1176,9 +1252,9 @@ pub(crate) fn fades_inside(shape: &Shape, paint: &Paint) -> bool {
 mod tests {
     use super::*;
 
-    /// The final pass by the book, in f64: clamp-extend, sharpen each axis, bilinear at the
-    /// quarter phases, round half to even.
-    fn reference(cells: &[u8], g: &Cells, w: usize, h: usize) -> Vec<u8> {
+    /// The final pass by the book, in f64: clamp-extend, sharpen each axis (Turbo: the
+    /// one-pass five-point sharpen), bilinear at the quarter phases, round half to even.
+    fn reference(cells: &[u8], g: &Cells, w: usize, h: usize, turbo: bool) -> Vec<u8> {
         let (gw, gh) = (g.gw, g.gh);
         let at = |i: i64, j: i64, c: usize| {
             let i = i.clamp(0, gw as i64 - 1) as usize;
@@ -1192,7 +1268,12 @@ mod tests {
         let s = |i: i64, j: i64, c: usize| {
             let j0 = (j - 1).max(0);
             let j2 = (j + 1).min(gh as i64 - 1);
-            (1.0 + 2.0 * a) * sx(i, j, c) - a * (sx(i, j0, c) + sx(i, j2, c))
+            if turbo {
+                (1.0 + 4.0 * a) * at(i, j, c)
+                    - a * (at(i - 1, j, c) + at(i + 1, j, c) + at(i, j0, c) + at(i, j2, c))
+            } else {
+                (1.0 + 2.0 * a) * sx(i, j, c) - a * (sx(i, j0, c) + sx(i, j2, c))
+            }
         };
         let mut out = vec![0u8; w * h * 4];
         for y in 0..h {
@@ -1260,9 +1341,9 @@ mod tests {
                     .map(|k| ((k / 4 % g.gw) * 3 + (k / 4 / g.gw) * 2 + k % 4 * 40) as u8)
                     .collect(),
             ] {
-                let want = reference(&cells, &g, w, h);
+                let want = reference(&cells, &g, w, h, false);
                 let fc = float(&cells);
-                let mut up = Upsampler::with(&fc, &g, w);
+                let mut up = Upsampler::with(&fc, &g, w, false);
                 let mut got = vec![0u8; w * h * 4];
                 for (y, row) in got.chunks_exact_mut(w * 4).enumerate() {
                     up.row(y, row);
@@ -1277,6 +1358,61 @@ mod tests {
                 assert!(
                     max <= 1 && off * 1000 <= got.len(),
                     "{w}x{h}: {off} off, max {max}"
+                );
+            }
+        }
+    }
+
+    /// Turbo's fixed-point final pass against the by-the-book reference (with its five-point
+    /// sharpen): random cells (the sharpen's overshoot at its largest, colour over alpha) and a
+    /// smooth field, both grid phases on each axis, widths with and without a tail of fewer than
+    /// four pixels. Every byte within a level, and few off at all: the cells are rounded to a
+    /// sixteenth of a level and mixed along y to the same, so only values within about that of a
+    /// half level round the other way, and exact halves (the smooth field has some) round up
+    /// where the reference rounds them to even.
+    #[test]
+    fn turbo_final_pass_is_within_a_level_of_the_reference() {
+        for (w, h, anchor) in [
+            (37usize, 23usize, (0.0, 0.0)),
+            (64, 41, (-7.0, 3.0)),
+            (5, 3, (1.0, 1.0)),
+            (1, 2, (0.0, 1.0)),
+            (130, 9, (1.0, 0.0)),
+        ] {
+            let ctx = Ctx::new(Quality::Turbo, &[], w as u32, h as u32, anchor);
+            let g = Cells::new(&ctx);
+            for (smooth, cells) in [
+                (false, noise(g.gw * g.gh * 4, 5 + w as u32)),
+                (
+                    true,
+                    (0..g.gw * g.gh * 4)
+                        .map(|k| ((k / 4 % g.gw) * 3 + (k / 4 / g.gw) * 2 + k % 4 * 40) as u8)
+                        .collect(),
+                ),
+            ] {
+                let want = reference(&cells, &g, w, h, true);
+                let fc = float(&cells);
+                let mut up = Upsampler::new(&fc, &g, &ctx);
+                assert!(up.turbo);
+                let mut got = vec![0u8; w * h * 4];
+                for (y, row) in got.chunks_exact_mut(w * 4).enumerate() {
+                    up.row(y, row);
+                }
+                let off = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                let max = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                let limit = if smooth {
+                    got.len() / 500
+                } else {
+                    got.len() / 20
+                };
+                assert!(
+                    max <= 1 && off <= limit,
+                    "{w}x{h} smooth {smooth}: {off} off, max {max}"
                 );
             }
         }
@@ -1343,7 +1479,7 @@ mod tests {
                 .iter()
                 .map(|p| p.map(|v| f32::from(v) / 200.0 - 0.1))
                 .collect();
-            let mut up = Upsampler::with(&fc, &g, w);
+            let mut up = Upsampler::with(&fc, &g, w, false);
             let (mut got, mut want) = (vec![0u8; w * 4], vec![0u8; w * 4]);
             for y in 0..h {
                 up.row(y, &mut got);
@@ -1389,7 +1525,7 @@ mod tests {
                     .iter()
                     .map(|p| p.map(|v| vals[usize::from(v) % vals.len()]))
                     .collect();
-                let mut up = Upsampler::with(&fc, &g, w);
+                let mut up = Upsampler::with(&fc, &g, w, false);
                 let (mut got, mut want) = (vec![0u8; w * 4], vec![0u8; w * 4]);
                 for y in 0..h {
                     up.row(y, &mut got);
@@ -1408,7 +1544,7 @@ mod tests {
         let g = Cells::new(&ctx);
         let flat: Vec<u8> = [10u8, 200, 77, 255].repeat(g.gw * g.gh);
         let fc = float(&flat);
-        let mut up = Upsampler::with(&fc, &g, 40);
+        let mut up = Upsampler::with(&fc, &g, 40, false);
         let mut row = vec![0u8; 160];
         for y in 0..30 {
             up.row(y, &mut row);
@@ -1419,7 +1555,7 @@ mod tests {
             .flat_map(|k| [(8 * (k % g.gw)) as u8, 0, 0, 255])
             .collect();
         let fc = float(&ramp);
-        let mut up = Upsampler::with(&fc, &g, 40);
+        let mut up = Upsampler::with(&fc, &g, 40, false);
         up.row(10, &mut row);
         for x in 2..38 {
             // Pixel x's centre is at grid coordinate (x + 0.5 - ox) / 2 - 0.5 cells.
