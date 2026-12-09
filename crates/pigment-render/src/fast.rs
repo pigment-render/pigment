@@ -473,6 +473,13 @@ fn grid_planes(
 /// at a kink, research section 3.E) must stay under this many levels.
 const MASK_LEVELS: f32 = 0.5;
 
+/// Turbo's [`MASK_LEVELS`] for noise layers' blob shapes: 2 levels, so the nebula's mask is made
+/// on a grid of 5 pixels at 1080p (where Fast's rule asks for every pixel, then sums the cells)
+/// and read bilinearly at each noise grid's cell centres. The mask multiplies noise that is
+/// blurred afterwards, by about a cell or more: on the bench scenes it cost under 0.02 dB of
+/// PSNR and at most a level at the worst pixel (Task 11 round 14).
+const TURBO_MASK_LEVELS: f32 = 2.0;
+
 /// One fill of a noise layers' shape evaluated directly ([`direct_shape`]): an ellipse filled
 /// with a radial gradient that fades to transparent inside it, so its alpha is the gradient's
 /// alpha everywhere (zero outside the ellipse).
@@ -672,7 +679,12 @@ fn direct_shape(shape: &[Op], user: ts::Transform) -> Option<(Vec<Blob>, f32)> {
 /// The largest grid step the [`MASK_LEVELS`] rule allows for a mask whose alpha changes slope by
 /// at most `kink` levels per device pixel: `8 MASK_LEVELS / kink`, 1 to [`MAX_STEP`].
 fn mask_step(kink: f32) -> usize {
-    let h = 8.0 * MASK_LEVELS / kink;
+    mask_step_for(kink, MASK_LEVELS)
+}
+
+/// [`mask_step`] for an error of `levels` in place of [`MASK_LEVELS`].
+fn mask_step_for(kink: f32, levels: f32) -> usize {
+    let h = 8.0 * levels / kink;
     if h.is_nan() {
         1
     } else {
@@ -793,6 +805,13 @@ fn apply_cover(p: &mut [f32], g: &Grid, b: Bounds) {
             *v *= fx * fy;
         }
     }
+}
+
+/// [`bilinear`] from `from` to `to`, each cell then weighted by its share of the box `b`.
+fn resample(p: &[f32], from: &Grid, to: &Grid, b: Bounds) -> Result<Vec<f32>, Error> {
+    let mut out = bilinear(p, from, to)?;
+    apply_cover(&mut out, to, b);
+    Ok(out)
 }
 
 /// `p` (cell centre values on `from`) interpolated bilinearly at the cell centres of `to`
@@ -2475,7 +2494,23 @@ pub(crate) fn noise_layers(
     // A shape of radial-gradient blobs is evaluated directly, never finer than the grids below
     // and coarser where its gradients allow (`MASK_LEVELS`), then interpolated onto them.
     let direct = direct_shape(shape, user);
-    let shared = if distinct.len() > 1 {
+    // Turbo: a direct shape on one coarse grid (`TURBO_MASK_LEVELS`), read at every grid's cell
+    // centres.
+    let turbo_mask = match &direct {
+        Some((blobs, kink)) if ctx.turbo => {
+            let h = mask_step_for(*kink, TURBO_MASK_LEVELS);
+            if h > 1 {
+                #[cfg(feature = "measure")]
+                COARSE_MASKS.set(COARSE_MASKS.get() + 1);
+                let gh = Grid::covering(b, h, ctx.anchor);
+                Some((gh, blob_alpha(blobs, &gh, 1, None)?))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let shared = if turbo_mask.is_none() && distinct.len() > 1 {
         let f = distinct.iter().fold(0, |a, &b| gcd(a, b));
         let gf = Grid::covering(b, f, ctx.anchor);
         let fine = match &direct {
@@ -2488,9 +2523,7 @@ pub(crate) fn noise_layers(
                     COARSE_MASKS.set(COARSE_MASKS.get() + 1);
                     let gh = Grid::covering(b, h, ctx.anchor);
                     let coarse = blob_alpha(blobs, &gh, 1, None)?;
-                    let mut fine = bilinear(&coarse, &gh, &gf)?;
-                    apply_cover(&mut fine, &gf, b);
-                    fine
+                    resample(&coarse, &gh, &gf, b)?
                 }
             }
             None => {
@@ -2504,6 +2537,10 @@ pub(crate) fn noise_layers(
     };
     for &s in &distinct {
         let g = Grid::covering(b, s, ctx.anchor);
+        if let Some((gh, coarse)) = &turbo_mask {
+            grids.push((s, g, resample(coarse, gh, &g, b)?));
+            continue;
+        }
         let a = match (&shared, &direct) {
             (Some((gf, fine)), _) => nest(fine, gf, &g)?,
             (None, Some((blobs, kink))) => {
@@ -3386,6 +3423,36 @@ mod tests {
         }
         assert!(vector > 100, "runs four or more long: {vector}");
         assert!(odd > 20, "odd steps' runs four or more long: {odd}");
+    }
+
+    /// Turbo's mask for the nebula's blobs (made on a grid of `TURBO_MASK_LEVELS` and read at the
+    /// noise grids' cell centres) is within 3 levels of Fast's (the cell means of the shape at
+    /// up to 4 x 4 samples per cell), measured worst 2.7, on grids of steps 3 to 16 at 1080p, 4K and
+    /// 1179 x 2556. The noise it multiplies is blurred afterwards.
+    #[test]
+    fn turbo_mask_stays_near_fast_s() {
+        for (w, h) in [(1920, 1080), (3840, 2160), (1179, 2556)] {
+            let (shape, b, user) = gas_shape(w, h);
+            let Some((blobs, kink)) = direct_shape(&shape, user) else {
+                panic!("{w}x{h}: blobs");
+            };
+            let hs = mask_step_for(kink, TURBO_MASK_LEVELS);
+            assert!(hs > 1, "{w}x{h}: a coarse mask");
+            let gh = Grid::covering(b, hs, (0.0, 0.0));
+            let coarse = blob_alpha(&blobs, &gh, 1, None).unwrap();
+            for s in [3, 6, 9, 10, 13, 16] {
+                let g = Grid::covering(b, s, (0.0, 0.0));
+                let got = resample(&coarse, &gh, &g, b).unwrap();
+                let want = blob_alpha(&blobs, &g, s.min(SUPERSAMPLE), Some(b)).unwrap();
+                let worst = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs() * 255.0)
+                    .fold(0f32, f32::max);
+                println!("{w}x{h} step {s} (mask grid {hs}): worst {worst:.3} levels");
+                assert!(worst <= 3.0, "{w}x{h} step {s}: {worst} levels");
+            }
+        }
     }
 
     /// Bilinear onto another grid keeps a constant and a linear ramp.
