@@ -104,14 +104,78 @@ pub(crate) struct Gradient {
     highp: bool,
     /// `apply_vector_mask` runs: masked pixels get a transparent colour.
     masked: bool,
-    /// Intervals: `t_values`, factors and biases (straight RGBA), as many as the stops make.
+    /// Intervals: `t_values`, factors and biases (straight RGBA). Up to [`INLINE`] of them
+    /// here, where the per-pixel search knows their bound; more in `heap`.
+    len: usize,
+    t: [f32; INLINE],
+    f: [[f32; 4]; INLINE],
+    b: [[f32; 4]; INLINE],
+    heap: Option<Box<Heap>>,
+}
+
+/// How many intervals a [`Gradient`] holds inline: as many as [`INLINE_STOPS`] stops make, with
+/// one of the two dummies.
+const INLINE: usize = INLINE_STOPS + 2;
+
+/// A [`Gradient`]'s intervals when there are more than [`INLINE`].
+#[derive(Default)]
+struct Heap {
     t: Vec<f32>,
     f: Vec<[f32; 4]>,
     b: Vec<[f32; 4]>,
 }
 
+/// The intervals as the per-pixel code reads them: the interval `t` falls in (how many stops
+/// it has passed), and that interval's factor and bias.
+trait Lut {
+    fn interval(&self, t: f32) -> usize;
+    fn fb(&self, i: usize) -> (&[f32; 4], &[f32; 4]);
+}
+
+/// The inline intervals, `len` of them.
+struct Inline<'a> {
+    t: &'a [f32; INLINE],
+    f: &'a [[f32; 4]; INLINE],
+    b: &'a [[f32; 4]; INLINE],
+    len: usize,
+}
+
+impl Lut for Inline<'_> {
+    #[inline(always)]
+    fn interval(&self, t: f32) -> usize {
+        let mut idx = 0;
+        for &tt in &self.t[1..self.len] {
+            idx += usize::from(t >= tt);
+        }
+        idx
+    }
+
+    #[inline(always)]
+    fn fb(&self, i: usize) -> (&[f32; 4], &[f32; 4]) {
+        (&self.f[i], &self.b[i])
+    }
+}
+
+impl Lut for Heap {
+    #[inline(always)]
+    fn interval(&self, t: f32) -> usize {
+        let mut idx = 0;
+        for &tt in &self.t[1..] {
+            idx += usize::from(t >= tt);
+        }
+        idx
+    }
+
+    #[inline(always)]
+    fn fb(&self, i: usize) -> (&[f32; 4], &[f32; 4]) {
+        (&self.f[i], &self.b[i])
+    }
+}
+
 /// What a gradient factory makes: a solid colour (a degenerate gradient, or one stop), or a
 /// shader. `None` from a factory: tiny-skia makes no shader (the fill draws nothing).
+// Made once per fill on the stack and moved into `crate::raster::Paint`: the size costs nothing.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Shader {
     Solid(Color),
     Gradient(Gradient),
@@ -358,16 +422,18 @@ impl Gradient {
             opaque: matches!(kind, Kind::Linear) && colors_are_opaque,
             highp,
             masked,
-            t: Vec::with_capacity(n),
-            f: Vec::with_capacity(n),
-            b: Vec::with_capacity(n),
+            len: 0,
+            t: [0.0; INLINE],
+            f: [[0.0; 4]; INLINE],
+            b: [[0.0; 4]; INLINE],
+            // `n` stops make at most `n + 1` intervals (one before the first and one after
+            // the last).
+            heap: (n + 1 > INLINE).then(Box::default),
         };
         if n == 2 {
             // `evenly_spaced_2_stop_gradient`: one interval.
             let (c0, c1) = (rgba(st[0].1), rgba(st[1].1));
-            g.t.push(0.0);
-            g.f.push(std::array::from_fn(|k| c1[k] - c0[k]));
-            g.b.push(c0);
+            g.push(0.0, std::array::from_fn(|k| c1[k] - c0[k]), c0);
         } else {
             // The dummies are folded into the colours before the first and after the last.
             let first = if st[0].1 != st[1].1 { 0 } else { 1 };
@@ -378,11 +444,7 @@ impl Gradient {
             };
             let mut t_l = st[first].0;
             let mut c_l = rgba(st[first].1);
-            let mut push_interval = |t: f32, f: [f32; 4], b: [f32; 4]| {
-                g.t.push(t);
-                g.f.push(f);
-                g.b.push(b);
-            };
+            let mut push_interval = |t: f32, f: [f32; 4], b: [f32; 4]| g.push(t, f, b);
             push_interval(0.0, [0.0; 4], c_l);
             for i in first..last {
                 let t_r = st[i + 1].0;
@@ -472,21 +534,55 @@ impl Gradient {
         (t, keep)
     }
 
-    /// The interval `t` falls in: how many stops it has passed.
-    #[inline(always)]
-    fn interval(&self, t: f32) -> usize {
-        let mut idx = 0;
-        for &tt in &self.t[1..] {
-            idx += usize::from(t >= tt);
+    /// Append the interval from `t` (the colour `t * f + b`).
+    fn push(&mut self, t: f32, f: [f32; 4], b: [f32; 4]) {
+        match &mut self.heap {
+            Some(h) => {
+                h.t.push(t);
+                h.f.push(f);
+                h.b.push(b);
+            }
+            None => {
+                self.t[self.len] = t;
+                self.f[self.len] = f;
+                self.b[self.len] = b;
+                self.len += 1;
+            }
         }
-        idx
+    }
+
+    /// The inline intervals.
+    #[inline(always)]
+    fn inline(&self) -> Inline<'_> {
+        Inline {
+            t: &self.t,
+            f: &self.f,
+            b: &self.b,
+            len: self.len,
+        }
+    }
+
+    /// [`Gradient::lowp`] with the intervals wherever they are.
+    fn lowp_at(&self, x: f32, y: f32) -> [u16; 4] {
+        match &self.heap {
+            None => self.lowp(&self.inline(), x, y),
+            Some(h) => self.lowp(&**h, x, y),
+        }
+    }
+
+    /// [`Gradient::highp`] with the intervals wherever they are.
+    fn highp_at(&self, x: f32, y: f32) -> [f32; 4] {
+        match &self.heap {
+            None => self.highp(&self.inline(), x, y),
+            Some(h) => self.highp(&**h, x, y),
+        }
     }
 
     /// The lowp pipeline's premultiplied colour (0..255 in 16-bit lanes) at (`x`, `y`).
-    fn lowp(&self, x: f32, y: f32) -> [u16; 4] {
+    #[inline(always)]
+    fn lowp<L: Lut>(&self, lut: &L, x: f32, y: f32) -> [u16; 4] {
         let (t, _) = self.t(x, y);
-        let i = self.interval(t);
-        let (f, b) = (&self.f[i], &self.b[i]);
+        let (f, b) = lut.fb(lut.interval(t));
         // `round_f32_to_u16`: the colour pinned to 0..1, alpha not; `as` saturates.
         let mut c: [u16; 4] = std::array::from_fn(|k| {
             let v = t * f[k] + b[k];
@@ -503,10 +599,10 @@ impl Gradient {
     }
 
     /// The highp pipeline's premultiplied colour (0..1 floats) at (`x`, `y`).
-    fn highp(&self, x: f32, y: f32) -> [f32; 4] {
+    #[inline(always)]
+    fn highp<L: Lut>(&self, lut: &L, x: f32, y: f32) -> [f32; 4] {
         let (t, keep) = self.t(x, y);
-        let i = self.interval(t);
-        let (f, b) = (&self.f[i], &self.b[i]);
+        let (f, b) = lut.fb(lut.interval(t));
         let mut c: [f32; 4] = std::array::from_fn(|k| t * f[k] + b[k]);
         if self.premul {
             let a = c[3];
@@ -525,9 +621,9 @@ impl Gradient {
     /// 255): tiny-skia's `blit_anti_h` (or, at 255, `blit_h`) for one pixel.
     pub(crate) fn blend(&self, p: &mut [u8; 4], x: f32, y: f32, a: u8) {
         if self.highp {
-            over_highp(p, self.highp(x, y), a);
+            over_highp(p, self.highp_at(x, y), a);
         } else {
-            blend(p, self.lowp(x, y), self.opaque, a);
+            blend(p, self.lowp_at(x, y), self.opaque, a);
         }
     }
 
@@ -538,34 +634,43 @@ impl Gradient {
     pub(crate) fn blend_mask(&self, p: &mut [u8; 4], x: f32, y: f32, a: u8) {
         if self.highp {
             let c = f32::from(a) / 255.0;
-            over_highp(p, self.highp(x, y).map(|v| v * c), 255);
+            over_highp(p, self.highp_at(x, y).map(|v| v * c), 255);
         } else if a != 0 {
-            blend(p, self.lowp(x, y), self.opaque, a);
+            blend(p, self.lowp_at(x, y), self.opaque, a);
         }
     }
 
     /// Blend the gradient at full coverage onto `px`, pixels `x0`, `x0 + 1`, ... of the row
     /// `row`. The lowp pipeline runs four pixels at a time ([`Gradient::over4`]).
     pub(crate) fn span(&self, px: &mut [[u8; 4]], x0: usize, row: usize) {
+        match &self.heap {
+            None => self.span_with(&self.inline(), px, x0, row),
+            Some(h) => self.span_with(&**h, px, x0, row),
+        }
+    }
+
+    /// [`Gradient::span`] with the intervals `lut`.
+    #[inline(always)]
+    fn span_with<L: Lut>(&self, lut: &L, px: &mut [[u8; 4]], x0: usize, row: usize) {
         let y = row as f32 + 0.5;
         if self.highp {
             for (k, p) in (x0..).zip(px) {
-                over_highp(p, self.highp(k as f32 + 0.5, y), 255);
+                over_highp(p, self.highp(lut, k as f32 + 0.5, y), 255);
             }
             return;
         }
         let (quads, tail) = px.as_chunks_mut::<4>();
         for (k, q) in quads.iter_mut().enumerate() {
             let x = x0 + k * 4;
-            if !self.over4(q, x, y) {
+            if !self.over4(lut, q, x, y) {
                 for (j, p) in q.iter_mut().enumerate() {
-                    blend(p, self.lowp((x + j) as f32 + 0.5, y), self.opaque, 255);
+                    blend(p, self.lowp(lut, (x + j) as f32 + 0.5, y), self.opaque, 255);
                 }
             }
         }
         let x = x0 + quads.len() * 4;
         for (k, p) in (x..).zip(tail) {
-            blend(p, self.lowp(k as f32 + 0.5, y), self.opaque, 255);
+            blend(p, self.lowp(lut, k as f32 + 0.5, y), self.opaque, 255);
         }
     }
 
@@ -580,7 +685,7 @@ impl Gradient {
     /// falls outside 0..=255 (the 16-bit lanes saturate or wrap): then take the pixels one by
     /// one.
     #[inline(always)]
-    fn over4(&self, q: &mut [[u8; 4]; 4], x0: usize, y: f32) -> bool {
+    fn over4<L: Lut>(&self, lut: &L, q: &mut [[u8; 4]; 4], x0: usize, y: f32) -> bool {
         let (zero, one) = (F4::splat(0.0), F4::splat(1.0));
         let xs = F4::splat(x0 as f32).add(F4::load(&[0.5, 1.5, 2.5, 3.5]));
         let (x, yv) = match &self.ts {
@@ -615,10 +720,10 @@ impl Gradient {
         let mut out = [k255; 4];
         for (j, o) in out.iter_mut().enumerate() {
             let t = t[j];
-            let i = self.interval(t);
+            let (f, b) = lut.fb(lut.interval(t));
             let mut c = F4::splat(t)
-                .mul(F4::load(&self.f[i]))
-                .add(F4::load(&self.b[i]))
+                .mul(F4::load(f))
+                .add(F4::load(b))
                 .clamp(lo, hi)
                 .mul(k255)
                 .add(half)
@@ -970,7 +1075,7 @@ pub(crate) mod tests {
             }
             Shader::Gradient(g) => {
                 let name = g.name();
-                t.many_stops += usize::from(g.t.len() > INLINE_STOPS);
+                t.many_stops += usize::from(g.heap.is_some());
                 (raster::Paint::Gradient(g), name)
             }
         };
