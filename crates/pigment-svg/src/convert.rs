@@ -37,8 +37,9 @@ use crate::xml::{Document, NodeId};
 
 /// `use` elements nest at most this deep (also stops reference cycles).
 const MAX_USE_DEPTH: usize = 32;
-/// Elements drawn at most, counting every `use` instance and clip path child again: `use` of
-/// `use` fans out exponentially, so a tiny document could otherwise write gigabytes.
+/// Elements visited at most, counting every `use` instance, clip path child and element
+/// measured for a bounding box again: `use` of `use` fans out exponentially, so a tiny
+/// document could otherwise write gigabytes or run for hours.
 const MAX_INSTANCES: usize = 250_000;
 /// Elements nest at most this deep in the render walk.
 const MAX_DEPTH: usize = 512;
@@ -1676,7 +1677,8 @@ impl<'d, 'a> Converter<'d, 'a> {
 
     /// The object bounding box of an element's content, in the user space mapped by `tf`.
     fn bbox(&mut self, id: NodeId, tf: Tf, depth: usize) -> Option<Rect> {
-        if depth > 64 {
+        // Measuring walks `use` instances as drawing does, so it spends the same budget.
+        if depth > MAX_USE_DEPTH || !self.instantiate() {
             return None;
         }
         let doc = self.doc;
@@ -2241,13 +2243,14 @@ impl<'d, 'a> Converter<'d, 'a> {
                 } else {
                     // The filter region (SVG: in user space; resvg differs under skew or
                     // rotation, where it filters in a scale-only space).
-                    let r = n.region;
+                    // Clamped to finite values, as every region is.
+                    let r = n.region.region();
                     b.fill(
                         Shape::Rect {
-                            x: r.x0 as f32,
-                            y: r.y0 as f32,
-                            w: r.w() as f32,
-                            h: r.h() as f32,
+                            x: r.x,
+                            y: r.y,
+                            w: r.w,
+                            h: r.h,
                             rx: 0.0,
                         },
                         Paint::Solid([1.0, 1.0, 1.0, 1.0]),

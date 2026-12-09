@@ -136,12 +136,11 @@ fn entity_fan_out_is_bounded() {
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
 
-#[test]
-fn use_fan_out_is_bounded() {
-    let start = std::time::Instant::now();
-    // Each level holds 10 `use`s of the level below: 10^10 rects if unbounded.
+/// Ten levels, each holding ten `use`s of the level below (10^10 rects if unbounded), drawn
+/// through `<g {wrap}>`; `defs` is added to the document's defs.
+fn use_bomb(wrap: &str, defs: &str) -> String {
     let mut d = format!(
-        r#"<svg {NS} xmlns:x="http://www.w3.org/1999/xlink" width="20" height="20"><defs><rect id="l0" width="1" height="1"/>"#
+        r#"<svg {NS} width="20" height="20"><defs>{defs}<rect id="l0" width="1" height="1"/>"#
     );
     for i in 1..=10 {
         d.push_str(&format!(r#"<g id="l{i}">"#));
@@ -150,17 +149,56 @@ fn use_fan_out_is_bounded() {
         }
         d.push_str("</g>");
     }
-    d.push_str(r##"</defs><use href="#l10"/></svg>"##);
-    assert!(d.len() < 4_000);
-    let c = convert(&d).expect("converts");
-    assert!(
-        c.warnings.iter().any(|w| w.contains("too many")),
-        "{:?}",
-        c.warnings
-    );
-    assert!(c.commands.len() < 64 << 20, "{} bytes", c.commands.len());
-    render(&c.commands, Quality::Fast, &[]).expect("renders");
-    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    d.push_str(&format!(
+        r##"</defs><g {wrap}><use href="#l10"/></g></svg>"##
+    ));
+    d
+}
+
+#[test]
+fn use_fan_out_is_bounded() {
+    // Plain, and with each effect that measures the group's bounding box first.
+    let cases = [
+        ("", ""),
+        (
+            r##"filter="url(#f)""##,
+            r#"<filter id="f"><feGaussianBlur stdDeviation="1"/></filter>"#,
+        ),
+        (
+            r##"mask="url(#m)""##,
+            r#"<mask id="m"><rect width="20" height="20" fill="white"/></mask>"#,
+        ),
+        (
+            r##"clip-path="url(#c)""##,
+            r#"<clipPath id="c" clipPathUnits="objectBoundingBox"><rect width="0.5" height="0.5"/></clipPath>"#,
+        ),
+        (
+            r##"fill="url(#g)""##,
+            r#"<linearGradient id="g"><stop offset="0"/><stop offset="1" stop-color="red"/></linearGradient>"#,
+        ),
+    ];
+    for (wrap, defs) in cases {
+        let start = std::time::Instant::now();
+        let d = use_bomb(wrap, defs);
+        assert!(d.len() < 4_000);
+        let c = convert(&d).expect("converts");
+        assert!(
+            c.warnings.iter().any(|w| w.contains("too many")),
+            "{wrap}: {:?}",
+            c.warnings
+        );
+        assert!(
+            c.commands.len() < 64 << 20,
+            "{wrap}: {} bytes",
+            c.commands.len()
+        );
+        render(&c.commands, Quality::Fast, &[]).expect("renders");
+        assert!(
+            start.elapsed().as_secs() < 10,
+            "{wrap}: {:?}",
+            start.elapsed()
+        );
+    }
 }
 
 #[test]
@@ -186,6 +224,13 @@ fn non_finite_geometry_never_reaches_the_buffer() {
         r#"<path d="M0 0L1e300 1e300" stroke="red"/>"#,
         r#"<rect width="10" height="10" transform="matrix(1e300 0 0 1e300 0 0)"/>"#,
         r#"<rect width="10" height="10" stroke="red" stroke-width="1e300"/>"#,
+        r#"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="1e300" height="1e300"><feTurbulence baseFrequency="0.05"/></filter><rect width="10" height="10" filter="url(#f)"/>"#,
+        r#"<filter id="f" filterUnits="userSpaceOnUse" x="-1e300" y="0" width="1e300" height="10"><feGaussianBlur stdDeviation="1"/></filter><rect width="10" height="10" filter="url(#f)"/>"#,
+        r#"<filter id="f" x="0" y="0" width="1" height="1"><feTurbulence baseFrequency="1e300"/></filter><rect width="10" height="10" filter="url(#f)"/>"#,
+        r#"<filter id="f"><feGaussianBlur stdDeviation="1e300"/></filter><rect width="10" height="10" filter="url(#f)"/>"#,
+        r#"<mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="1e300" height="1e300"><rect width="5" height="5" fill="white"/></mask><rect width="10" height="10" mask="url(#m)"/>"#,
+        r#"<svg width="1e300" height="1e300" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>"#,
+        r##"<pattern id="p" patternUnits="userSpaceOnUse" width="1e300" height="1e300"><rect width="1e300" height="1e300" fill="#fff" filter="url(#n)"/></pattern><filter id="n" filterUnits="userSpaceOnUse" x="0" y="0" width="1e300" height="1e300"><feTurbulence baseFrequency="0.5"/></filter><rect width="10" height="10" fill="url(#p)"/>"##,
         r#"<linearGradient id="g" x2="1e300" gradientUnits="userSpaceOnUse"><stop offset="0"/><stop offset="1" stop-color="red"/></linearGradient><rect width="10" height="10" fill="url(#g)"/>"#,
     ] {
         let svg = format!(r#"<svg {NS} width="10" height="10">{body}</svg>"#);
