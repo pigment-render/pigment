@@ -544,6 +544,19 @@ impl Gradient {
         }
     }
 
+    /// Blend the gradient onto `p` at mask coverage `a` (0 to 255): tiny-skia's `blit_mask`
+    /// (`blit_v`, `blit_anti_h2`, `blit_anti_v2`) for one pixel. lowp's `scale_u8` and `lerp_u8`
+    /// are [`Gradient::blend`]'s arithmetic (`a = 0` changes nothing), but highp's `scale_u8`
+    /// divides by 255 where `scale_1_float` multiplies by `1 / 255`, which differs in 126 levels.
+    pub(crate) fn blend_mask(&self, p: &mut [u8; 4], x: f32, y: f32, a: u8) {
+        if self.highp {
+            let c = f32::from(a) / 255.0;
+            over_highp(p, self.highp(x, y).map(|v| v * c), 255);
+        } else if a != 0 {
+            blend(p, self.lowp(x, y), self.opaque, a);
+        }
+    }
+
     /// Blend the gradient at full coverage onto `px`, pixels `x0`, `x0 + 1`, ... of the row
     /// `row`. The lowp pipeline runs four pixels at a time ([`Gradient::over4`]).
     pub(crate) fn span(&self, px: &mut [[u8; 4]], x0: usize, row: usize) {

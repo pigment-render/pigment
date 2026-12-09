@@ -387,7 +387,7 @@ fn solve_cubic_poly(coeff: &[f32; 4], t: &mut [f32; 3]) -> usize {
     }
 }
 
-fn find_cubic_max_curvature(src: &[Point; 4], t: &mut [f32; 3]) -> usize {
+pub(crate) fn find_cubic_max_curvature(src: &[Point; 4], t: &mut [f32; 3]) -> usize {
     let mut cx = formulate_f1_dot_f2([src[0].x, src[1].x, src[2].x, src[3].x]);
     let cy = formulate_f1_dot_f2([src[0].y, src[1].y, src[2].y, src[3].y]);
     for i in 0..4 {

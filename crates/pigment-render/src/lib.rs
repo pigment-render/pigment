@@ -18,6 +18,7 @@ mod effects;
 pub mod encode;
 mod fast;
 mod gradient;
+mod hairline;
 mod layer;
 pub mod profile;
 mod raster;
