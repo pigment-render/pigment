@@ -68,6 +68,40 @@ export class CommandWriter {
     this.optMatrix(transform);
   }
 
+  /**
+   * `fill` of an ellipse (`kind` 2: cx, cy, rx, ry; `e` unused) or a rect (`kind` 1: x, y, w, h, rx)
+   * in a solid colour, opacity 1, no transform: the same bytes, without the shape and paint objects.
+   * A number that is not finite goes through `fill`, which throws part way as it always has.
+   */
+  fillSolid(kind: 1 | 2, a: number, b: number, c: number, d: number, e: number, r: number, g: number, bl: number, alpha: number): void {
+    if (!(Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c) && Number.isFinite(d) && Number.isFinite(e) && Number.isFinite(alpha))) {
+      const shape: WShape = kind === 1 ? { kind: "rect", x: a, y: b, w: c, h: d, rx: e } : { kind: "ellipse", cx: a, cy: b, rx: c, ry: d };
+      this.fill(shape, { kind: "solid", color: [r, g, bl, alpha] }, 1);
+      return;
+    }
+    // Op, shape kind, 4 or 5 numbers, paint kind, 4 channels, opacity, no transform.
+    const n = kind === 1 ? 44 : 40;
+    this.reserve(n);
+    const v = this.view;
+    let at = this.len;
+    this.buf[at] = OP.FILL;
+    this.buf[at + 1] = kind;
+    v.setFloat32(at + 2, a, true);
+    v.setFloat32(at + 6, b, true);
+    v.setFloat32(at + 10, c, true);
+    v.setFloat32(at + 14, d, true);
+    at += 18;
+    if (kind === 1) { v.setFloat32(at, e, true); at += 4; }
+    this.buf[at] = 1;
+    v.setFloat32(at + 1, r, true);
+    v.setFloat32(at + 5, g, true);
+    v.setFloat32(at + 9, bl, true);
+    v.setFloat32(at + 13, alpha, true);
+    v.setFloat32(at + 17, 1, true);
+    this.buf[at + 21] = 0;
+    this.len = at + 22;
+  }
+
   stroke(shape: WShape, paint: WPaint, style: WStroke, opacity: number, transform?: Matrix): void {
     this.u8(OP.STROKE);
     this.shape(shape);
