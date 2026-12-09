@@ -58,6 +58,16 @@ const SUPERSAMPLE: usize = 4;
 /// The largest grid step.
 pub(crate) const MAX_STEP: usize = 16;
 
+/// Turbo: the least blur (device pixels) of a group layer put on a grid coarser than
+/// [`MAX_STEP`], up to [`TURBO_MAX_STEP`] (the nebula's haze, sigma 194 at 1080p and about 119 at
+/// 1179 x 2556). Round 9 measured steps of sigma / 4 failing groups at sigma 24 to 40 only; at
+/// sigma 49 (the nebula's thumbnail) step 32 cost 0.35 dB, so it stays at [`MAX_STEP`] there
+/// (track TC's measurements, Task 11 round 14).
+const TURBO_WIDE_SIGMA: f32 = 96.0;
+
+/// See [`TURBO_WIDE_SIGMA`].
+const TURBO_MAX_STEP: usize = 32;
+
 /// The grid step for content blurred with deviation `sigma` (device pixels).
 pub(crate) fn step(sigma: f32) -> usize {
     let s = (0.75 * sigma).round();
@@ -1166,7 +1176,11 @@ pub(crate) fn group_layer(
     pool: &mut Pool,
 ) -> Result<Option<ts::Pixmap>, Error> {
     let _p = profile::span(Stage::Group);
-    let s = step(opts.blur);
+    let s = if ctx.turbo && opts.blur >= TURBO_WIDE_SIGMA {
+        (0.75 * opts.blur).round().min(TURBO_MAX_STEP as f32) as usize
+    } else {
+        step(opts.blur)
+    };
     let g = Grid::covering(b, s, ctx.anchor);
     let flat = if opts.color_matrix.is_none() {
         flat_color(children)
