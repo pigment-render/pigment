@@ -27,11 +27,17 @@
 //! rect over the whole pixmap is blended straight ([`fill_cover`], [`fill_cover_solid`]); and
 //! the per-fill setup is a few reused buffers ([`Scratch`]) instead of pipelines.
 //!
-//! It applies only where tiny-skia takes its simple route: the shape's pixel box is inside the
-//! pixmap (no edge clipping), the pixmap is under 8192 pixels a side (no tiling), and with a
-//! gradient the box is at most [`MAX_RADIAL_SIDE`] pixels a side; a gradient must be a simple
-//! radial (focus on the centre, pad). Otherwise [`Outline::ellipse_within`], [`fill_path`] or
-//! [`Radial::new`] declines and the caller draws with tiny-skia.
+//! Since round 16 (track S3), [`fill_path`] also takes what tiny-skia clips and tiles: a path
+//! whose pixel box leaves the pixmap has its edges clipped as `EdgeClipper` does (`crate::clip`:
+//! lines cut or projected onto the side as verticals, curves chopped at the clip), and a pixmap
+//! of 8192 pixels or more a side is filled tile by tile as `DrawTiler` does (the path moved to
+//! each 8191-pixel tile and back, solid colours only: a gradient there goes to tiny-skia, which
+//! moves its shader per tile). A path reaching more than [`FAR`] pixels out is declined, so the
+//! own fill stays within `crate::draw`'s far-path guard. An ellipse ([`Outline::ellipse_within`])
+//! still needs its box inside the pixmap, and with a gradient at most [`MAX_RADIAL_SIDE`] pixels
+//! a side. A gradient must be a simple radial (focus on the centre, pad). Otherwise
+//! [`Outline::ellipse_within`], [`fill_path`] or [`Radial::new`] declines and the caller draws
+//! with tiny-skia.
 //!
 //! Adapted from tiny-skia 0.12.0 (`scan/path_aa.rs`, `scan/path.rs`, `edge.rs`,
 //! `edge_builder.rs`, `alpha_runs.rs`, `fixed_point.rs`, `path_geometry.rs`, `pipeline/lowp.rs`,
