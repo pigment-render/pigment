@@ -1908,13 +1908,9 @@ impl<'a, 'p> SuperBlitter<'a, 'p> {
         rows: &'a mut Rows,
     ) -> Self {
         let (left, top, width, _) = ir;
-        // A gradient is shaded at the box's tile-local pixel centres (`left`, the row), which are
-        // pixmap-absolute only on the untiled pixmap's single tile: `fill_path` declines a
-        // gradient on a tiled pixmap, so it always starts at byte 0.
-        debug_assert!(
-            origin == 0 || matches!(src, Src::Solid(..)),
-            "a gradient on a tile at byte {origin}"
-        );
+        // A gradient is shaded at the box's tile-local pixel centres (`left`, the row): on a
+        // tiled pixmap `fill_path` gives each tile a paint moved to it, as tiny-skia's
+        // `DrawTiler` moves the shader, so those centres are the right ones.
         rows.held.clear();
         SuperBlitter {
             pm,
