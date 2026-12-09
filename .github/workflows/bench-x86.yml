@@ -1,0 +1,90 @@
+# x86-64 benchmark (Cloudflare Workers run on x86; the local numbers are Apple arm64).
+# Runs on demand, or on a push to the `bench/x86` branch. Results: the job summary and the
+# `bench-x86` artifact. Timings on shared runners are noisy: compare runs, not absolute numbers.
+name: bench-x86
+
+on:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Also run the full public benchmark (bench/run.mjs, slow)"
+        type: boolean
+        default: false
+  push:
+    branches: ["bench/x86"]
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # The nebula scenes use Seedwall's params and rng (public repo, main). Its pigment-nebula branch
+      # is local only, so bench/scenes/nebula.ts falls back to docs/contract-check/nebula.draw.ts,
+      # which draws the same picture; it expects Seedwall beside this checkout, and its CommonJS
+      # requires of .ts files need tsx's full loader (`node --import tsx`).
+      - uses: actions/checkout@v4
+        with:
+          repository: Suryansh-Codes2209/Seedwall
+          path: seedwall-src
+      - name: Put Seedwall beside the checkout
+        run: mv "$GITHUB_WORKSPACE/seedwall-src" "$GITHUB_WORKSPACE/../Seedwall" && ls "$GITHUB_WORKSPACE/../Seedwall/src/generators/shared"
+
+      - name: Rust toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: wasm-bindgen-cli 0.2.130
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+
+      - name: binaryen (wasm-opt) version 134
+        run: |
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz | tar xz -C "$RUNNER_TEMP"
+          echo "$(ls -d "$RUNNER_TEMP"/binaryen-version_134*)/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install JS dependencies
+        run: |
+          npm ci --prefix packages/render
+          npm ci --prefix bench
+
+      - name: Build WASM (production and profile)
+        run: |
+          bash scripts/build-wasm.sh
+          bash scripts/build-wasm.sh --profile
+          bash scripts/check-wasm-size.sh
+          npm run build --prefix packages/render
+
+      - name: Machine
+        run: |
+          { echo '## Machine'; echo '```'; lscpu | grep -E 'Model name|^CPU\(s\)|Thread|MHz' ; node --version; rustc --version; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Task 11 perf (nebula violet 1080p, Turbo, per stage)
+        run: |
+          set -o pipefail
+          (cd bench && node --import tsx perf.mjs) | tee perf.txt
+          { echo '## bench/perf.mjs'; echo '```'; cat perf.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Full public benchmark
+        if: ${{ inputs.full }}
+        run: |
+          set -o pipefail
+          (cd bench && node --import tsx run.mjs --check) | tee run.txt
+          { echo '## bench/run.mjs --check'; echo '```'; cat run.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-x86
+          path: |
+            perf.txt
+            run.txt
+            bench/out/results.json
+          if-no-files-found: ignore
