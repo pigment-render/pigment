@@ -11,12 +11,14 @@ mod clip;
 pub mod cmd;
 #[doc(hidden)]
 pub mod coarse;
+mod dash;
 mod deflate;
 mod draw;
 mod effects;
 pub mod encode;
 mod fast;
 mod gradient;
+mod hairline;
 mod layer;
 pub mod profile;
 mod raster;
