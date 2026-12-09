@@ -129,8 +129,10 @@ fn fast_and_exact_match_their_pins() {
 /// 0x5d2e760009443964; round 5's truncation loss on flat noise layers moved it closer to Exact
 /// (52.55 to 53.75 dB, 99.071% to 99.788% within 2). Round 6 (polynomial noise rows, the
 /// shape mask evaluated directly) moved 198 channels by one level; against Exact it reads the
-/// same to the third decimal (53.75 dB, 99.788% within 2, max 4).
-const TURBO_NEBULA_1080P: u64 = 0x7e1d2c082d61e6b4;
+/// same to the third decimal (53.75 dB, 99.788% within 2, max 4). Round 14 track TN (a coarse
+/// blob mask, filaments on step 3, the haze on step 32) reads 53.60 dB, 99.727% within 2, max 4
+/// against resvg here (53.63, 99.741%, max 4 before).
+const TURBO_NEBULA_1080P: u64 = 0x4685319c03057c6b;
 
 #[test]
 fn turbo_nebula_matches_its_pin_and_is_deterministic() {
