@@ -49,6 +49,7 @@ jobs:
           bash scripts/build-wasm.sh
           bash scripts/build-wasm.sh --profile
           bash scripts/check-wasm-size.sh
+          npm run build --prefix packages/render
 
       - name: Machine
         run: |
@@ -56,12 +57,14 @@ jobs:
 
       - name: Task 11 perf (nebula violet 1080p, Turbo, per stage)
         run: |
+          set -o pipefail
           node bench/perf.mjs | tee perf.txt
           { echo '## bench/perf.mjs'; echo '```'; cat perf.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Full public benchmark
         if: ${{ inputs.full }}
         run: |
+          set -o pipefail
           node bench/run.mjs --check | tee run.txt
           { echo '## bench/run.mjs --check'; echo '```'; cat run.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
