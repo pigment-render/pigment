@@ -317,6 +317,32 @@ struct Scratch {
     rows: Rows,
 }
 
+/// The most entries each list of [`Scratch`] keeps between fills: a huge path's lists are freed
+/// after it, not held for the thread's life.
+const KEEP: usize = 4096;
+
+impl Scratch {
+    fn trim(&mut self) {
+        if self.edges.capacity() > KEEP {
+            self.edges = Vec::new();
+        }
+        for v in [&mut self.order, &mut self.tmp] {
+            if v.capacity() > KEEP {
+                *v = Vec::new();
+            }
+        }
+        let r = &mut self.rows;
+        if r.held.capacity() > KEEP {
+            r.held = Vec::new();
+        }
+        for v in [&mut r.full, &mut r.line, &mut r.both] {
+            if v.capacity() > KEEP {
+                *v = Vec::new();
+            }
+        }
+    }
+}
+
 thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = const {
         std::cell::RefCell::new(Scratch {
@@ -438,6 +464,7 @@ pub(crate) fn fill_path(
             push_line(edges, last, start);
         }
         fill_edges(pm, s, (il, it, iw, ih), even_odd, paint);
+        s.trim();
     });
     true
 }
@@ -3268,6 +3295,41 @@ mod tests {
             assert!(got.data() == want.data(), "case {i}: {shape:?} {paint:?}");
         }
     }
+    /// A path with tens of thousands of edges draws tiny-skia's bytes, and the thread keeps at
+    /// most [`KEEP`] entries of each scratch list afterwards.
+    #[test]
+    fn huge_paths_leave_little_behind() {
+        let mut pb = ts::PathBuilder::new();
+        let mut rng = Rng::new(53.0);
+        pb.move_to(100.0, 100.0);
+        for _ in 0..30_000 {
+            pb.line_to(rng.range(1.0, 299.0) as f32, rng.range(1.0, 199.0) as f32);
+        }
+        let path = pb.finish().unwrap();
+        let color = ts::Color::from_rgba(0.3, 0.6, 0.9, 0.7).unwrap();
+        let bg = background(300, 200, &mut rng);
+        let mut want = bg.clone();
+        let paint = ts::Paint {
+            shader: ts::Shader::SolidColor(color),
+            anti_alias: true,
+            ..ts::Paint::default()
+        };
+        let id = ts::Transform::identity();
+        want.fill_path(&path, &paint, ts::FillRule::EvenOdd, id, None);
+        let mut got = bg;
+        assert!(fill_path(
+            &mut got.as_mut(),
+            &path,
+            true,
+            &Paint::Solid(color)
+        ));
+        assert!(got.data() == want.data());
+        SCRATCH.with_borrow(|s| {
+            let caps = [s.edges.capacity(), s.order.capacity(), s.tmp.capacity()];
+            assert!(caps.iter().all(|&c| c <= KEEP), "{caps:?}");
+        });
+    }
+
     /// Stroke outlines (wider than a pixel) are filled here too: `draw::stroke` gives tiny-skia's
     /// `stroke_path` bytes for random rects, rounded rects, ellipses and paths, widths 0.3 to
     /// 24, every cap and join, some dashed, under scale, rotation and skew, inside the pixmap
