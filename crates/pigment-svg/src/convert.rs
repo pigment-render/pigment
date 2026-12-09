@@ -7,8 +7,9 @@
 //!   `DrawOpts::transform`, and groups carry none (Pigment forbids a transform on a group with
 //!   blur or a colour matrix). Gradient coordinates stay in the shape's user space, which is
 //!   where Pigment's paint lives too.
-//! - Group effects (opacity, filter, clip-path, mask) become one Pigment group, or two when an
-//!   element has both a clip and a mask. Group regions and masks are therefore in device space.
+//! - Group effects become up to two Pigment groups: the outer one carries opacity and the
+//!   clip path, the inner one the filter and the mask. Group regions and masks are therefore in
+//!   device space.
 //! - Filters: a chain of `feColorMatrix` then `feGaussianBlur` (either may be absent) on
 //!   `SourceGraphic` becomes a group's colour matrix and blur. A filter of `feTurbulence`
 //!   primitives feeding `feColorMatrix`, an optional arithmetic `feComposite` with
@@ -16,6 +17,8 @@
 //!   `feMerge` (or a single such chain), becomes a noise layers op. Anything else is reported
 //!   and the element is drawn without its filter.
 //! - `clip-path` becomes a mask whose content is the clip shapes filled opaque white.
+//! - A `pattern` fill whose tile is one rect filtered by `feTurbulence` (and optionally
+//!   `feColorMatrix`) becomes Pigment's grain op; other patterns are reported.
 //!
 //! Every unsupported feature adds a warning and is skipped; nothing here panics on bad input.
 
