@@ -35,9 +35,10 @@
 //! moves its shader per tile). A path reaching more than [`FAR`] pixels out is declined, so the
 //! own fill stays within `crate::draw`'s far-path guard. An ellipse ([`Outline::ellipse_within`])
 //! still needs its box inside the pixmap, and with a gradient at most [`MAX_RADIAL_SIDE`] pixels
-//! a side. A gradient must be a simple radial (focus on the centre, pad). Otherwise
-//! [`Outline::ellipse_within`], [`fill_path`] or [`Radial::new`] declines and the caller draws
-//! with tiny-skia.
+//! a side. A simple radial (focus on the centre, pad) is [`Radial`]; every other linear or radial
+//! gradient is `crate::gradient`'s (round 16, track S4), which picks tiny-skia's lowp or highp
+//! pipeline per shader. Otherwise [`Outline::ellipse_within`], [`fill_path`], [`Radial::new`] or
+//! `crate::gradient` declines and the caller draws with tiny-skia.
 //!
 //! Adapted from tiny-skia 0.12.0 (`scan/path_aa.rs`, `scan/path.rs`, `edge.rs`,
 //! `edge_builder.rs`, `alpha_runs.rs`, `fixed_point.rs`, `path_geometry.rs`, `pipeline/lowp.rs`,
@@ -73,6 +74,7 @@ use tiny_skia as ts;
 use ts::Point;
 
 use crate::clip::{Clip, Piece, clip_edge};
+use crate::gradient::Gradient;
 use crate::simd::F4;
 
 /// The largest pixel box side (width and height) drawn here. Chosen by measurement (round 7,
@@ -303,12 +305,14 @@ impl Outline {
     }
 }
 
-/// What fills an [`Outline`]: a solid colour (straight alpha), or a radial gradient.
+/// What fills an [`Outline`]: a solid colour (straight alpha), a simple radial gradient, or any
+/// other gradient tiny-skia makes (`crate::gradient`).
 // Made once per fill on the stack, never stored in bulk: the size difference costs nothing.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Paint {
     Solid(ts::Color),
     Radial(Radial),
+    Gradient(Gradient),
 }
 
 /// The storage a fill works in, kept for every fill on this thread: clearing or allocating a
@@ -645,6 +649,7 @@ fn fill_edges(
     let src = match paint {
         Paint::Solid(color) => Src::Solid(premultiplied(*color), color.is_opaque()),
         Paint::Radial(g) => Src::Radial(g),
+        Paint::Gradient(g) => Src::Gradient(g),
     };
     let mut blitter = SuperBlitter::new(pm, src, ir, origin, runs, &mut s.rows);
     walk_edges(
@@ -1828,6 +1833,7 @@ enum Src<'a> {
     /// tiny-skia draws with source instead of source-over).
     Solid([u16; 4], bool),
     Radial(&'a Radial),
+    Gradient(&'a Gradient),
 }
 
 /// The rows a [`SuperBlitter`] works in, kept with the edge list ([`Scratch`]).
@@ -1874,6 +1880,13 @@ impl<'a, 'p> SuperBlitter<'a, 'p> {
         rows: &'a mut Rows,
     ) -> Self {
         let (left, top, width, _) = ir;
+        // A gradient is shaded at the box's tile-local pixel centres (`left`, the row), which are
+        // pixmap-absolute only on the untiled pixmap's single tile: `fill_path` declines a
+        // gradient on a tiled pixmap, so it always starts at byte 0.
+        debug_assert!(
+            origin == 0 || matches!(src, Src::Solid(..)),
+            "a gradient on a tile at byte {origin}"
+        );
         rows.held.clear();
         SuperBlitter {
             pm,
@@ -2018,6 +2031,15 @@ fn partial(src: &Src, runs: &mut [u8], left: usize, px: &mut [[u8; 4]], l: usize
                 }
             }
         }
+        Src::Gradient(g) => {
+            let y = row as f32 + 0.5;
+            for (k, (p, a)) in (l..).zip(px.iter_mut().zip(runs)) {
+                if *a != 0 {
+                    g.blend(p, (left + k) as f32 + 0.5, y, *a);
+                    *a = 0;
+                }
+            }
+        }
     }
 }
 
@@ -2039,6 +2061,7 @@ fn bulk(src: &Src, left: usize, px: &mut [[u8; 4]], l: usize, row: usize) {
                 blend(p, g.color(x, y), false, 255);
             }
         }
+        Src::Gradient(g) => g.span(px, left + l, row),
     }
 }
 
@@ -2171,7 +2194,7 @@ fn premultiplied(color: ts::Color) -> [u16; 4] {
 
 /// One pixel of tiny-skia's solid-colour fill of `s` (premultiplied, 0..255) at coverage `a` (1
 /// to 255), source-over, in the lowp pipeline.
-fn blend(p: &mut [u8; 4], s: [u16; 4], opaque: bool, a: u8) {
+pub(crate) fn blend(p: &mut [u8; 4], s: [u16; 4], opaque: bool, a: u8) {
     let d = p.map(u16::from);
     let out: [u16; 4] = if opaque {
         if a == 255 {
@@ -2222,7 +2245,7 @@ fn solid_span(px: &mut [[u8; 4]], s: [u16; 4], opaque: bool) {
 }
 
 /// The lowp pipeline's `div255`, on 16-bit lanes.
-fn div255(v: u16) -> u16 {
+pub(crate) fn div255(v: u16) -> u16 {
     v.wrapping_add(255) >> 8
 }
 

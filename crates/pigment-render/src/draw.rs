@@ -56,7 +56,7 @@ pub(crate) fn fill(
             canvas.height(),
             match paint {
                 raster::Paint::Solid(_) => raster::MAX_SOLID_SIDE,
-                raster::Paint::Radial(_) => raster::MAX_RADIAL_SIDE,
+                raster::Paint::Radial(_) | raster::Paint::Gradient(_) => raster::MAX_RADIAL_SIDE,
             },
         )
     {
@@ -79,6 +79,7 @@ pub(crate) fn fill(
         // pixels out.
         match mine {
             raster::Paint::Radial(g) => raster::fill_cover(canvas, &g, None),
+            raster::Paint::Gradient(g) => crate::gradient::fill_cover(canvas, &g),
             raster::Paint::Solid(c) => raster::fill_cover_solid(canvas, c),
         }
         return;
@@ -295,45 +296,92 @@ pub(crate) fn fill_pair(
     true
 }
 
-/// `paint` at `opacity` for `crate::raster`, when it is one it copies: a solid colour, or a
-/// radial gradient with its focus on its centre, pad spread and a few stops, drawn with `ts`.
-/// `None` for any other paint, or one that paints nothing (tiny-skia then draws it, or nothing).
+/// `paint` at `opacity` for `crate::raster`, drawn with `ts`: the shader [`ts_paint`] makes,
+/// when `crate::raster` or `crate::gradient` copies it (a solid colour, any linear or radial
+/// gradient of up to `crate::gradient::MAX_STOPS` stops with tiny-skia's dummies, a finite
+/// transform). `None` for any other paint, or one that paints nothing (tiny-skia then draws it,
+/// or nothing).
 fn raster_paint(paint: &Paint, opacity: f32, ts: ts::Transform) -> Option<raster::Paint> {
+    use crate::gradient::{self, MAX_STOPS, Shader};
     let opacity = unit(opacity);
     if opacity == 0.0 {
         return None;
     }
-    match paint {
-        Paint::Solid(c) => Some(raster::Paint::Solid(color(c, opacity)?)),
+    let mut buf = [(0f32, ts::Color::TRANSPARENT); MAX_STOPS];
+    let shader = match paint {
+        Paint::Solid(c) => return Some(raster::Paint::Solid(color(c, opacity)?)),
+        Paint::Linear {
+            x1,
+            y1,
+            x2,
+            y2,
+            spread,
+            transform: t,
+            stops,
+        } => {
+            let (list, last) = own_stops(stops, opacity, &mut buf)?;
+            if x1 == x2 && y1 == y2 {
+                // SVG: a zero length vector paints the last stop's colour.
+                return Some(raster::Paint::Solid(last));
+            }
+            gradient::linear(
+                ts::Point::from_xy(*x1, *y1),
+                ts::Point::from_xy(*x2, *y2),
+                list,
+                spread_mode(*spread),
+                gradient_transform(t)?,
+                ts,
+            )?
+        }
         Paint::Radial {
             cx,
             cy,
             r,
             fx,
             fy,
-            spread: Spread::Pad,
+            spread,
             transform: t,
             stops,
-        } if *r > 0.0 && (2..=raster::MAX_STOPS).contains(&stops.len()) => {
-            // As `ts_stops`: clamped colours with opacity, offsets made non-decreasing.
-            let mut list = [(0f32, ts::Color::TRANSPARENT); raster::MAX_STOPS];
-            let mut prev = 0.0f32;
-            for (slot, s) in list.iter_mut().zip(stops) {
-                prev = unit(s.offset).max(prev);
-                *slot = (prev, color(&s.color, opacity)?);
+        } => {
+            let (list, last) = own_stops(stops, opacity, &mut buf)?;
+            if *r <= 0.0 {
+                // SVG: a zero radius paints the last stop's colour.
+                return Some(raster::Paint::Solid(last));
             }
-            let g = raster::Radial::new(
-                ts::Point::from_xy(*fx, *fy),
-                ts::Point::from_xy(*cx, *cy),
-                *r,
-                gradient_transform(t)?,
-                &list[..stops.len()],
-                ts,
-            )?;
-            Some(raster::Paint::Radial(g))
+            let (focus, centre) = (ts::Point::from_xy(*fx, *fy), ts::Point::from_xy(*cx, *cy));
+            let gt = gradient_transform(t)?;
+            // The simple radial (focus on the centre, pad, a few stops) has its own faster copy.
+            if *spread == Spread::Pad
+                && stops.len() <= raster::MAX_STOPS
+                && let Some(g) = raster::Radial::new(focus, centre, *r, gt, list, ts)
+            {
+                return Some(raster::Paint::Radial(g));
+            }
+            gradient::radial(focus, centre, *r, list, spread_mode(*spread), gt, ts)?
         }
-        _ => None,
+    };
+    Some(match shader {
+        Shader::Solid(c) => raster::Paint::Solid(c),
+        Shader::Gradient(g) => raster::Paint::Gradient(g),
+    })
+}
+
+/// `stops` as [`ts_stops`] makes them (clamped colours with `opacity`, offsets made
+/// non-decreasing), in `buf`, and the last stop's colour. `None` when there are none, or more
+/// than `buf` holds.
+fn own_stops<'a>(
+    stops: &[Stop],
+    opacity: f32,
+    buf: &'a mut [(f32, ts::Color); crate::gradient::MAX_STOPS],
+) -> Option<(&'a [(f32, ts::Color)], ts::Color)> {
+    let list = buf.get_mut(..stops.len())?;
+    let last = color(&stops.last()?.color, opacity)?;
+    let mut prev = 0.0f32;
+    for (slot, s) in list.iter_mut().zip(stops) {
+        prev = unit(s.offset).max(prev);
+        *slot = (prev, color(&s.color, opacity)?);
     }
+    Some((list, last))
 }
 
 /// Stroke `shape` with `paint`. The fill rule of a path is ignored.
