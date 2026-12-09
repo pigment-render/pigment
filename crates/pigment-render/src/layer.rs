@@ -208,6 +208,7 @@ pub(crate) const OVER_LIMIT: i64 = 1 << 22;
 /// and a NaN or an infinity is 0, as tiny-skia's `NormalizedF32::new_clamped` takes it.
 /// Returns false, drawing nothing, for an offset past [`OVER_LIMIT`]: the caller falls back to
 /// tiny-skia.
+#[must_use = "false means the caller must fall back to tiny-skia"]
 pub(crate) fn draw_over(
     dst: &mut ts::PixmapMut,
     src: ts::PixmapRef,
