@@ -1,0 +1,76 @@
+# x86-64 benchmark (Cloudflare Workers run on x86; the local numbers are Apple arm64).
+# Runs on demand, or on a push to the `bench/x86` branch. Results: the job summary and the
+# `bench-x86` artifact. Timings on shared runners are noisy: compare runs, not absolute numbers.
+name: bench-x86
+
+on:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Also run the full public benchmark (bench/run.mjs, slow)"
+        type: boolean
+        default: false
+  push:
+    branches: ["bench/x86"]
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: wasm-bindgen-cli 0.2.130
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+
+      - name: binaryen (wasm-opt) version 134
+        run: |
+          curl -sSL https://github.com/WebAssembly/binaryen/releases/download/version_134/binaryen-version_134-x86_64-linux.tar.gz | tar xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-version_134/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install JS dependencies
+        run: |
+          npm ci --prefix packages/render
+          npm ci --prefix bench
+
+      - name: Build WASM (production and profile)
+        run: |
+          bash scripts/build-wasm.sh
+          bash scripts/build-wasm.sh --profile
+          bash scripts/check-wasm-size.sh
+
+      - name: Machine
+        run: |
+          { echo '## Machine'; echo '```'; lscpu | grep -E 'Model name|^CPU\(s\)|Thread|MHz' ; node --version; rustc --version; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Task 11 perf (nebula violet 1080p, Turbo, per stage)
+        run: |
+          node bench/perf.mjs | tee perf.txt
+          { echo '## bench/perf.mjs'; echo '```'; cat perf.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Full public benchmark
+        if: ${{ inputs.full }}
+        run: |
+          node bench/run.mjs --check | tee run.txt
+          { echo '## bench/run.mjs --check'; echo '```'; cat run.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-x86
+          path: |
+            perf.txt
+            run.txt
+            bench/out/results.json
+          if-no-files-found: ignore
