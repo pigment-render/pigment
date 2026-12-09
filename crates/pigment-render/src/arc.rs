@@ -146,11 +146,15 @@ fn sin_cos(a: f64) -> (f64, f64) {
 /// `a % (2.0 * PI)`, without the call under a turn: `fmod` is exact, and returns `a` itself
 /// when `|a|` is below the divisor.
 fn rem_turn(a: f64) -> f64 {
-    if a.abs() < 2.0 * PI {
-        a
-    } else {
-        a % (2.0 * PI)
-    }
+    if a.abs() < 2.0 * PI { a } else { fmod_turn(a) }
+}
+
+/// `a % (2.0 * PI)` out of line. Inline, LLVM turns [`rem_turn`]'s branch into a select and calls
+/// `fmod` on every arc (round 13: the libcall ran for each of the stars' 7,000 arcs).
+#[cold]
+#[inline(never)]
+fn fmod_turn(a: f64) -> f64 {
+    a % (2.0 * PI)
 }
 
 #[cfg(test)]
@@ -362,6 +366,28 @@ pub(crate) mod tests {
             }
         }
         assert!(cubics > 400_000, "{cubics}");
+    }
+
+    /// `rem_turn` is `%` bit for bit: under, at and past a turn, both signs, and odd values.
+    #[test]
+    fn rem_turn_is_fmod() {
+        let turn = 2.0 * std::f64::consts::PI;
+        let mut rng = Rng::new(12.0);
+        let mut xs: Vec<f64> = ODD.to_vec();
+        for t in [turn, 2.0 * turn, 1e6 * turn] {
+            for k in -3i64..=3 {
+                let b = (t.to_bits() as i64 + k) as u64;
+                xs.extend([f64::from_bits(b), -f64::from_bits(b)]);
+            }
+        }
+        xs.extend((0..100_000).map(|i| value(&mut rng, [1.0, 7.0, 100.0, 1e9][i % 4])));
+        for a in xs {
+            let (got, want) = (super::rem_turn(a), a % turn);
+            assert!(
+                got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                "{a}: {got} against {want}"
+            );
+        }
     }
 
     /// Radii either side of where `powf` starts to matter (kurbo's error bound at 4095).
