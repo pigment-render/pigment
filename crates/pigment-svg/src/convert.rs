@@ -23,9 +23,9 @@ use std::collections::{BTreeSet, HashMap};
 
 use pigment_render::builder::SceneBuilder;
 use pigment_render::cmd::{
-    ColorMatrix, ColorSpace, DrawOpts, FillRule, GroupOpts, LineCap, LineJoin, NoiseKind,
-    NoiseLayer, NoiseLayersOpts, NoiseSource, Paint, Region, Segment, Shape, Spread, Stop,
-    StrokeStyle,
+    ColorMatrix, ColorSpace, DrawOpts, FillRule, GrainOpts, GroupOpts, LineCap, LineJoin,
+    NoiseKind, NoiseLayer, NoiseLayersOpts, NoiseSource, Paint, Region, Segment, Shape, Spread,
+    Stop, StrokeStyle,
 };
 
 use crate::css::{self, Rule};
@@ -1051,19 +1051,13 @@ impl<'d, 'a> Converter<'d, 'a> {
 
     // ---- Shapes ------------------------------------------------------------------------
 
-    /// The element's geometry in its user space: a Pigment shape and its segments (for the
-    /// bounding box). `None` when it draws nothing.
-    fn geometry(&mut self, id: NodeId, fs: f64) -> Option<(Shape, Vec<Segment>)> {
+    /// The element's geometry in its user space. `None` when it draws nothing.
+    fn geometry(&mut self, id: NodeId, fs: f64) -> Option<Shape> {
         let doc = self.doc;
         let f = |v: f64| v as f32;
-        let path_shape = |segs: Vec<Segment>| {
-            (
-                Shape::Path {
-                    fill_rule: FillRule::NonZero,
-                    segments: segs.clone(),
-                },
-                segs,
-            )
+        let path_shape = |segments: Vec<Segment>| Shape::Path {
+            fill_rule: FillRule::NonZero,
+            segments,
         };
         match doc.name(id) {
             "rect" => {
@@ -1082,21 +1076,17 @@ impl<'d, 'a> Converter<'d, 'a> {
                     (Some(a), Some(b)) => (a, b),
                 };
                 let (crx, cry) = (rx.min(w / 2.0), ry.min(h / 2.0));
-                let segs = rect_segments(x, y, w, h, crx, cry);
                 if rx == ry || crx == cry {
                     let r = if crx == cry { crx } else { rx };
-                    Some((
-                        Shape::Rect {
-                            x: f(x),
-                            y: f(y),
-                            w: f(w),
-                            h: f(h),
-                            rx: f(r),
-                        },
-                        segs,
-                    ))
+                    Some(Shape::Rect {
+                        x: f(x),
+                        y: f(y),
+                        w: f(w),
+                        h: f(h),
+                        rx: f(r),
+                    })
                 } else {
-                    Some(path_shape(segs))
+                    Some(path_shape(rect_segments(x, y, w, h, crx, cry)))
                 }
             }
             "circle" | "ellipse" => {
@@ -1117,19 +1107,12 @@ impl<'d, 'a> Converter<'d, 'a> {
                 if rx <= 0.0 || ry <= 0.0 {
                     return None;
                 }
-                let segs = vec![
-                    Segment::MoveTo(f(cx - rx), f(cy - ry)),
-                    Segment::LineTo(f(cx + rx), f(cy + ry)),
-                ];
-                Some((
-                    Shape::Ellipse {
-                        cx: f(cx),
-                        cy: f(cy),
-                        rx: f(rx),
-                        ry: f(ry),
-                    },
-                    segs,
-                ))
+                Some(Shape::Ellipse {
+                    cx: f(cx),
+                    cy: f(cy),
+                    rx: f(rx),
+                    ry: f(ry),
+                })
             }
             "line" => {
                 let x1 = self.attr_len(id, "x1", Dir::X, fs, 0.0);
@@ -1186,10 +1169,17 @@ impl<'d, 'a> Converter<'d, 'a> {
             return;
         }
         let fs = style.font_size;
-        let Some((mut shape, segs)) = self.geometry(id, fs) else {
+        let Some(mut shape) = self.geometry(id, fs) else {
             return;
         };
-        let bbox = segment_bounds(&segs, &Tf::IDENTITY);
+        // The object bounding box, for paint servers in objectBoundingBox units.
+        let bbox = if matches!(style.fill, PaintSpec::Url(..))
+            || matches!(style.stroke, PaintSpec::Url(..))
+        {
+            shape_bounds(&shape, &Tf::IDENTITY)
+        } else {
+            None
+        };
         let transform = (!ctm.is_identity()).then(|| ctm.to_matrix());
         // Opacity folds into the draws when only one of fill and stroke draws.
         let fold = if self.has_fill_and_stroke(style) {
@@ -1205,7 +1195,10 @@ impl<'d, 'a> Converter<'d, 'a> {
             if let Shape::Path { fill_rule, .. } = &mut shape {
                 *fill_rule = style.fill_rule;
             }
-            if let Some(p) = self.paint(&style.fill, style.fill_opacity, style, bbox) {
+            if let Some(g) = self.grain_fill(&style.fill) {
+                let opacity = (style.fill_opacity * fold) as f32;
+                self.grain(b, g, opacity, &shape, ctm);
+            } else if let Some(p) = self.paint(&style.fill, style.fill_opacity, style, bbox) {
                 b.fill(shape.clone(), p, opts);
             }
         }
@@ -1235,6 +1228,159 @@ impl<'d, 'a> Converter<'d, 'a> {
                 b.stroke(shape, p, stroke_style, opts);
             }
         }
+    }
+
+    /// A `pattern` fill that is film grain: a user-space tile holding one rect of the tile's
+    /// size whose filter is `feTurbulence`, optionally followed by `feColorMatrix`. Pigment's
+    /// grain op draws exactly that (`pigment_render::cmd::GrainOpts`).
+    fn grain_fill(&mut self, spec: &PaintSpec) -> Option<GrainOpts> {
+        let PaintSpec::Url(pid, _) = spec else {
+            return None;
+        };
+        let doc = self.doc;
+        let p = *self.ids.get(pid.as_str())?;
+        if doc.name(p) != "pattern"
+            || doc.attr(p, "patternUnits") != Some("userSpaceOnUse")
+            || doc
+                .attr(p, "patternContentUnits")
+                .is_some_and(|u| u != "userSpaceOnUse")
+            || ["viewBox", "patternTransform", "href", "xlink:href"]
+                .iter()
+                .any(|a| doc.attr(p, a).is_some())
+        {
+            return None;
+        }
+        let num = |id: NodeId, name: &str, d: f64| match doc.attr(id, name) {
+            None => Some(d),
+            Some(v) => values::length(v)
+                .filter(|l| matches!(l.unit, Unit::None | Unit::Px))
+                .map(|l| l.value),
+        };
+        let (tw, th) = (num(p, "width", 0.0)?, num(p, "height", 0.0)?);
+        if num(p, "x", 0.0)? != 0.0 || num(p, "y", 0.0)? != 0.0 || tw <= 0.0 || th <= 0.0 {
+            return None;
+        }
+        let mut kids = doc.children(p).filter(|&c| doc.is_element(c));
+        let rect = kids.next()?;
+        if kids.next().is_some()
+            || doc.name(rect) != "rect"
+            || doc.attr(rect, "transform").is_some()
+            || num(rect, "x", 0.0)? != 0.0
+            || num(rect, "y", 0.0)? != 0.0
+            || num(rect, "width", 0.0)? != tw
+            || num(rect, "height", 0.0)? != th
+        {
+            return None;
+        }
+        let f = *self.ids.get(func_iri(doc.attr(rect, "filter")?)?)?;
+        if doc.name(f) != "filter" || doc.attr(f, "primitiveUnits") == Some("objectBoundingBox") {
+            return None;
+        }
+        if doc.attr(f, "filterUnits") == Some("userSpaceOnUse")
+            && (num(f, "x", -1.0)? > 0.0
+                || num(f, "y", -1.0)? > 0.0
+                || num(f, "x", 0.0)? + num(f, "width", 0.0)? < tw
+                || num(f, "y", 0.0)? + num(f, "height", 0.0)? < th)
+        {
+            return None;
+        }
+        let prims: Vec<NodeId> = doc.children(f).filter(|&c| doc.is_element(c)).collect();
+        let (turb, matrix) = match prims.as_slice() {
+            [t] => (*t, None),
+            [t, m] => (*t, Some(*m)),
+            _ => return None,
+        };
+        if doc.name(turb) != "feTurbulence"
+            || matrix.is_some_and(|m| {
+                doc.name(m) != "feColorMatrix"
+                    || doc
+                        .attr(m, "in")
+                        .is_some_and(|i| Some(i) != doc.attr(turb, "result"))
+            })
+        {
+            return None;
+        }
+        let fstyle = self.style_of(f);
+        let linear = self.style(turb, &fstyle).cif_linear;
+        if let Some(m) = matrix
+            && self.style(m, &fstyle).cif_linear != linear
+        {
+            return None;
+        }
+        let source = turbulence(doc, turb)?;
+        let matrix = match matrix {
+            Some(m) => self.color_matrix(m)?,
+            None => IDENTITY_MATRIX,
+        };
+        Some(GrainOpts {
+            source,
+            matrix,
+            tile_w: tw as f32,
+            tile_h: th as f32,
+            color_space: if linear {
+                ColorSpace::Linear
+            } else {
+                ColorSpace::Srgb
+            },
+            opacity: 1.0,
+        })
+    }
+
+    /// Draw grain over `shape` (in the user space `ctm` maps).
+    fn grain(
+        &mut self,
+        b: &mut SceneBuilder,
+        mut g: GrainOpts,
+        opacity: f32,
+        shape: &Shape,
+        ctm: Tf,
+    ) {
+        g.opacity = opacity;
+        let (w, h) = (f64::from(b.width()), f64::from(b.height()));
+        // A rect over the whole canvas needs no mask.
+        let covers = match *shape {
+            Shape::Rect {
+                x,
+                y,
+                w: rw,
+                h: rh,
+                rx,
+            } => {
+                let r = Rect::new(f64::from(x), f64::from(y), f64::from(rw), f64::from(rh));
+                let d = r.transformed(&ctm);
+                rx <= 0.0
+                    && ctm.is_axis_aligned()
+                    && d.x0 <= 0.0
+                    && d.y0 <= 0.0
+                    && d.x1 >= w
+                    && d.y1 >= h
+            }
+            _ => false,
+        };
+        let draw = |b: &mut SceneBuilder| {
+            if ctm.is_identity() {
+                b.grain(g);
+            } else {
+                b.group(
+                    GroupOpts {
+                        transform: Some(ctm.to_matrix()),
+                        ..GroupOpts::default()
+                    },
+                    None,
+                    |b| b.grain(g),
+                );
+            }
+        };
+        if covers {
+            draw(b);
+            return;
+        }
+        let opts = DrawOpts {
+            opacity: 1.0,
+            transform: (!ctm.is_identity()).then(|| ctm.to_matrix()),
+        };
+        let mask = |b: &mut SceneBuilder| b.fill(shape.clone(), Paint::Solid([1.0; 4]), opts);
+        b.group(GroupOpts::default(), Some(&mask), draw);
     }
 
     /// Resolve a paint for a shape with bounding box `bbox`. `None` draws nothing.
@@ -1479,8 +1625,8 @@ impl<'d, 'a> Converter<'d, 'a> {
                 self.bbox(t, tf.mul(&Tf::translate(x, y)), depth + 1)
             }
             _ => {
-                let (_, segs) = self.geometry(id, style.font_size)?;
-                segment_bounds(&segs, &tf)
+                let shape = self.geometry(id, style.font_size)?;
+                shape_bounds(&shape, &tf)
             }
         }
     }
@@ -1802,32 +1948,9 @@ impl<'d, 'a> Converter<'d, 'a> {
             };
             let out = match names[k] {
                 "feTurbulence" => {
-                    let bf = values::number_list(doc.attr(p, "baseFrequency").unwrap_or("0"))
-                        .unwrap_or_default();
-                    let (fx, fy) = match bf.as_slice() {
-                        [a] => (*a, *a),
-                        [a, b] => (*a, *b),
-                        _ => (0.0, 0.0),
-                    };
-                    if fx < 0.0 || fy < 0.0 {
+                    let Some(src) = turbulence(doc, p) else {
                         // An error in the filter: nothing is drawn (resvg).
                         return Some(Filter::Invisible);
-                    }
-                    let octaves = doc
-                        .attr(p, "numOctaves")
-                        .and_then(values::number)
-                        .unwrap_or(1.0);
-                    let seed = doc.attr(p, "seed").and_then(values::number).unwrap_or(0.0);
-                    let src = NoiseSource {
-                        kind: if doc.attr(p, "type") == Some("fractalNoise") {
-                            NoiseKind::FractalNoise
-                        } else {
-                            NoiseKind::Turbulence
-                        },
-                        base_frequency: [fx as f32, fy as f32],
-                        octaves: octaves.max(0.0).min(u32::MAX as f64) as u32,
-                        seed: seed.trunc() as i32,
-                        stitch: doc.attr(p, "stitchTiles") == Some("stitch"),
                     };
                     sources.push((doc.attr(p, "result"), src));
                     Res::Source(sources.len() - 1)
@@ -2140,10 +2263,10 @@ impl<'d, 'a> Converter<'d, 'a> {
                 }
             }
             "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
-                let Some((mut shape, segs)) = self.geometry(id, style.font_size) else {
+                let Some(mut shape) = self.geometry(id, style.font_size) else {
                     return;
                 };
-                if let Some(r) = segment_bounds(&segs, &tf) {
+                if let Some(r) = shape_bounds(&shape, &tf) {
                     *bounds = Some(Rect::union(*bounds, r));
                 }
                 if let Shape::Path { fill_rule, .. } = &mut shape {
@@ -2280,6 +2403,35 @@ struct NoiseFilter {
     with_shape: bool,
     /// The filter region in the element's user space.
     region: Rect,
+}
+
+/// An `feTurbulence` primitive's noise source; `None` for a negative base frequency (an error).
+fn turbulence(doc: &Document, p: NodeId) -> Option<NoiseSource> {
+    let bf = values::number_list(doc.attr(p, "baseFrequency").unwrap_or("0")).unwrap_or_default();
+    let (fx, fy) = match bf.as_slice() {
+        [a] => (*a, *a),
+        [a, b] => (*a, *b),
+        _ => (0.0, 0.0),
+    };
+    if fx < 0.0 || fy < 0.0 {
+        return None;
+    }
+    let octaves = doc
+        .attr(p, "numOctaves")
+        .and_then(values::number)
+        .unwrap_or(1.0);
+    let seed = doc.attr(p, "seed").and_then(values::number).unwrap_or(0.0);
+    Some(NoiseSource {
+        kind: if doc.attr(p, "type") == Some("fractalNoise") {
+            NoiseKind::FractalNoise
+        } else {
+            NoiseKind::Turbulence
+        },
+        base_frequency: [fx as f32, fy as f32],
+        octaves: octaves.clamp(0.0, f64::from(u32::MAX)) as u32,
+        seed: seed.trunc() as i32,
+        stitch: doc.attr(p, "stitchTiles") == Some("stitch"),
+    })
 }
 
 /// The pixel box resvg gives a layer for content bounded by `r` (device space): rounded out
@@ -2438,6 +2590,44 @@ fn rect_segments(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Vec<Segmen
     values::arc_to(&mut s, (x, y + ry), rx, ry, 0.0, false, true, (x + rx, y));
     s.push(Segment::Close);
     s
+}
+
+/// The tight bounds of a shape mapped by `tf`.
+fn shape_bounds(shape: &Shape, tf: &Tf) -> Option<Rect> {
+    match *shape {
+        Shape::Rect { x, y, w, h, rx } => {
+            let (x, y, w, h, rx) = (
+                f64::from(x),
+                f64::from(y),
+                f64::from(w),
+                f64::from(h),
+                f64::from(rx.max(0.0)),
+            );
+            if rx > 0.0 && !tf.is_axis_aligned() {
+                segment_bounds(
+                    &rect_segments(x, y, w, h, rx.min(w / 2.0), rx.min(h / 2.0)),
+                    tf,
+                )
+            } else {
+                Some(Rect::new(x, y, w, h).transformed(tf))
+            }
+        }
+        Shape::Ellipse { cx, cy, rx, ry } => {
+            // The exact box of an affine image of an ellipse.
+            let [a, b, c, d, _, _] = tf.0;
+            let (rx, ry) = (f64::from(rx), f64::from(ry));
+            let (px, py) = tf.apply(f64::from(cx), f64::from(cy));
+            let hx = (a * rx).hypot(c * ry);
+            let hy = (b * rx).hypot(d * ry);
+            Some(Rect {
+                x0: px - hx,
+                y0: py - hy,
+                x1: px + hx,
+                y1: py + hy,
+            })
+        }
+        Shape::Path { ref segments, .. } => segment_bounds(segments, tf),
+    }
 }
 
 /// The tight bounds of segments mapped by `tf` (curve extrema included).

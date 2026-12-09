@@ -104,8 +104,10 @@ impl<'a> Stream<'a> {
                 i = k;
             }
         }
-        let text = std::str::from_utf8(&b[start..i]).ok()?;
-        let v: f64 = text.parse().ok()?;
+        let v = match fast_number(&b[start..i]) {
+            Some(v) => v,
+            None => std::str::from_utf8(&b[start..i]).ok()?.parse().ok()?,
+        };
         if !v.is_finite() {
             return None;
         }
@@ -123,6 +125,85 @@ impl<'a> Stream<'a> {
         self.pos += 1;
         Some(v)
     }
+}
+
+/// A number already checked against the SVG grammar, by Clinger's fast path: exact when the
+/// digits fit in 15 and the power of ten is at most 22 (both are then exact doubles, and one
+/// division rounds correctly). `None` sends the caller to the standard library's parser.
+fn fast_number(b: &[u8]) -> Option<f64> {
+    let mut i = 0;
+    let neg = match b.first() {
+        Some(b'-') => {
+            i = 1;
+            true
+        }
+        Some(b'+') => {
+            i = 1;
+            false
+        }
+        _ => false,
+    };
+    let mut mant: u64 = 0;
+    let mut digits = 0;
+    let mut scale: i32 = 0;
+    let mut seen_dot = false;
+    while i < b.len() {
+        match b[i] {
+            c @ b'0'..=b'9' => {
+                if mant == 0 && c == b'0' {
+                    // Leading zeros are free.
+                } else {
+                    digits += 1;
+                    if digits > 15 {
+                        return None;
+                    }
+                    mant = mant * 10 + u64::from(c - b'0');
+                }
+                if seen_dot {
+                    scale -= 1;
+                }
+            }
+            b'.' if !seen_dot => seen_dot = true,
+            _ => break,
+        }
+        i += 1;
+    }
+    if i < b.len() {
+        // An exponent: `e`, optional sign, digits.
+        let mut j = i + 1;
+        let eneg = match b.get(j) {
+            Some(b'-') => {
+                j += 1;
+                true
+            }
+            Some(b'+') => {
+                j += 1;
+                false
+            }
+            _ => false,
+        };
+        let mut e: i32 = 0;
+        while j < b.len() {
+            e = e.checked_mul(10)?.checked_add(i32::from(b[j] - b'0'))?;
+            j += 1;
+        }
+        scale += if eneg { -e } else { e };
+    }
+    const POW10: [f64; 23] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
+    let m = mant as f64;
+    let v = if scale >= 0 {
+        m * *POW10.get(scale as usize)?
+    } else {
+        m / *POW10.get((-scale) as usize)?
+    };
+    // A positive power times a 15-digit mantissa may round; keep it exact.
+    if scale > 0 && m * POW10[scale as usize] > 9_007_199_254_740_992.0 {
+        return None;
+    }
+    Some(if neg { -v } else { v })
 }
 
 /// A number with nothing after it but spaces.
@@ -228,10 +309,14 @@ pub type Rgba = [f32; 4];
 pub fn color(s: &str) -> Option<Rgba> {
     let s = s.trim();
     if let Some(h) = s.strip_prefix('#') {
-        let d: Vec<u8> = h
-            .bytes()
-            .map(|c| (c as char).to_digit(16).map(|v| v as u8))
-            .collect::<Option<_>>()?;
+        if h.len() > 8 {
+            return None;
+        }
+        let mut d = [0u8; 8];
+        for (o, c) in d.iter_mut().zip(h.bytes()) {
+            *o = (c as char).to_digit(16)? as u8;
+        }
+        let d = &d[..h.len()];
         let c = |hi: u8, lo: u8| f32::from(hi * 16 + lo) / 255.0;
         return match d.len() {
             3 => Some([c(d[0], d[0]), c(d[1], d[1]), c(d[2], d[2]), 1.0]),
@@ -880,6 +965,19 @@ mod tests {
     #[test]
     fn numbers_and_lengths() {
         assert_eq!(number(" 1.5e2 "), Some(150.0));
+        for t in [
+            "0.1",
+            "-0.007",
+            "123.456",
+            "1e-7",
+            "3.14159265358979",
+            "1234567890.12345",
+            "7e22",
+            "0.000000000000000000000000001",
+            "12345678901234567890",
+        ] {
+            assert_eq!(number(t), t.parse::<f64>().ok(), "{t}");
+        }
         assert_eq!(number(".5"), Some(0.5));
         assert_eq!(number("-3."), Some(-3.0));
         assert_eq!(number("1x"), None);

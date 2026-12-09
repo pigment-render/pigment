@@ -87,6 +87,7 @@ impl<'a> Document<'a> {
             ns: Vec::new(),
             open: vec![(0, "")],
             seen_root: false,
+            raw: Vec::new(),
         };
         p.doc.nodes.push(Node {
             kind: Kind::Root,
@@ -193,6 +194,8 @@ struct Parser<'a> {
     /// the document (0) is first.
     open: Vec<(NodeId, &'a str)>,
     seen_root: bool,
+    /// A start tag's attributes before namespace resolution (reused between tags).
+    raw: Vec<(&'a str, usize, &'a str)>,
 }
 
 fn err<T>(offset: usize, reason: &'static str) -> Result<T, XmlError> {
@@ -218,18 +221,13 @@ impl<'a> Parser<'a> {
         depth: u32,
         top: bool,
     ) -> Result<(), XmlError> {
-        let b = text.as_bytes();
         let mut i = 0;
         let mut text_start = 0;
-        while i < b.len() {
-            match b[i] {
-                b'<' => {
-                    self.flush_text(&text[text_start..i], base + text_start, depth)?;
-                    i = self.markup(text, i, base, top)?;
-                    text_start = i;
-                }
-                _ => i += 1,
-            }
+        while let Some(k) = text[i..].find('<') {
+            i += k;
+            self.flush_text(&text[text_start..i], base + text_start, depth)?;
+            i = self.markup(text, i, base, top)?;
+            text_start = i;
         }
         self.flush_text(&text[text_start..], base + text_start, depth)
     }
@@ -446,7 +444,8 @@ impl<'a> Parser<'a> {
         }
         let depth = self.open.len() + 1;
         let attrs_start = self.doc.attrs.len();
-        let mut raw: Vec<(&'a str, usize, &'a str)> = Vec::new();
+        let mut raw = std::mem::take(&mut self.raw);
+        raw.clear();
         let self_closing;
         loop {
             let had_space = j < b.len() && is_space(b[j]);
@@ -499,6 +498,7 @@ impl<'a> Parser<'a> {
             })?;
             let value = &text[j + 1..end - 1];
             if raw.iter().any(|r| r.0 == name) {
+                self.raw = raw;
                 return err(base + ns, "duplicate attribute");
             }
             raw.push((name, base + j + 1, value));
@@ -531,6 +531,7 @@ impl<'a> Parser<'a> {
             let value = self.attr_value(value, off)?;
             self.doc.attrs.push(Attr { name, value });
         }
+        self.raw = raw;
         let (prefix, local) = match qname.split_once(':') {
             Some((p, l)) => (p, l),
             None => ("", qname),
