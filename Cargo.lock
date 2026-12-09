@@ -171,6 +171,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pigment-svg"
+version = "0.1.0"
+dependencies = [
+ "pigment-render",
+ "resvg",
+]
+
+[[package]]
 name = "pigment-wasm"
 version = "0.1.0"
 dependencies = [
