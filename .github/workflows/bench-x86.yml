@@ -36,11 +36,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: wasm-bindgen-cli 0.2.130
-        uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-bindgen@0.2.130
-
       - name: binaryen (wasm-opt) version 134
         run: |
           curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz | tar xz -C "$RUNNER_TEMP"
@@ -64,7 +59,7 @@ jobs:
 
       - name: Machine
         run: |
-          { echo '## Machine'; echo '```'; lscpu | grep -E 'Model name|^CPU\(s\)|Thread|MHz' ; node --version; rustc --version; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '## Machine'; echo '```'; lscpu | grep -E 'Model name|^CPU\(s\)|Thread|MHz' ; node --version; rustc --version; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Task 11 perf (nebula violet 1080p, Turbo, per stage)
         run: |

@@ -10,7 +10,7 @@
 // it) + `renderPng` (decode, draw, encode, copy out), on the production build (scripts/build-wasm.sh).
 // The stage table comes from the `profile` build (scripts/build-wasm.sh --profile), whose spans
 // add a little time of their own; "boundary" is that call's wall time not inside any stage
-// (wasm-bindgen glue, the copy of the PNG out to JS).
+// (Pigment's own JS glue, the copy of the PNG out to JS).
 // Env: SEEDWALL_DIR, as for bench/run.mjs.
 import { readdirSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
