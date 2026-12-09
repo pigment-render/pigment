@@ -1292,7 +1292,9 @@ impl Radial {
         if self.pad {
             t = t.max(zero).min(one);
         }
-        for (p, t) in q.iter_mut().zip(t.to_array()) {
+        let t = t.to_array();
+        let out: [F4; 4] = std::array::from_fn(|j| {
+            let t = t[j];
             let mut idx = 0;
             for &tt in &self.t[1..self.len] {
                 idx += usize::from(t >= tt);
@@ -1315,12 +1317,11 @@ impl Radial {
                     .floor();
             }
             // `source_over_rgba`: `c + div255(d (255 - a))`.
-            let d = F4::from_u8(p).mul(F4::splat(255.0 - a));
-            *p = c
-                .add(d.add(k255).mul(inv256).floor())
-                .to_array()
-                .map(|v| v as u8);
-        }
+            let d = F4::from_u8(&q[j]).mul(F4::splat(255.0 - a));
+            c.add(d.add(k255).mul(inv256).floor())
+        });
+        // Whole numbers in 0..=255: `pack4` stores what `as u8` would.
+        q.as_flattened_mut().copy_from_slice(&F4::pack4(out));
     }
 
     /// The premultiplied colour (0..255 in 16-bit lanes) at device point (`x`, `y`), a pixel
