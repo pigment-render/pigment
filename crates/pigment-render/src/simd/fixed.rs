@@ -121,9 +121,11 @@ mod imp {
         // Each pixel's alpha byte into its four lanes (hidden from LLVM, see `consts`).
         let alpha = core::hint::black_box(spread());
         let k128 = u16x8_splat(128);
+        // `div255` without its last shift: `t + (t >> 8)` is under 2^16 (`t` is at most
+        // 255 * 255 + 128), so its high byte is the quotient, at most 255.
         let div = |v: v128| {
             let t = u16x8_add(v, k128);
-            u16x8_shr(u16x8_add(t, u16x8_shr(t, 8)), 8)
+            u16x8_add(t, u16x8_shr(t, 8))
         };
         for (d, s) in d16.iter_mut().zip(s16) {
             // SAFETY: `d` and `s` are 16 bytes each; wasm loads and stores need no alignment.
@@ -139,7 +141,11 @@ mod imp {
                     u16x8_extend_high_u8x16(dv),
                     u16x8_extend_high_u8x16(ia),
                 ));
-                let q = u8x16_narrow_i16x8(lo, hi);
+                // Each lane's high byte (`uzp2` on arm64), where the shift and the narrow
+                // took four instructions.
+                let q = i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(
+                    lo, hi,
+                );
                 v128_store(d.as_mut_ptr() as *mut v128, u8x16_add_sat(sv, q));
             }
         }
