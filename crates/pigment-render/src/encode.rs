@@ -10,12 +10,15 @@
 //! stored (uncompressed) deflate blocks holding whole rows (11 rows of a 1920 pixel RGB image per
 //! block), one IDAT chunk, the CRC-32 by folding and the Adler-32 in SIMD
 //! (`crate::simd::checksum`). For noisy images such as the nebula this is also smaller than a
-//! fast compressor's output, which expands incompressible data. "small" uses the `png` crate.
+//! fast compressor's output, which expands incompressible data.
+//!
+//! "small" filters each row with the type whose residuals look cheapest (Sub, Up, Average or
+//! Paeth) and compresses the rows with Pigment's own deflate (`crate::deflate`).
 
 use crate::cmd::MAX_SIZE;
+use crate::deflate;
 use crate::profile::{self, Stage};
 use crate::simd::checksum::{self, FOLD_SPAN};
-use png::{BitDepth, ColorType, Compression, Encoder};
 use tiny_skia::PremultipliedColorU8;
 
 /// Why a buffer could not be encoded.
@@ -26,7 +29,8 @@ pub enum EncodeError {
     Size,
     /// The buffer is not `w * h * 4` bytes.
     Length,
-    /// The PNG writer failed.
+    /// The PNG writer failed. No longer returned: both encoders are Pigment's own and cannot
+    /// fail once the size and length are checked.
     Png,
 }
 
@@ -45,7 +49,8 @@ impl std::error::Error for EncodeError {}
 /// PNG encoding speed/size trade-off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncodeMode {
-    /// `png` crate `Compression::Fast`: adaptive filtering plus fdeflate. Smaller files.
+    /// Filtered rows (the cheapest-looking type per row) compressed with Pigment's own deflate.
+    /// Smaller files.
     Small,
     /// No filtering, no compression (stored deflate blocks). Larger files, least CPU.
     Speed,
@@ -72,36 +77,209 @@ pub fn encode_png(
         return Err(EncodeError::Length);
     }
     Ok(match mode {
-        EncodeMode::Small => small_png(rgba, w, h, alpha)?,
+        EncodeMode::Small => small_png(rgba, w, h, alpha),
         EncodeMode::Speed => speed_png(rgba, w as usize, h as usize, alpha),
     })
 }
 
-/// The "small" PNG: the `png` crate with `Compression::Fast` (adaptive filtering, fdeflate).
-fn small_png(rgba: &[u8], w: u32, h: u32, alpha: bool) -> Result<Vec<u8>, EncodeError> {
-    let px = w as usize * h as usize;
-    let channels = if alpha { 4 } else { 3 };
-    let mut out = Vec::with_capacity(px * channels / 2 + 64);
-    let mut enc = Encoder::new(&mut out, w, h);
-    enc.set_color(if alpha {
-        ColorType::Rgba
+/// The "small" PNG: each row filtered with the type that looks cheapest, then compressed with
+/// Pigment's own deflate (`crate::deflate`) into one IDAT.
+fn small_png(rgba: &[u8], w: u32, h: u32, alpha: bool) -> Vec<u8> {
+    let raw = filtered(rgba, w as usize, h as usize, alpha);
+    let mut out = Vec::with_capacity(raw.len() / 2 + 64);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = if alpha { 6 } else { 2 }; // RGBA or RGB; compression, filter, interlace 0
+    let mut chunk = [0u8; 25];
+    put_chunk(&mut chunk, b"IHDR", &ihdr);
+    out.extend_from_slice(&chunk);
+    // IDAT: its length is known once the stream is written.
+    let idat = out.len();
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(b"IDAT");
+    deflate::zlib(&raw, &mut out);
+    let len = out.len() - idat - 8;
+    out[idat..idat + 4].copy_from_slice(&(len as u32).to_be_bytes());
+    let crc_span = profile::span(Stage::Crc);
+    let crc = crc32(0, &out[idat + 4..]);
+    drop(crc_span);
+    out.extend_from_slice(&crc.to_be_bytes());
+    let mut end = [0u8; 12];
+    put_chunk(&mut end, b"IEND", &[]);
+    out.extend_from_slice(&end);
+    out
+}
+
+/// The PNG scanlines of a `w` x `h` premultiplied RGBA buffer, each a filter type byte and the
+/// row filtered with it (PNG 9.2), as the zlib stream holds them.
+fn filtered(rgba: &[u8], w: usize, h: usize, alpha: bool) -> Vec<u8> {
+    let bpp = if alpha { 4 } else { 3 };
+    let stride = w * bpp;
+    let mut raw = vec![0u8; (stride + 1) * h];
+    // The row above (zero above the first row) and this row, as PNG pixels.
+    let (mut prev, mut cur) = (vec![0u8; stride], vec![0u8; stride]);
+    for (src, dst) in rgba
+        .chunks_exact(w * 4)
+        .zip(raw.chunks_exact_mut(stride + 1))
+    {
+        put_row(&mut cur, src, alpha);
+        let (ty, out) = dst.split_first_mut().expect("a row has its filter byte");
+        *ty = filter_row(out, &cur, &prev, bpp);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    raw
+}
+
+/// The Paeth predictor (PNG 9.4) of `a` (left), `b` (above) and `c` (above left).
+#[inline(always)]
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (a16, b16, c16) = (i16::from(a), i16::from(b), i16::from(c));
+    let pa = (b16 - c16).abs();
+    let pb = (a16 - c16).abs();
+    let pc = (a16 + b16 - 2 * c16).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
     } else {
-        ColorType::Rgb
-    });
-    enc.set_depth(BitDepth::Eight);
-    enc.set_compression(Compression::Fast);
-    let mut data = Vec::with_capacity(px * channels);
-    for p in rgba.as_chunks::<4>().0 {
-        if alpha {
-            data.extend_from_slice(&straight(p));
-        } else {
-            data.extend_from_slice(&p[..3]);
+        c
+    }
+}
+
+/// PNG filter types.
+const SUB: u8 = 1;
+const UP: u8 = 2;
+const AVG: u8 = 3;
+const PAETH: u8 = 4;
+
+/// The prediction of filter type `ty` from `a` (left), `b` (above) and `c` (above left).
+#[inline(always)]
+fn predict(ty: u8, a: u8, b: u8, c: u8) -> u8 {
+    match ty {
+        SUB => a,
+        UP => b,
+        AVG => avg(a, b),
+        PAETH => paeth(a, b, c),
+        _ => 0,
+    }
+}
+
+/// Bytes per step of the filter loops: plain fixed-size loops the compiler turns into SIMD.
+const LANES: usize = 16;
+
+/// A residual's cost: its magnitude as a signed byte.
+#[inline(always)]
+fn cost(r: u8) -> u8 {
+    (r as i8).unsigned_abs()
+}
+
+/// The Average filter's prediction, `(a + b) / 2` without leaving bytes.
+#[inline(always)]
+fn avg(a: u8, b: u8) -> u8 {
+    (a & b) + ((a ^ b) >> 1)
+}
+
+/// The 16 bytes at `i`.
+#[inline(always)]
+fn lanes(s: &[u8], i: usize) -> &[u8; LANES] {
+    s[i..i + LANES].try_into().expect("16 bytes")
+}
+
+/// Filters `cur` (the row above is `prev`, `bpp` bytes per pixel) into `out` with the type whose
+/// residuals have the smallest sum of magnitudes (as signed bytes), the usual heuristic (PNG
+/// specification, 12.8). Returns the type.
+fn filter_row(out: &mut [u8], cur: &[u8], prev: &[u8], bpp: usize) -> u8 {
+    let n = cur.len();
+    // [Sub, Up, Avg, Paeth]. The first pixel has no left neighbour (`a` = `c` = 0).
+    let mut sum = [0u32; 4];
+    for (&x, &b) in cur[..bpp].iter().zip(&prev[..bpp]) {
+        sum[0] += u32::from(cost(x));
+        sum[1] += u32::from(cost(x.wrapping_sub(b)));
+        sum[2] += u32::from(cost(x.wrapping_sub(b / 2)));
+        sum[3] += u32::from(cost(x.wrapping_sub(b)));
+    }
+    // Lane sums in u16, added up every 256 steps (256 * 128 fits).
+    let mut acc = [[0u16; LANES]; 4];
+    let mut i = bpp;
+    let mut steps = 0;
+    while i + LANES <= n {
+        let (x, a) = (lanes(cur, i), lanes(cur, i - bpp));
+        let (b, c) = (lanes(prev, i), lanes(prev, i - bpp));
+        for k in 0..LANES {
+            acc[0][k] += u16::from(cost(x[k].wrapping_sub(a[k])));
+            acc[1][k] += u16::from(cost(x[k].wrapping_sub(b[k])));
+            acc[2][k] += u16::from(cost(x[k].wrapping_sub(avg(a[k], b[k]))));
+            acc[3][k] += u16::from(cost(x[k].wrapping_sub(paeth(a[k], b[k], c[k]))));
+        }
+        i += LANES;
+        steps += 1;
+        if steps == 256 {
+            add_lanes(&mut sum, &mut acc);
+            steps = 0;
         }
     }
-    let mut wr = enc.write_header().map_err(|_| EncodeError::Png)?;
-    wr.write_image_data(&data).map_err(|_| EncodeError::Png)?;
-    wr.finish().map_err(|_| EncodeError::Png)?;
-    Ok(out)
+    add_lanes(&mut sum, &mut acc);
+    for i in i..n {
+        let (x, a, b, c) = (cur[i], cur[i - bpp], prev[i], prev[i - bpp]);
+        sum[0] += u32::from(cost(x.wrapping_sub(a)));
+        sum[1] += u32::from(cost(x.wrapping_sub(b)));
+        sum[2] += u32::from(cost(x.wrapping_sub(avg(a, b))));
+        sum[3] += u32::from(cost(x.wrapping_sub(paeth(a, b, c))));
+    }
+    let mut ty = SUB;
+    for (k, &s) in sum.iter().enumerate() {
+        if s < sum[usize::from(ty - 1)] {
+            ty = k as u8 + 1;
+        }
+    }
+    apply_filter(ty, out, cur, prev, bpp);
+    ty
+}
+
+/// Adds the lane sums into `sum` and clears them.
+fn add_lanes(sum: &mut [u32; 4], acc: &mut [[u16; LANES]; 4]) {
+    for (s, a) in sum.iter_mut().zip(acc.iter_mut()) {
+        *s += a.iter().map(|&v| u32::from(v)).sum::<u32>();
+        *a = [0; LANES];
+    }
+}
+
+/// Writes `cur` filtered with type `ty` into `out`.
+fn apply_filter(ty: u8, out: &mut [u8], cur: &[u8], prev: &[u8], bpp: usize) {
+    let n = cur.len();
+    for i in 0..bpp {
+        out[i] = cur[i].wrapping_sub(predict(ty, 0, prev[i], 0));
+    }
+    let mut i = bpp;
+    // One loop per type, each a fixed-size inner loop.
+    macro_rules! each {
+        (|$x:ident, $a:ident, $b:ident, $c:ident| $e:expr) => {{
+            while i + LANES <= n {
+                let (x, a) = (lanes(cur, i), lanes(cur, i - bpp));
+                let (b, c) = (lanes(prev, i), lanes(prev, i - bpp));
+                let o: &mut [u8; LANES] = (&mut out[i..i + LANES]).try_into().expect("16 bytes");
+                for k in 0..LANES {
+                    let ($x, $a, $b, $c) = (x[k], a[k], b[k], c[k]);
+                    o[k] = $e;
+                }
+                i += LANES;
+            }
+            for i in i..n {
+                let ($x, $a, $b, $c) = (cur[i], cur[i - bpp], prev[i], prev[i - bpp]);
+                out[i] = $e;
+            }
+        }};
+    }
+    match ty {
+        SUB => each!(|x, a, _b, _c| x.wrapping_sub(a)),
+        UP => each!(|x, _a, b, _c| x.wrapping_sub(b)),
+        AVG => each!(|x, a, b, _c| x.wrapping_sub(avg(a, b))),
+        PAETH => each!(|x, a, b, c| x.wrapping_sub(paeth(a, b, c))),
+        _ => each!(|x, _a, _b, _c| x),
+    }
 }
 
 /// A premultiplied pixel as straight RGBA, with tiny-skia's demultiply (as resvg writes PNGs).
@@ -659,6 +837,175 @@ mod tests {
         for (w, h, alpha) in [(21845, 3, false), (22000, 2, false), (17000, 3, true)] {
             check_speed(w, h, alpha);
         }
+    }
+
+    /// Decodes a "small" PNG and checks it holds `rgba`'s pixels, as one IDAT of a zlib stream.
+    fn check_small(rgba: &[u8], w: usize, h: usize, alpha: bool) -> Vec<u8> {
+        let png = encode_png(rgba, w as u32, h as u32, alpha, EncodeMode::Small).unwrap();
+        let (ct, dw, dh, data) = decode(&png);
+        let want_ct = if alpha {
+            png::ColorType::Rgba
+        } else {
+            png::ColorType::Rgb
+        };
+        assert_eq!((ct, dw as usize, dh as usize), (want_ct, w, h), "{w}x{h}");
+        assert!(
+            data == expected(rgba, alpha),
+            "{w}x{h} alpha {alpha}: pixels"
+        );
+        let ch = chunks(&png);
+        let types: Vec<&[u8; 4]> = ch.iter().map(|c| &c.0).collect();
+        assert_eq!(types, [b"IHDR", b"IDAT", b"IEND"]);
+        png
+    }
+
+    #[test]
+    fn small_png_round_trips_small_and_odd_sizes() {
+        for alpha in [false, true] {
+            for (w, h) in [
+                (1, 1),
+                (1, 7),
+                (3, 1),
+                (7, 3),
+                (333, 5),
+                (1001, 70),
+                (8192, 2),
+            ] {
+                let rgba = pixels(w, h, alpha, (w * 17 + h) as u64);
+                check_small(&rgba, w, h, alpha);
+            }
+        }
+    }
+
+    /// An image with flat areas, gradients in both directions, repeats and noise, so every
+    /// filter type and both block kinds are used.
+    fn mixed(w: usize, h: usize, alpha: bool) -> Vec<u8> {
+        let noise = random_bytes(w * h * 4, 77);
+        let mut px = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let n = &noise[i..i + 4];
+                let p: [u8; 4] = match (x * 5 / w, y * 3 / h) {
+                    (0, _) => [40, 90, 200, 255],
+                    (1, _) => [(x * 3) as u8, (y * 2) as u8, (x + y) as u8, 255],
+                    (2, 0) => [n[0], n[1], n[2], n[3]],
+                    (2, _) => [(y * 7) as u8, 30, (y * 3) as u8, 255],
+                    (3, _) => [((x / 4 + y / 4) % 2 * 200) as u8, 60, 60, 255],
+                    _ => [n[0] / 8 + 100, n[1] / 8 + 50, n[2] / 8, (x % 256) as u8],
+                };
+                let a = if alpha { p[3] } else { 255 };
+                px[i..i + 4].copy_from_slice(&[p[0].min(a), p[1].min(a), p[2].min(a), a]);
+            }
+        }
+        px
+    }
+
+    #[test]
+    fn small_png_round_trips_mixed_content_at_1080p() {
+        for alpha in [false, true] {
+            let rgba = mixed(1920, 1080, alpha);
+            let png = check_small(&rgba, 1920, 1080, alpha);
+            let speed = speed_png(&rgba, 1920, 1080, alpha);
+            assert!(
+                png.len() < speed.len() / 2,
+                "{} vs {}",
+                png.len(),
+                speed.len()
+            );
+        }
+    }
+
+    #[test]
+    fn small_png_of_noise_is_no_larger_than_stored() {
+        for alpha in [false, true] {
+            let rgba = pixels(640, 360, alpha, 4);
+            let png = check_small(&rgba, 640, 360, alpha);
+            let speed = speed_png(&rgba, 640, 360, alpha);
+            // Stored blocks, 5 bytes each per at most 65535 bytes, more of them than "speed"
+            // has because blocks need not end on a row.
+            assert!(
+                png.len() <= speed.len() + 5 * 20,
+                "{} vs {}",
+                png.len(),
+                speed.len()
+            );
+        }
+    }
+
+    /// PNG's unfiltering (PNG 9.2), byte by byte from the specification's definitions.
+    fn unfilter_ref(ty: u8, f: &[u8], prev: &[u8], bpp: usize) -> Vec<u8> {
+        let mut out = vec![0u8; f.len()];
+        for i in 0..f.len() {
+            let a = if i >= bpp { i32::from(out[i - bpp]) } else { 0 };
+            let b = i32::from(prev[i]);
+            let c = if i >= bpp {
+                i32::from(prev[i - bpp])
+            } else {
+                0
+            };
+            let p = match ty {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => (a + b) / 2,
+                _ => {
+                    let q = a + b - c;
+                    let (pa, pb, pc) = ((q - a).abs(), (q - b).abs(), (q - c).abs());
+                    if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    }
+                }
+            };
+            out[i] = (i32::from(f[i]) + p) as u8;
+        }
+        out
+    }
+
+    #[test]
+    fn every_filter_type_inverts() {
+        for bpp in [3, 4] {
+            for n in [1, 2, 37] {
+                for seed in 0..20 {
+                    let mut cur = random_bytes(n * bpp, seed * 2 + 1);
+                    let prev = random_bytes(n * bpp, seed * 2 + 2);
+                    if seed % 4 == 1 {
+                        // Small differences, where Paeth's three cases all occur.
+                        for (x, &p) in cur.iter_mut().zip(&prev) {
+                            *x = p.wrapping_add(*x % 5);
+                        }
+                    }
+                    for ty in 0..=4u8 {
+                        let mut f = vec![0u8; n * bpp];
+                        apply_filter(ty, &mut f, &cur, &prev, bpp);
+                        assert_eq!(unfilter_ref(ty, &f, &prev, bpp), cur, "type {ty} bpp {bpp}");
+                    }
+                    // The chosen type's output is that type's.
+                    let mut f = vec![0u8; n * bpp];
+                    let ty = filter_row(&mut f, &cur, &prev, bpp);
+                    assert_eq!(unfilter_ref(ty, &f, &prev, bpp), cur);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_png_filter_choice_follows_the_content() {
+        let rgba = mixed(1920, 1080, false);
+        let raw = filtered(&rgba, 1920, 1080, false);
+        let row = 1 + 1920 * 3;
+        let mut seen = [0usize; 5];
+        for r in raw.chunks_exact(row) {
+            seen[usize::from(r[0])] += 1;
+        }
+        // Rows of different content pick different types (Average wins none here; every type
+        // is checked to invert in `every_filter_type_inverts`).
+        assert_eq!(seen[0], 0, "{seen:?}");
+        assert!(seen.iter().filter(|&&n| n > 0).count() >= 3, "{seen:?}");
     }
 
     #[test]

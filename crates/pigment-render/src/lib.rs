@@ -10,6 +10,7 @@ pub mod builder;
 pub mod cmd;
 #[doc(hidden)]
 pub mod coarse;
+mod deflate;
 mod draw;
 mod effects;
 pub mod encode;
