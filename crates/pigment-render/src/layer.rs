@@ -141,33 +141,110 @@ pub(crate) fn effects(
 
 /// Multiply `layer` by the luminance x alpha of `mask` (same size), as SVG's default
 /// `mask-type="luminance"` does: tiny-skia's (and resvg's) formula, Rec. 709 coefficients on the
-/// unpremultiplied sRGB values, `ceil(255 * (0.2126 r + 0.7152 g + 0.0722 b) * a)`.
+/// unpremultiplied sRGB values, `ceil(255 * (0.2126 r + 0.7152 g + 0.0722 b) * a)`, multiplied
+/// in as tiny-skia's `apply_mask` does ([`scale_by`]). A mask of another size changes nothing,
+/// as with `apply_mask`.
 pub(crate) fn mask(
     layer: &mut ts::Pixmap,
     mask: &ts::Pixmap,
     pool: &mut Pool,
 ) -> Result<(), Error> {
-    let mut lum = pool.bytes(mask.data().len() / 4)?;
-    for (p, m) in mask.pixels().iter().zip(lum.iter_mut()) {
-        let a = f32::from(p.alpha()) / 255.0;
-        let (mut r, mut g, mut b) = (
-            f32::from(p.red()) / 255.0,
-            f32::from(p.green()) / 255.0,
-            f32::from(p.blue()) / 255.0,
-        );
-        if p.alpha() != 0 {
-            r /= a;
-            g /= a;
-            b /= a;
-        }
-        let luma = r * 0.2126 + g * 0.7152 + b * 0.0722;
-        *m = ((luma * a) * 255.0).clamp(0.0, 255.0).ceil() as u8;
+    // The luminance used to be a buffer from the pool: still counted, so a render runs out of
+    // budget where it did.
+    if !pool.fits(mask.data().len() / 4) {
+        return Err(Error::Size);
     }
-    let size = ts::IntSize::from_wh(mask.width(), mask.height()).ok_or(Error::Size)?;
-    let m = ts::Mask::from_vec(lum, size).ok_or(Error::Size)?;
-    layer.apply_mask(&m);
-    pool.give(m.take());
+    if layer.width() != mask.width() || layer.height() != mask.height() {
+        return Ok(());
+    }
+    for (d, p) in layer
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(mask.pixels())
+    {
+        // A transparent pixel stays so, and a transparent mask pixel has no luminance.
+        if *d == [0; 4] {
+            continue;
+        }
+        if p.alpha() == 0 {
+            *d = [0; 4];
+            continue;
+        }
+        let a = f32::from(p.alpha()) / 255.0;
+        let (r, g, b) = (
+            f32::from(p.red()) / 255.0 / a,
+            f32::from(p.green()) / 255.0 / a,
+            f32::from(p.blue()) / 255.0 / a,
+        );
+        let luma = r * 0.2126 + g * 0.7152 + b * 0.0722;
+        scale_by(d, ((luma * a) * 255.0).clamp(0.0, 255.0).ceil() as u8);
+    }
     Ok(())
+}
+
+/// `p` times the coverage `m` as tiny-skia's 8-bit `apply_mask` multiplies (`DestinationIn`,
+/// lowp): `(c m + 255) >> 8` per channel (its `div255`, which is not a rounding). Leaves `p` as
+/// it is at 255 and clears it at 0.
+#[inline]
+fn scale_by(p: &mut [u8; 4], m: u8) {
+    let m = u16::from(m);
+    for c in p {
+        *c = ((u16::from(*c) * m + 255) >> 8) as u8;
+    }
+}
+
+/// The furthest from the target's origin [`draw_over`] places a pixmap. Within it tiny-skia's
+/// f32 sampling (pixel centre minus offset, truncated) is exact, so its pixel is the one at the
+/// whole-pixel offset.
+pub(crate) const OVER_LIMIT: i64 = 1 << 22;
+
+/// Draw `src` source-over onto `dst` with its top-left pixel at (`x`, `y`), times `opacity`,
+/// with the bytes tiny-skia gives both ways Pigment drew it: `draw_pixmap`, and a `Pattern` of
+/// the pixmap filling its rect with `fill_path` (the layer composite). At a whole-pixel
+/// translate tiny-skia samples the nearest pixel and blends in its high precision pipeline,
+/// which is `effects::blend_grain` (fixed point at opacity 1); the opacity is clamped to 0..1,
+/// and a NaN or an infinity is 0, as tiny-skia's `NormalizedF32::new_clamped` takes it.
+/// Returns false, drawing nothing, for an offset past [`OVER_LIMIT`]: the caller falls back to
+/// tiny-skia.
+#[must_use = "false means the caller must fall back to tiny-skia"]
+pub(crate) fn draw_over(
+    dst: &mut ts::PixmapMut,
+    src: ts::PixmapRef,
+    x: i64,
+    y: i64,
+    opacity: f32,
+) -> bool {
+    if x.abs() > OVER_LIMIT || y.abs() > OVER_LIMIT {
+        return false;
+    }
+    let opacity = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    // Source-over of nothing: every byte back as it was (`tests`).
+    if opacity == 0.0 {
+        return true;
+    }
+    let (dw, dh) = (i64::from(dst.width()), i64::from(dst.height()));
+    let (sw, sh) = (i64::from(src.width()), i64::from(src.height()));
+    let (x0, x1) = (x.max(0), (x + sw).min(dw));
+    let (y0, y1) = (y.max(0), (y + sh).min(dh));
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+    let (dstride, sstride) = (dw as usize * 4, sw as usize * 4);
+    let (dx0, dx1) = (x0 as usize * 4, x1 as usize * 4);
+    let (sx0, sx1) = ((x0 - x) as usize * 4, (x1 - x) as usize * 4);
+    let (from, to) = (src.data(), dst.data_mut());
+    for row in y0..y1 {
+        let d = row as usize * dstride;
+        let s = (row - y) as usize * sstride;
+        crate::effects::blend_grain(&mut to[d + dx0..d + dx1], &from[s + sx0..s + sx1], opacity);
+    }
+    true
 }
 
 pub(crate) struct Tables {
@@ -348,4 +425,338 @@ fn blur_iir(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// tiny-skia's layer composite as `render::composite` drew it before round 15: a pattern of
+    /// `src` (Bilinear, Pad, `opacity`) at the whole-pixel offset, filling its rect.
+    fn ts_composite(dst: &mut ts::Pixmap, src: &ts::Pixmap, x: i64, y: i64, opacity: f32) {
+        let (dx, dy) = (x as f32, y as f32);
+        let Some(rect) = ts::Rect::from_xywh(dx, dy, src.width() as f32, src.height() as f32)
+        else {
+            return;
+        };
+        let paint = ts::Paint {
+            shader: ts::Pattern::new(
+                src.as_ref(),
+                ts::SpreadMode::Pad,
+                ts::FilterQuality::Bilinear,
+                opacity,
+                ts::Transform::from_translate(dx, dy),
+            ),
+            anti_alias: true,
+            ..ts::Paint::default()
+        };
+        dst.fill_path(
+            &ts::PathBuilder::from_rect(rect),
+            &paint,
+            ts::FillRule::Winding,
+            ts::Transform::identity(),
+            None,
+        );
+    }
+
+    /// tiny-skia's `draw_pixmap`, as the external images and Exact's noise merge drew.
+    fn ts_draw_pixmap(dst: &mut ts::Pixmap, src: &ts::Pixmap, x: i64, y: i64, opacity: f32) {
+        dst.draw_pixmap(
+            x as i32,
+            y as i32,
+            src.as_ref(),
+            &ts::PixmapPaint {
+                opacity,
+                ..ts::PixmapPaint::default()
+            },
+            ts::Transform::identity(),
+            None,
+        );
+    }
+
+    /// The luminance mask as drawn before round 15: the luminance into a `ts::Mask`, then
+    /// tiny-skia's `apply_mask`.
+    fn ts_mask(layer: &mut ts::Pixmap, mask: &ts::Pixmap) {
+        let lum: Vec<u8> = mask
+            .pixels()
+            .iter()
+            .map(|p| {
+                let a = f32::from(p.alpha()) / 255.0;
+                let (mut r, mut g, mut b) = (
+                    f32::from(p.red()) / 255.0,
+                    f32::from(p.green()) / 255.0,
+                    f32::from(p.blue()) / 255.0,
+                );
+                if p.alpha() != 0 {
+                    r /= a;
+                    g /= a;
+                    b /= a;
+                }
+                let luma = r * 0.2126 + g * 0.7152 + b * 0.0722;
+                ((luma * a) * 255.0).clamp(0.0, 255.0).ceil() as u8
+            })
+            .collect();
+        let size = ts::IntSize::from_wh(mask.width(), mask.height()).unwrap();
+        layer.apply_mask(&ts::Mask::from_vec(lum, size).unwrap());
+    }
+
+    struct Xs(u32);
+
+    impl Xs {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0
+        }
+
+        fn below(&mut self, n: u32) -> u32 {
+            self.next() % n
+        }
+
+        /// A premultiplied pixel: transparent, opaque or translucent, and now and then a colour
+        /// byte above alpha (which tiny-skia takes as it is).
+        fn pixel(&mut self) -> [u8; 4] {
+            let a = match self.below(5) {
+                0 => 0,
+                1 => 255,
+                _ => self.below(256) as u8,
+            };
+            let top = if self.below(16) == 0 {
+                255
+            } else {
+                u32::from(a)
+            };
+            let mut c = || (self.next() % (top + 1)) as u8;
+            [c(), c(), c(), a]
+        }
+
+        fn pixmap(&mut self, w: u32, h: u32) -> ts::Pixmap {
+            let mut pm = ts::Pixmap::new(w, h).unwrap();
+            for p in pm.data_mut().as_chunks_mut::<4>().0 {
+                *p = self.pixel();
+            }
+            pm
+        }
+    }
+
+    /// Opacities as the callers can pass them, the ends and past them included (tiny-skia
+    /// clamps to 0..1 and takes a NaN or an infinity as 0).
+    const OPACITIES: [f32; 14] = [
+        1.0,
+        0.0,
+        -0.0,
+        0.5,
+        0.25,
+        1.0 / 3.0,
+        0.999,
+        0.001,
+        0.7,
+        1.5,
+        -0.3,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+
+    /// The mask multiply is tiny-skia's lowp `apply_mask` for every layer byte and coverage.
+    #[test]
+    fn scale_by_matches_apply_mask_for_every_byte() {
+        let mut layer = ts::Pixmap::new(256, 256).unwrap();
+        let mut cov = Vec::with_capacity(256 * 256);
+        for (i, p) in layer
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let (c, m) = ((i % 256) as u8, (i / 256) as u8);
+            *p = [c, 255 - c, c / 2, c];
+            cov.push(m);
+        }
+        let mut want = layer.clone();
+        want.apply_mask(
+            &ts::Mask::from_vec(cov.clone(), ts::IntSize::from_wh(256, 256).unwrap()).unwrap(),
+        );
+        for (p, &m) in layer.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(&cov) {
+            scale_by(p, m);
+        }
+        assert!(layer.data() == want.data());
+    }
+
+    /// [`mask`] gives tiny-skia's bytes on random layers and masks, sizes 1 to 40 a side.
+    #[test]
+    fn mask_matches_tiny_skia() {
+        let mut r = Xs(0x5eed_0001);
+        let mut pool = Pool::default();
+        for case in 0..400 {
+            let (w, h) = (r.below(40) + 1, r.below(40) + 1);
+            let mut layer = r.pixmap(w, h);
+            let mut m = r.pixmap(w, h);
+            if case % 7 == 0 {
+                // Opaque white and fully transparent mask pixels, often.
+                for p in m.data_mut().as_chunks_mut::<4>().0 {
+                    if r.below(2) == 0 {
+                        *p = [255; 4];
+                    } else if r.below(2) == 0 {
+                        *p = [0; 4];
+                    }
+                }
+            }
+            let mut want = layer.clone();
+            ts_mask(&mut want, &m);
+            mask(&mut layer, &m, &mut pool).unwrap();
+            assert!(layer.data() == want.data(), "case {case}");
+            assert_eq!(pool.live, 0);
+        }
+    }
+
+    /// A mask of another size leaves the layer as it is, as `apply_mask` does.
+    #[test]
+    fn mask_of_another_size_does_nothing() {
+        let mut r = Xs(9);
+        let mut layer = r.pixmap(5, 4);
+        let m = r.pixmap(4, 5);
+        let want = layer.clone();
+        mask(&mut layer, &m, &mut Pool::default()).unwrap();
+        assert!(layer.data() == want.data());
+    }
+
+    /// Every destination byte, source byte and source alpha (2^24, as
+    /// `effects::tests::fixed_point_grain_matches_f32_for_every_input`), at each opacity:
+    /// [`draw_over`] against tiny-skia's composite, and at opacity 1 against `draw_pixmap`.
+    #[test]
+    fn draw_over_matches_tiny_skia_for_every_byte() {
+        let mut src = ts::Pixmap::new(256, 256).unwrap();
+        for (i, p) in src.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (s, d) = ((i / 256) as u8, (i % 256) as u8);
+            *p = [s, 255 - s, d, 0];
+        }
+        let mut dst = ts::Pixmap::new(256, 256).unwrap();
+        for (i, p) in dst.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *p = [(i % 256) as u8; 4];
+        }
+        for opacity in [1.0, 0.0, 0.5, 0.25, 1.0 / 3.0, 0.999, 0.001] {
+            for sa in 0..=255u8 {
+                for p in src.data_mut().as_chunks_mut::<4>().0 {
+                    p[3] = sa;
+                }
+                let mut want = dst.clone();
+                ts_composite(&mut want, &src, 0, 0, opacity);
+                let mut got = dst.clone();
+                assert!(draw_over(&mut got.as_mut(), src.as_ref(), 0, 0, opacity));
+                assert!(got.data() == want.data(), "opacity {opacity}, alpha {sa}");
+                if opacity == 1.0 {
+                    let mut want = dst.clone();
+                    ts_draw_pixmap(&mut want, &src, 0, 0, 1.0);
+                    assert!(got.data() == want.data(), "draw_pixmap, alpha {sa}");
+                }
+            }
+        }
+    }
+
+    /// Random layers on random targets at random whole-pixel offsets (inside, across every
+    /// edge, outside), at every opacity in [`OPACITIES`] and random ones: [`draw_over`] draws
+    /// tiny-skia's composite and `draw_pixmap` bytes.
+    #[test]
+    fn draw_over_matches_tiny_skia_on_random_placements() {
+        let mut r = Xs(0x5eed_0002);
+        for case in 0..3000 {
+            let (dw, dh) = (r.below(70) + 1, r.below(70) + 1);
+            let (sw, sh) = (r.below(90) + 1, r.below(90) + 1);
+            let x = i64::from(r.below(dw + sw + 20)) - i64::from(sw) - 10;
+            let y = i64::from(r.below(dh + sh + 20)) - i64::from(sh) - 10;
+            let opacity = if case % 3 == 0 {
+                r.below(1001) as f32 / 1000.0
+            } else {
+                OPACITIES[case % OPACITIES.len()]
+            };
+            let dst = r.pixmap(dw, dh);
+            let src = r.pixmap(sw, sh);
+            let mut got = dst.clone();
+            assert!(draw_over(&mut got.as_mut(), src.as_ref(), x, y, opacity));
+            let mut want = dst.clone();
+            ts_composite(&mut want, &src, x, y, opacity);
+            assert!(got.data() == want.data(), "composite case {case}");
+            let mut want = dst.clone();
+            ts_draw_pixmap(&mut want, &src, x, y, opacity);
+            assert!(got.data() == want.data(), "draw_pixmap case {case}");
+        }
+    }
+
+    /// Targets past tiny-skia's 8191-pixel tile (it draws them tile by tile), with the layer
+    /// across the tile seam, and offsets up to the limit [`draw_over`] takes.
+    #[test]
+    fn draw_over_matches_tiny_skia_on_tiled_and_far_targets() {
+        let mut r = Xs(0x5eed_0003);
+        for (case, (dw, dh)) in [(8200, 3), (3, 8200), (8193, 2), (8191, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            for k in 0..6 {
+                let (sw, sh) = (r.below(60) + 1, r.below(60) + 1);
+                let x = if dw > 8000 {
+                    8191 - i64::from(r.below(sw + 4)) + 2
+                } else {
+                    k as i64 - 2
+                };
+                let y = if dh > 8000 {
+                    8191 - i64::from(r.below(sh + 4)) + 2
+                } else {
+                    k as i64 - 2
+                };
+                let opacity = OPACITIES[(case * 6 + k as usize) % OPACITIES.len()];
+                let dst = r.pixmap(dw, dh);
+                let src = r.pixmap(sw, sh);
+                let mut got = dst.clone();
+                assert!(draw_over(&mut got.as_mut(), src.as_ref(), x, y, opacity));
+                let mut want = dst.clone();
+                ts_composite(&mut want, &src, x, y, opacity);
+                assert!(got.data() == want.data(), "composite {dw}x{dh} at {x},{y}");
+                let mut want = dst.clone();
+                ts_draw_pixmap(&mut want, &src, x, y, opacity);
+                assert!(
+                    got.data() == want.data(),
+                    "draw_pixmap {dw}x{dh} at {x},{y}"
+                );
+            }
+        }
+        // Far offsets: a wide layer reaching back onto the target from far left and above, up
+        // to the limit; past it, nothing is drawn and the caller falls back to tiny-skia.
+        for far in [OVER_LIMIT - 40, OVER_LIMIT] {
+            let dst = r.pixmap(16, 16);
+            let src = r.pixmap(4, 4);
+            for (x, y) in [(-far, 3), (3, -far), (far, 2), (2, far)] {
+                let mut got = dst.clone();
+                assert!(draw_over(&mut got.as_mut(), src.as_ref(), x, y, 0.5));
+                let mut want = dst.clone();
+                ts_composite(&mut want, &src, x, y, 0.5);
+                assert!(got.data() == want.data(), "composite at {x},{y}");
+            }
+        }
+        let wide = r.pixmap(4100, 1);
+        let dst = r.pixmap(8, 2);
+        let mut got = dst.clone();
+        assert!(draw_over(&mut got.as_mut(), wide.as_ref(), -4096, 0, 0.75));
+        let mut want = dst.clone();
+        ts_composite(&mut want, &wide, -4096, 0, 0.75);
+        assert!(got.data() == want.data(), "wide layer from the left");
+        let mut got = dst.clone();
+        assert!(!draw_over(
+            &mut got.as_mut(),
+            wide.as_ref(),
+            -OVER_LIMIT - 1,
+            0,
+            1.0
+        ));
+        assert!(!draw_over(
+            &mut got.as_mut(),
+            wide.as_ref(),
+            0,
+            OVER_LIMIT + 1,
+            1.0
+        ));
+        assert!(got.data() == dst.data());
+    }
 }

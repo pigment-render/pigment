@@ -758,14 +758,20 @@ pub(crate) fn content_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Opti
 }
 
 /// Draw `layer` (placed at `b`) onto `tgt` with `opacity`, the way resvg composites a group layer:
-/// a pattern of the layer filling its box. On a cell grid, `b` is whole cells of it.
+/// a pattern of the layer filling its box. On a cell grid, `b` is whole cells of it. Pigment's
+/// own blend with tiny-skia's bytes ([`layer::draw_over`]); tiny-skia's pattern fill past its
+/// offset limit.
 pub(crate) fn composite(tgt: &mut Target, layer: &ts::Pixmap, b: Bounds, opacity: f32) {
     let _p = profile::span(Stage::Composite);
     let s = i64::from(tgt.scale);
     let (dx, dy) = (
-        ((b.x0 - i64::from(tgt.ox)) / s) as f32,
-        ((b.y0 - i64::from(tgt.oy)) / s) as f32,
+        (b.x0 - i64::from(tgt.ox)) / s,
+        (b.y0 - i64::from(tgt.oy)) / s,
     );
+    if layer::draw_over(&mut tgt.pm, layer.as_ref(), dx, dy, opacity) {
+        return;
+    }
+    let (dx, dy) = (dx as f32, dy as f32);
     let Some(rect) = ts::Rect::from_xywh(dx, dy, layer.width() as f32, layer.height() as f32)
     else {
         return;
@@ -822,14 +828,18 @@ fn composite_external(
     }
     let src = fixed.as_deref().unwrap_or(rgba);
     if let Some(img) = ts::PixmapRef::from_bytes(src, w, h) {
-        tgt.pm.draw_pixmap(
-            bounds.x as i32 - tgt.ox,
-            bounds.y as i32 - tgt.oy,
-            img,
-            &ts::PixmapPaint::default(),
-            ts::Transform::identity(),
-            None,
-        );
+        // tiny-skia's `draw_pixmap` bytes, drawn by Pigment within its offset limit.
+        let (x, y) = (bounds.x as i32 - tgt.ox, bounds.y as i32 - tgt.oy);
+        if !layer::draw_over(&mut tgt.pm, img, x.into(), y.into(), 1.0) {
+            tgt.pm.draw_pixmap(
+                x,
+                y,
+                img,
+                &ts::PixmapPaint::default(),
+                ts::Transform::identity(),
+                None,
+            );
+        }
     }
     if let Some(v) = fixed {
         pool.give(v);
