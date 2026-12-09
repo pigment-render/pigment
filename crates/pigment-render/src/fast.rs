@@ -1450,7 +1450,6 @@ struct Edge {
 /// are written too (from the layers' extended edges), so the final upsampling near the box edge
 /// does not lean on cells the layer never reached (see `crate::coarse`). In Turbo (`turbo`), a
 /// layer not on the target's columns is upsampled along x first ([`XRows`]).
-#[allow(clippy::too_many_arguments)]
 fn merge_onto(
     tgt: &mut Target,
     layers: &[Layer],
@@ -1787,7 +1786,9 @@ fn upsample_x(
 /// row is upsampled along x once, into slot `j % 4` of a ring (a target row's taps read four
 /// consecutive grid rows), and a target row is the sum along y of its rows' upsampled values,
 /// four pixels at a time. Fast upsamples along y first, per target row, then along x; the two
-/// orders differ only in f32 rounding (`tests::xrows_match_the_y_first_upsample`), but the x
+/// orders differ in f32 rounding, plus near-zero Catmull-Rom ringing (about a level at most)
+/// on the pixels where Fast's span clips and XRows' wider span does not
+/// (`tests::xrows_match_the_y_first_upsample`), but the x
 /// pass then runs once per grid row instead of once per target row (a step 6 layer on 2 pixel
 /// cells: a third as often). The nebula's composite at 1080p: -0.3 ms with Fast's steps, -0.5
 /// with Turbo's step 3 filaments (Task 11 round 14).
