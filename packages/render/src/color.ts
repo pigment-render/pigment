@@ -13,8 +13,8 @@ const parsed = new Map<string, readonly [number, number, number]>();
 /** The most colours `parsed` keeps: past it, it starts over. */
 const PARSED_MAX = 256;
 
-/** "#rgb" / "#rrggbb" to straight RGBA channels 0..1 (channel / 255), alpha `alpha`. */
-export function parseColor(c: string, alpha: number): [number, number, number, number] {
+/** "#rgb" / "#rrggbb" to its channels 0..1 (channel / 255), shared: do not change it. Throws for any other string. */
+export function parseRgb(c: string): readonly [number, number, number] {
   let rgb = parsed.get(c);
   if (rgb === undefined) {
     // Only a valid colour gets in.
@@ -24,5 +24,11 @@ export function parseColor(c: string, alpha: number): [number, number, number, n
     if (parsed.size >= PARSED_MAX) parsed.clear();
     parsed.set(c, rgb);
   }
+  return rgb;
+}
+
+/** "#rgb" / "#rrggbb" to straight RGBA channels 0..1 (channel / 255), alpha `alpha`. */
+export function parseColor(c: string, alpha: number): [number, number, number, number] {
+  const rgb = parseRgb(c);
   return [rgb[0], rgb[1], rgb[2], alpha];
 }
