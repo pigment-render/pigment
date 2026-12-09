@@ -466,12 +466,18 @@ type Externals = Vec<((u32, u32, u32, u32), Vec<u8>)>;
 
 /// A random scene: its buffer and its externals' pixels.
 fn scene(seed: f64, wild: f64) -> (Vec<u8>, Externals) {
+    scene_sized(seed, wild, None)
+}
+
+/// [`scene`] on a canvas of `size` when given (the rest of the scene is the same).
+fn scene_sized(seed: f64, wild: f64, size: Option<(u32, u32)>) -> (Vec<u8>, Externals) {
     let mut g = Gen {
         rng: Rng::new(seed),
         wild,
         externals: true,
     };
     let (w, h) = (1 + g.int(48) as u32, 1 + g.int(40) as u32);
+    let (w, h) = size.unwrap_or((w, h));
     let (vx, vy) = if g.chance(0.2) {
         (g.coord(), g.coord())
     } else {
@@ -491,8 +497,15 @@ fn scene(seed: f64, wild: f64) -> (Vec<u8>, Externals) {
     (b.finish(), pixels)
 }
 
+/// Renders made and how many returned `Ok`.
+#[derive(Default)]
+struct Tally {
+    renders: u32,
+    ok: u32,
+}
+
 /// Render `cmds` in every quality; the panic message of the first that panics.
-fn try_render(cmds: &[u8], ext: &Externals) -> Option<String> {
+fn try_render(cmds: &[u8], ext: &Externals, tally: &mut Tally) -> Option<String> {
     let externals: Vec<External> = ext
         .iter()
         .map(|(b, px)| External {
@@ -506,6 +519,8 @@ fn try_render(cmds: &[u8], ext: &Externals) -> Option<String> {
         if std::env::var_os("R_FUZZ_TRACE").is_some() && t.elapsed().as_millis() > 300 {
             eprintln!("slow {q:?}: {:?}", t.elapsed());
         }
+        tally.renders += 1;
+        tally.ok += u32::from(matches!(r, Ok(Ok(_))));
         if let Err(e) = r {
             let msg = e
                 .downcast_ref::<String>()
@@ -535,18 +550,29 @@ fn mutations(seed: f64, cmds: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn run(cases: u32, base_seed: f64, wild: f64, mutate: bool) -> Vec<String> {
+fn run(cases: u32, base_seed: f64, wild: f64, mutate: bool, tally: &mut Tally) -> Vec<String> {
+    run_sized(cases, base_seed, wild, mutate, None, tally)
+}
+
+fn run_sized(
+    cases: u32,
+    base_seed: f64,
+    wild: f64,
+    mutate: bool,
+    size: Option<(u32, u32)>,
+    tally: &mut Tally,
+) -> Vec<String> {
     let mut found = Vec::new();
     for i in 0..cases {
         let seed = base_seed + f64::from(i);
-        let (cmds, ext) = scene(seed, wild);
+        let (cmds, ext) = scene_sized(seed, wild, size);
         if std::env::var_os("R_FUZZ_TRACE").is_some() {
             eprintln!("seed {seed}");
         }
         if let Err(e) = decode(&cmds) {
             panic!("seed {seed}: the generator wrote a bad buffer: {e}");
         }
-        if let Some(m) = try_render(&cmds, &ext) {
+        if let Some(m) = try_render(&cmds, &ext, tally) {
             found.push(format!("seed {seed}: {m}"));
         }
         if mutate {
@@ -555,7 +581,7 @@ fn run(cases: u32, base_seed: f64, wild: f64, mutate: bool) -> Vec<String> {
                     eprintln!("seed {seed} mutation {k}");
                 }
                 if decode(c).is_ok()
-                    && let Some(m) = try_render(c, &ext)
+                    && let Some(m) = try_render(c, &ext, tally)
                 {
                     found.push(format!("seed {seed} mutation {k}: {m}"));
                 }
@@ -574,16 +600,47 @@ fn quiet_panics() {
     }));
 }
 
-/// The bounded run the suite keeps: 200 scenes with four changed copies each, and 200 wilder
-/// ones, each in three qualities (3,000 renders).
+/// The bounded run the suite keeps, each scene in three qualities: 200 scenes with four changed
+/// copies each, 200 wilder ones, and 60 on fixed canvases (300 x 40 with changed copies, and
+/// 8192 x 3, which tiny-skia draws in tiles). At least 90% of the renders must return `Ok`.
 #[test]
 fn no_buffer_panics() {
     quiet_panics();
-    // About 11 s in release. Seeds 1 to 999 hold strokes under scales of 1e15 and more, which
+    // About 17 s in release. Seeds 1 to 999 hold strokes under scales of 1e15 and more, which
     // tiny-skia's stroker takes seconds over (resvg too); the long run covers them.
-    let mut found = run(200, 1000.0, 0.25, true);
-    found.extend(run(200, 101_000.0, 0.6, false));
+    let mut tally = Tally::default();
+    let mut found = run(200, 1000.0, 0.25, true, &mut tally);
+    found.extend(run(200, 101_000.0, 0.6, false, &mut tally));
+    // Fixed canvas sizes: wider than the 127 columns a saturated box can end at, and wider than
+    // tiny-skia's 8191-pixel tiles.
+    let mut sized = Tally::default();
+    found.extend(run_sized(
+        40,
+        201_000.0,
+        0.4,
+        true,
+        Some((300, 40)),
+        &mut sized,
+    ));
+    found.extend(run_sized(
+        20,
+        202_000.0,
+        0.4,
+        false,
+        Some((8192, 3)),
+        &mut sized,
+    ));
     let _ = std::panic::take_hook();
+    // Most renders must draw, so the generator keeps reaching the drawing code rather than the
+    // decoder's or the renderer's errors: at 63e29bc, 2,811 of 2,931 (96%) and 513 of 531 (97%).
+    for (name, t) in [("random sizes", &tally), ("fixed sizes", &sized)] {
+        assert!(
+            t.ok * 10 >= t.renders * 9,
+            "{name}: only {} of {} renders returned Ok",
+            t.ok,
+            t.renders
+        );
+    }
     assert!(
         found.is_empty(),
         "{} panics:\n{}",
@@ -601,8 +658,9 @@ fn no_buffer_panics_long() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(5000);
     quiet_panics();
-    let mut found = run(cases, 1_000_000.0, 0.3, true);
-    found.extend(run(cases, 2_000_000.0, 0.7, false));
+    let mut tally = Tally::default();
+    let mut found = run(cases, 1_000_000.0, 0.3, true, &mut tally);
+    found.extend(run(cases, 2_000_000.0, 0.7, false, &mut tally));
     let _ = std::panic::take_hook();
     assert!(
         found.is_empty(),
