@@ -2902,4 +2902,116 @@ mod cull_tests {
             assert!(!reach(path, &style(limit), &id, 40, 30).outside);
         }
     }
+
+    /// Strokes with gradient paints (linear and two-point conical, every spread, with and
+    /// without a gradient transform) give tiny-skia's `stroke_path` bytes, with culling on and
+    /// off: the outline reaches the own gradient fill as any other path does.
+    #[test]
+    fn gradient_strokes_match_tiny_skia() {
+        use crate::cmd::{Spread, Stop};
+        let mut rng = Rng::new(31.0);
+        let (w, h) = (90u32, 70u32);
+        let mut drawn = 0;
+        for i in 0..600 {
+            let Some(path) = random_path(&mut rng) else {
+                continue;
+            };
+            let r = |rng: &mut Rng, a: f64, b: f64| rng.range(a, b) as f32;
+            let s = r(&mut rng, 0.2, 1.0) * if i % 7 == 0 { 40.0 } else { 1.0 };
+            let base = ts::Transform::from_row(
+                s,
+                r(&mut rng, -0.2, 0.2) * s,
+                r(&mut rng, -0.2, 0.2) * s,
+                s,
+                r(&mut rng, -20.0, 40.0),
+                r(&mut rng, -20.0, 40.0),
+            );
+            let stops = (0..2 + i % 3)
+                .map(|k| Stop {
+                    offset: k as f32 / (1 + i % 3) as f32,
+                    color: [
+                        rng.next() as f32,
+                        rng.next() as f32,
+                        0.5,
+                        r(&mut rng, 0.3, 1.0),
+                    ],
+                })
+                .collect();
+            let spread = [Spread::Pad, Spread::Reflect, Spread::Repeat][i % 3];
+            let transform = (i % 4 == 0).then_some([1.2, 0.1, -0.3, 0.9, 5.0, -3.0]);
+            let paint = if i % 2 == 0 {
+                Paint::Linear {
+                    x1: r(&mut rng, -50.0, 150.0),
+                    y1: r(&mut rng, -50.0, 150.0),
+                    x2: r(&mut rng, -50.0, 150.0),
+                    y2: r(&mut rng, -50.0, 150.0),
+                    spread,
+                    transform,
+                    stops,
+                }
+            } else {
+                Paint::Radial {
+                    cx: r(&mut rng, 0.0, 90.0),
+                    cy: r(&mut rng, 0.0, 70.0),
+                    r: r(&mut rng, 5.0, 80.0),
+                    fx: r(&mut rng, 0.0, 90.0),
+                    fy: r(&mut rng, 0.0, 70.0),
+                    spread,
+                    transform,
+                    stops,
+                }
+            };
+            let style = StrokeStyle {
+                width: r(&mut rng, 1.5, 30.0),
+                dash_offset: r(&mut rng, 0.0, 5.0),
+                dash: if i % 5 == 0 {
+                    vec![r(&mut rng, 2.0, 15.0), r(&mut rng, 2.0, 15.0)]
+                } else {
+                    Vec::new()
+                },
+                cap: [LineCap::Butt, LineCap::Round, LineCap::Square][i % 3],
+                join: [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel][(i / 3) % 3],
+            };
+            let shape = shape(&path);
+            let mut bg = ts::Pixmap::new(w, h).unwrap();
+            bg.fill(ts::Color::from_rgba8(30, 40, 50, 200));
+            let mut want = bg.clone();
+            let stroke = ts::Stroke {
+                width: style.width,
+                miter_limit: 4.0,
+                line_cap: [ts::LineCap::Butt, ts::LineCap::Round, ts::LineCap::Square][i % 3],
+                line_join: [
+                    ts::LineJoin::Miter,
+                    ts::LineJoin::Round,
+                    ts::LineJoin::Bevel,
+                ][(i / 3) % 3],
+                dash: ts::StrokeDash::new(style.dash.clone(), style.dash_offset),
+            };
+            if let (Some(p), Some(tp)) = (
+                crate::draw::path(&shape),
+                crate::draw::ts_paint(&paint, 1.0),
+            ) {
+                want.stroke_path(&p, &tp, &stroke, base, None);
+            }
+            for cull in [true, false] {
+                let mut got = bg.clone();
+                CULL.set(cull);
+                crate::draw::stroke(
+                    &mut got.as_mut(),
+                    &shape,
+                    &paint,
+                    &style,
+                    &DrawOpts::default(),
+                    base,
+                );
+                CULL.set(true);
+                assert!(
+                    got.data() == want.data(),
+                    "case {i} cull {cull}: {path:?} {paint:?}"
+                );
+            }
+            drawn += u32::from(want.data() != bg.data());
+        }
+        assert!(drawn > 150, "{drawn}");
+    }
 }
