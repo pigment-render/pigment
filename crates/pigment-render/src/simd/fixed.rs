@@ -49,6 +49,86 @@ impl Pack {
     }
 }
 
+/// One cell of Turbo's final pass (`coarse::Upsampler`): premultiplied RGBA in [`Q`]ths of an
+/// 8-bit level, as 16-bit integers. The sharpened cells reach about -145 to 400 levels (cells in
+/// 0..1, the sharpen's overshoot on both axes), so every sum the pass makes stays inside i16;
+/// the sums saturate all the same, for cells out of range.
+pub(crate) type Q4 = [i16; 4];
+
+/// The scale of [`Q4`]: 16 steps per 8-bit level.
+pub(crate) const Q: f32 = 16.0;
+
+/// Two cells (already scaled to [`Q`]ths of a level) as [`Q4`]s: rounded to nearest, ties to
+/// even, saturated to i16 (a NaN to 0).
+#[inline(always)]
+pub(crate) fn quant2(a: F4, b: F4) -> [Q4; 2] {
+    imp::quant2(a, b)
+}
+
+/// `out[k] = (x[k] + 3 y[k] + 2) >> 2` per channel, each add saturating: the cell rows `x`
+/// (weight 1/4) and `y` (weight 3/4) along y, rounded back to [`Q`]ths of a level.
+pub(crate) fn mix_rows(x: &[Q4], y: &[Q4], out: &mut [Q4]) {
+    let n = out.len().min(x.len()).min(y.len());
+    let done = imp::mix_bulk(&x[..n], &y[..n], &mut out[..n]);
+    for ((o, x), y) in out[done..n].iter_mut().zip(&x[done..n]).zip(&y[done..n]) {
+        *o = std::array::from_fn(|c| mix(x[c], y[c]));
+    }
+}
+
+/// One channel of [`mix_rows`].
+#[inline(always)]
+fn mix(x: i16, y: i16) -> i16 {
+    three(y).saturating_add(x).saturating_add(2) >> 2
+}
+
+/// `3 v`, as `(v + v) + v`, saturating.
+#[inline(always)]
+fn three(v: i16) -> i16 {
+    v.saturating_add(v).saturating_add(v)
+}
+
+/// One channel of a pixel from `s`, the sum of its two cells weighted 1 and 3 (16 per level of
+/// 16ths): `(s + 32) >> 6`, saturated to 0..255.
+#[inline(always)]
+fn level(s: i16) -> u8 {
+    (s.saturating_add(32) >> 6).clamp(0, 255) as u8
+}
+
+/// The pixels of one output row from the mixed cell row `v` ([`mix_rows`]): pixel `x` is `d =
+/// d0 + x` device pixels past the grid's origin, in cell `k = d / 2`, and reads `v[k - 1] / 4 +
+/// 3 v[k] / 4` when `d` is even, `3 v[k] / 4 + v[k + 1] / 4` when odd, each colour then taken
+/// down to at most its alpha (premultiplied output). `out` holds the row's pixels, and `v` every
+/// cell they read.
+pub(crate) fn upsample_row(v: &[Q4], d0: usize, out: &mut [u8]) {
+    let px = out.len() / 4;
+    assert!(
+        d0 >= 1 && (d0 + px).div_ceil(2) < v.len(),
+        "cells for the row"
+    );
+    let done = imp::up_bulk(v, d0, &mut out[..px * 4]);
+    for (i, o) in out[done * 4..px * 4]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let d = d0 + done + i;
+        let k = d >> 1;
+        let s: [i16; 4] = if d & 1 == 0 {
+            std::array::from_fn(|c| v[k - 1][c].saturating_add(three(v[k][c])))
+        } else {
+            std::array::from_fn(|c| three(v[k][c]).saturating_add(v[k + 1][c]))
+        };
+        let a = level(s[3]);
+        *o = [
+            level(s[0]).min(a),
+            level(s[1]).min(a),
+            level(s[2]).min(a),
+            a,
+        ];
+    }
+}
+
 /// `round(v / 255)` for `v` at most 255 * 255.
 #[inline(always)]
 fn div255(v: u16) -> u8 {
@@ -84,6 +164,11 @@ mod imp {
         i8x16(3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15)
     }
 
+    /// Pixels 0, 2, 1, 3 (four bytes each) back in order.
+    fn reorder() -> v128 {
+        i8x16(0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15)
+    }
+
     /// Per lane `u8(trunc_sat_u32(nearest(min(x, 255))))`: `min` keeps a NaN, which converts
     /// to 0, and the unsigned conversion takes everything below 0 (after rounding) to 0, so each
     /// lane is `pack4`'s byte (`nearest`, then the signed conversion and the two saturating
@@ -113,6 +198,103 @@ mod imp {
             );
         }
         o
+    }
+
+    /// [`super::quant2`]: `nearest`, the saturating signed conversion, then the saturating
+    /// narrow to i16.
+    #[inline(always)]
+    pub(super) fn quant2(a: F4, b: F4) -> [super::Q4; 2] {
+        let lanes = |x: F4| {
+            let a = x.to_array();
+            // SAFETY: `a` is 16 bytes; wasm loads need no alignment.
+            let x = unsafe { v128_load(a.as_ptr() as *const v128) };
+            i32x4_trunc_sat_f32x4(f32x4_nearest(x))
+        };
+        let mut o = [[0i16; 4]; 2];
+        // SAFETY: `o` is 16 bytes; wasm stores need no alignment.
+        unsafe {
+            v128_store(
+                o.as_mut_ptr() as *mut v128,
+                i16x8_narrow_i32x4(lanes(a), lanes(b)),
+            )
+        };
+        o
+    }
+
+    /// `3 v` per lane, as `(v + v) + v`, saturating.
+    #[inline(always)]
+    fn three(v: v128) -> v128 {
+        i16x8_add_sat(i16x8_add_sat(v, v), v)
+    }
+
+    /// [`super::mix_rows`], two cells at a time. Returns how many cells it did.
+    pub(super) fn mix_bulk(x: &[super::Q4], y: &[super::Q4], out: &mut [super::Q4]) -> usize {
+        let (o2, _) = out.as_chunks_mut::<2>();
+        let (x2, _) = x.as_chunks::<2>();
+        let (y2, _) = y.as_chunks::<2>();
+        let k2 = i16x8_splat(2);
+        for ((o, x), y) in o2.iter_mut().zip(x2).zip(y2) {
+            // SAFETY: each is two cells, 16 bytes; wasm loads and stores need no alignment.
+            unsafe {
+                let xv = v128_load(x.as_ptr() as *const v128);
+                let yv = v128_load(y.as_ptr() as *const v128);
+                let s = i16x8_add_sat(i16x8_add_sat(three(yv), xv), k2);
+                v128_store(o.as_mut_ptr() as *mut v128, i16x8_shr(s, 2));
+            }
+        }
+        o2.len().min(x2.len()).min(y2.len()) * 2
+    }
+
+    /// [`super::upsample_row`], four pixels at a time: the cells `L = [v[k - 1], v[k]]`, `M =
+    /// [v[k], v[k + 1]]` and `R = [v[k + 1], v[k + 2]]` give pixels 0 and 2 in one vector and 1
+    /// and 3 in another (`L + 3 M` and `3 M + R` when `d` is even, `3 M + R` and `M + 3 R` when
+    /// odd), which the narrow packs as pixels 0, 2, 1, 3 and one shuffle puts in order. Returns
+    /// how many pixels it did. The caller has checked that `v` holds every cell read.
+    pub(super) fn up_bulk(v: &[super::Q4], d0: usize, out: &mut [u8]) -> usize {
+        let (o16, _) = out.as_chunks_mut::<16>();
+        let n = o16.len();
+        if n == 0 {
+            return 0;
+        }
+        let k0 = d0 >> 1;
+        // The last pair loaded starts at cell `k0 + 2 (n - 1) + 1`; the first at `k0 - 1` when
+        // `d0` is even, so at least 2.
+        assert!(d0 >= 1 && k0 + 2 * n < v.len());
+        // Hidden from LLVM, so V8 keeps them in registers (see `consts`).
+        let (alpha, order) = core::hint::black_box((spread(), reorder()));
+        let k32 = i16x8_splat(32);
+        let p = v.as_ptr();
+        // SAFETY: cells `j` and `j + 1` lie in `v` for every `j` loaded (asserted above).
+        let pair = |j: usize| unsafe { v128_load(p.add(j) as *const v128) };
+        let pack = |e: v128, o: v128| {
+            let e = i16x8_shr(i16x8_add_sat(e, k32), 6);
+            let o = i16x8_shr(i16x8_add_sat(o, k32), 6);
+            let b = u8x16_narrow_i16x8(e, o);
+            let b = i8x16_swizzle(b, order);
+            u8x16_min(b, i8x16_swizzle(b, alpha))
+        };
+        let store = |o: &mut [u8; 16], b: v128| {
+            // SAFETY: `o` is 16 bytes; wasm stores need no alignment.
+            unsafe { v128_store(o.as_mut_ptr() as *mut v128, b) }
+        };
+        if d0 & 1 == 0 {
+            for (i, o) in o16.iter_mut().enumerate() {
+                let k = k0 + 2 * i;
+                let (l, m, r) = (pair(k - 1), pair(k), pair(k + 1));
+                let m3 = three(m);
+                store(o, pack(i16x8_add_sat(l, m3), i16x8_add_sat(m3, r)));
+            }
+        } else {
+            for (i, o) in o16.iter_mut().enumerate() {
+                let k = k0 + 2 * i;
+                let (m, r) = (pair(k), pair(k + 1));
+                store(
+                    o,
+                    pack(i16x8_add_sat(three(m), r), i16x8_add_sat(m, three(r))),
+                );
+            }
+        }
+        n * 4
     }
 
     /// Four pixels at a time. Returns how many bytes it did.
@@ -169,6 +351,27 @@ mod imp {
     #[inline(always)]
     pub(super) fn pack16(_: Consts, v: [F4; 4]) -> [u8; 16] {
         F4::pack4_premul(v)
+    }
+
+    /// [`super::quant2`] one lane at a time: Rust's `as` saturates (a NaN to 0) as
+    /// `i32x4.trunc_sat_f32x4_s` does, then the clamp to i16 as the narrow.
+    #[inline(always)]
+    pub(super) fn quant2(a: F4, b: F4) -> [super::Q4; 2] {
+        let q = |x: F4| {
+            x.to_array()
+                .map(|v| (v.round_ties_even() as i32).clamp(-32768, 32767) as i16)
+        };
+        [q(a), q(b)]
+    }
+
+    /// Nothing in bulk: the caller's loop does every cell.
+    pub(super) fn mix_bulk(_: &[super::Q4], _: &[super::Q4], _: &mut [super::Q4]) -> usize {
+        0
+    }
+
+    /// Nothing in bulk: the caller's loop does every pixel.
+    pub(super) fn up_bulk(_: &[super::Q4], _: usize, _: &mut [u8]) -> usize {
+        0
     }
 
     /// Nothing in bulk: the caller's loop does every pixel.
