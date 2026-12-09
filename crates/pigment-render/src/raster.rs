@@ -298,17 +298,29 @@ pub(crate) enum Paint {
     Radial(Radial),
 }
 
+thread_local! {
+    /// The edge list, kept for every fill on this thread: clearing a fresh one cost each star
+    /// more than the rest of its setup (round 13). A fill writes every edge it reads (`edges[n]`
+    /// whole as it is made, the head and the tail), so what an earlier fill left is never read.
+    static EDGES: std::cell::RefCell<[Edge; MAX_EDGES]> =
+        const { std::cell::RefCell::new([Edge::NONE; MAX_EDGES]) };
+}
+
 /// Fill `o` with `paint`, anti-aliased, source-over onto `pm`: the bytes tiny-skia's
 /// `fill_path` writes for the same path and paint.
 pub(crate) fn fill(pm: &mut ts::PixmapMut, o: &Outline, paint: &Paint) {
-    let mut edges = [Edge::default(); MAX_EDGES];
+    EDGES.with_borrow_mut(|edges| fill_with(pm, o, paint, edges));
+}
+
+/// [`fill`] with the edge list's storage.
+fn fill_with(pm: &mut ts::PixmapMut, o: &Outline, paint: &Paint, edges: &mut [Edge; MAX_EDGES]) {
     // Index 0 is the list's head, filled in below.
     let mut n = 1;
     let mut last = o.start;
     for s in &o.segs[..o.n_segs] {
         match *s {
             Seg::Line(p) => {
-                push_line(&mut edges, &mut n, last, p);
+                push_line(edges, &mut n, last, p);
                 last = p;
             }
             Seg::Cubic(p1, p2, p3) => {
@@ -325,7 +337,7 @@ pub(crate) fn fill(pm: &mut ts::PixmapMut, o: &Outline, paint: &Paint) {
         }
     }
     // The edge iterator closes the contour with a line back to the start.
-    push_line(&mut edges, &mut n, last, o.start);
+    push_line(edges, &mut n, last, o.start);
     let count = n - 1;
     if count < 2 {
         return;
@@ -333,27 +345,33 @@ pub(crate) fn fill(pm: &mut ts::PixmapMut, o: &Outline, paint: &Paint) {
 
     // tiny-skia's stable `sort_by` on (first_y, x), as an insertion sort (stable too, so the
     // order is the same; std's stable sort would add kilobytes to the WASM for a dozen edges).
-    let key = |e: &Edge| (e.first_y, e.x);
-    for i in 2..n {
+    // The walk follows the links only, so the edges stay where they are and are linked in
+    // that order: `order[1..n]` sorts their indices.
+    let key = |i: u8| (edges[usize::from(i)].first_y, edges[usize::from(i)].x);
+    let mut order = [0u8; MAX_EDGES];
+    for i in 1..n {
+        order[i] = i as u8;
         let mut j = i;
-        while j > 1 && key(&edges[j - 1]) > key(&edges[j]) {
-            edges.swap(j - 1, j);
+        while j > 1 && key(order[j - 1]) > key(order[j]) {
+            order.swap(j - 1, j);
             j -= 1;
         }
     }
-    for (i, e) in edges[1..n].iter_mut().enumerate() {
-        e.prev = Some(i as u32);
-        e.next = Some(i as u32 + 2);
+    order[n] = n as u8;
+    for k in 1..n {
+        let e = &mut edges[usize::from(order[k])];
+        e.prev = Some(order[k - 1]);
+        e.next = Some(order[k + 1]);
     }
     edges[0] = Edge {
         prev: None,
-        next: Some(1),
+        next: Some(order[1]),
         x: i32::MIN,
         first_y: i32::MIN,
         ..Edge::default()
     };
     edges[n] = Edge {
-        prev: Some(n as u32 - 1),
+        prev: Some(order[n - 1]),
         next: None,
         first_y: i32::MAX,
         ..Edge::default()
@@ -538,16 +556,35 @@ fn fdot16_round_to_i32(x: i32) -> i32 {
 
 /// A line edge, or a cubic edge with its current line (tiny-skia's `Edge`, without quads),
 /// linked into the walk's list by index.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Edge {
-    prev: Option<u32>,
-    next: Option<u32>,
+    prev: Option<u8>,
+    next: Option<u8>,
     x: i32,
     dx: i32,
     first_y: i32,
     last_y: i32,
     winding: i8,
     cubic: Option<CubicState>,
+}
+
+impl Edge {
+    const NONE: Edge = Edge {
+        prev: None,
+        next: None,
+        x: 0,
+        dx: 0,
+        first_y: 0,
+        last_y: 0,
+        winding: 0,
+        cubic: None,
+    };
+}
+
+impl Default for Edge {
+    fn default() -> Edge {
+        Edge::NONE
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1042,11 +1079,11 @@ fn backward_insert_edge_based_on_x(curr_idx: usize, edges: &mut [Edge]) {
 }
 
 fn insert_edge_after(curr_idx: usize, after_idx: usize, edges: &mut [Edge]) {
-    edges[curr_idx].prev = Some(after_idx as u32);
+    edges[curr_idx].prev = Some(after_idx as u8);
     edges[curr_idx].next = edges[after_idx].next;
     let after_next_idx = edges[after_idx].next.unwrap_or(0) as usize;
-    edges[after_next_idx].prev = Some(curr_idx as u32);
-    edges[after_idx].next = Some(curr_idx as u32);
+    edges[after_next_idx].prev = Some(curr_idx as u8);
+    edges[after_idx].next = Some(curr_idx as u8);
 }
 
 fn backward_insert_start(mut prev_idx: usize, x: i32, edges: &[Edge]) -> usize {
@@ -1255,7 +1292,9 @@ impl Radial {
         if self.pad {
             t = t.max(zero).min(one);
         }
-        for (p, t) in q.iter_mut().zip(t.to_array()) {
+        let t = t.to_array();
+        let out: [F4; 4] = std::array::from_fn(|j| {
+            let t = t[j];
             let mut idx = 0;
             for &tt in &self.t[1..self.len] {
                 idx += usize::from(t >= tt);
@@ -1278,12 +1317,11 @@ impl Radial {
                     .floor();
             }
             // `source_over_rgba`: `c + div255(d (255 - a))`.
-            let d = F4::from_u8(p).mul(F4::splat(255.0 - a));
-            *p = c
-                .add(d.add(k255).mul(inv256).floor())
-                .to_array()
-                .map(|v| v as u8);
-        }
+            let d = F4::from_u8(&q[j]).mul(F4::splat(255.0 - a));
+            c.add(d.add(k255).mul(inv256).floor())
+        });
+        // Whole numbers in 0..=255: `pack4` stores what `as u8` would.
+        q.as_flattened_mut().copy_from_slice(&F4::pack4(out));
     }
 
     /// The premultiplied colour (0..255 in 16-bit lanes) at device point (`x`, `y`), a pixel
@@ -1914,6 +1952,39 @@ mod tests {
         println!("radius to max: {drawn} drawn, {px} pixels ({ch} channels) differ, max {max}");
         assert!(drawn > 50, "{drawn}");
         assert_eq!((px, max), (0, 0));
+    }
+
+    /// Fills reuse the thread's edge list ([`EDGES`]) without clearing it: small ellipses drawn
+    /// right after rotated, skewed ones with the most edges (and the reverse) still draw
+    /// tiny-skia's bytes.
+    #[test]
+    fn reused_edges_match_tiny_skia() {
+        let (w, h) = (300, 284);
+        let mut rng = Rng::new(19.0);
+        let (mut drawn, mut most) = (0, 0);
+        for i in 0..3000 {
+            let (max_r, kind) = if i % 2 == 0 { (55.0, 4) } else { (2.5, i % 4) };
+            let c = random_case(&mut rng, w as f32, h as f32, max_r, kind);
+            let Some(o) = Outline::ellipse_within(c.cx, c.cy, c.rx, c.ry, c.ts, w, h, MAX_SIDE)
+            else {
+                continue;
+            };
+            most = most.max(o.n_segs);
+            let bg = background(w, h, &mut rng);
+            let mut want = bg.clone();
+            let paint = ts::Paint {
+                shader: ts::Shader::SolidColor(c.color),
+                anti_alias: true,
+                ..ts::Paint::default()
+            };
+            let path = ts_path(c.cx, c.cy, c.rx, c.ry);
+            want.fill_path(&path, &paint, ts::FillRule::Winding, c.ts, None);
+            let mut got = bg;
+            fill(&mut got.as_mut(), &o, &Paint::Solid(c.color));
+            assert!(got.data() == want.data(), "case {i}");
+            drawn += 1;
+        }
+        assert!(drawn > 2000 && most >= 4, "{drawn} {most}");
     }
 
     /// Large solid ellipses (boxes past [`MAX_SIDE`], up to about 1,000 pixels a side; the

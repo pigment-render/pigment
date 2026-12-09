@@ -17,9 +17,19 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
+/// A point, in f64 as kurbo computes it.
+type Pt = (f64, f64);
+
 /// The arc from `from` to `to` with radii `radii`, rotated by `x_rotation` radians, with SVG's
 /// `large_arc` and `sweep` flags, as cubics within `tolerance`: calls `cubic(p1, p2, p)` per
 /// segment. Returns false (calls nothing) when the arc is a straight line (SVG then draws a line).
+///
+/// Everything but the last step depends only on the half-difference `(from - to) / 2`, the radii,
+/// the rotation, the flags and the tolerance: the trig, the centre's offset from the midpoint and
+/// each segment's points relative to the centre. The last step adds the midpoint
+/// `(from + to) / 2`, then the centre's offset, then each point. So that part is kept in a memo
+/// ([`Memo`]) by the exact bits of its inputs and reused: the nebula's stars, at coordinates
+/// with two decimals, repeat about two thirds of their arcs' relative parts (round 13).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn to_cubics(
     from: (f64, f64),
@@ -31,20 +41,105 @@ pub(crate) fn to_cubics(
     tolerance: f64,
     mut cubic: impl FnMut((f64, f64), (f64, f64), (f64, f64)),
 ) -> bool {
+    arc(
+        from, to, radii, x_rotation, large_arc, sweep, tolerance, &mut cubic,
+    )
+}
+
+/// [`to_cubics`], once for every caller.
+#[allow(clippy::too_many_arguments)]
+fn arc(
+    from: (f64, f64),
+    to: (f64, f64),
+    radii: (f64, f64),
+    x_rotation: f64,
+    large_arc: bool,
+    sweep: bool,
+    tolerance: f64,
+    cubic: &mut dyn FnMut(Pt, Pt, Pt),
+) -> bool {
     // kurbo `SvgArc::is_straight_line`.
     if radii.0.abs() <= 1e-5 || radii.1.abs() <= 1e-5 || from == to {
         return false;
     }
+    let hd = ((from.0 - to.0) * 0.5, (from.1 - to.1) * 0.5);
+    let hs = ((from.0 + to.0) * 0.5, (from.1 + to.1) * 0.5);
+    let key = [
+        hd.0,
+        hd.1,
+        radii.0,
+        radii.1,
+        x_rotation,
+        tolerance,
+        f64::from(u8::from(large_arc) | u8::from(sweep) << 1),
+    ]
+    .map(f64::to_bits);
+    // kurbo's points: the centre (the midpoint plus the offset) plus each relative point.
+    let emit = |offset: (f64, f64), segs: &[[(f64, f64); 3]], cubic: &mut dyn FnMut(_, _, _)| {
+        let center = (offset.0 + hs.0, offset.1 + hs.1);
+        for &[p1, p2, p3] in segs {
+            cubic(
+                (center.0 + p1.0, center.1 + p1.1),
+                (center.0 + p2.0, center.1 + p2.1),
+                (center.0 + p3.0, center.1 + p3.1),
+            );
+        }
+    };
+    if let Some(e) = MEMO.with_borrow_mut(|m| m.get(&key)) {
+        emit(e.offset, &e.segs[..usize::from(e.n)], cubic);
+        return true;
+    }
+    let mut e = Entry {
+        key,
+        ..Entry::EMPTY
+    };
+    let mut kept = true;
+    relative(
+        hd,
+        radii,
+        x_rotation,
+        large_arc,
+        sweep,
+        tolerance,
+        &mut |offset, seg| {
+            e.offset = offset;
+            if kept && usize::from(e.n) < MEMO_SEGS {
+                e.segs[usize::from(e.n)] = seg;
+                e.n += 1;
+                return;
+            }
+            // More segments than an entry holds: emit them as they come, and keep none.
+            if kept {
+                emit(offset, &e.segs[..usize::from(e.n)], cubic);
+                kept = false;
+            }
+            emit(offset, &[seg], cubic);
+        },
+    );
+    if kept {
+        emit(e.offset, &e.segs[..usize::from(e.n)], cubic);
+        MEMO.with_borrow_mut(|m| m.put(e));
+    }
+    true
+}
 
+/// The relative part of [`to_cubics`]: calls `seg(offset, [p1, p2, p3])` per segment, with the
+/// centre's offset from the midpoint and the segment's points relative to the centre.
+fn relative(
+    hd: (f64, f64),
+    radii: (f64, f64),
+    x_rotation: f64,
+    large_arc: bool,
+    sweep: bool,
+    tolerance: f64,
+    seg: &mut dyn FnMut(Pt, [Pt; 3]),
+) {
     // kurbo `Arc::from_svg_arc`.
     let mut rx = radii.0.abs();
     let mut ry = radii.1.abs();
     let xr = rem_turn(x_rotation);
     let (sin_phi, cos_phi) = sin_cos(xr);
-    let hd_x = (from.0 - to.0) * 0.5;
-    let hd_y = (from.1 - to.1) * 0.5;
-    let hs_x = (from.0 + to.0) * 0.5;
-    let hs_y = (from.1 + to.1) * 0.5;
+    let (hd_x, hd_y) = hd;
     let p = (
         cos_phi * hd_x + sin_phi * hd_y,
         -sin_phi * hd_x + cos_phi * hd_y,
@@ -63,9 +158,11 @@ pub(crate) fn to_cubics(
     let coe = sign_coe * ((rxry * rxry - sum_of_sq) / sum_of_sq).abs().sqrt();
     let transformed_cx = coe * rxpy / ry;
     let transformed_cy = -coe * rypx / rx;
-    let center = (
-        cos_phi * transformed_cx - sin_phi * transformed_cy + hs_x,
-        sin_phi * transformed_cx + cos_phi * transformed_cy + hs_y,
+    // kurbo's centre is `cos_phi * transformed_cx - sin_phi * transformed_cy + hs_x` (and so on
+    // for y): this offset, then the midpoint.
+    let offset = (
+        cos_phi * transformed_cx - sin_phi * transformed_cy,
+        sin_phi * transformed_cx + cos_phi * transformed_cy,
     );
     let start_v = ((p.0 - transformed_cx) / rx, (p.1 - transformed_cy) / ry);
     let end_v = ((-p.0 - transformed_cx) / rx, (-p.1 - transformed_cy) / ry);
@@ -112,13 +209,87 @@ pub(crate) fn to_cubics(
         angle0 = angle1;
         p0 = p3;
         a = b;
-        cubic(
-            (center.0 + p1.0, center.1 + p1.1),
-            (center.0 + p2.0, center.1 + p2.1),
-            (center.0 + p3.0, center.1 + p3.1),
-        );
+        seg(offset, [p1, p2, p3]);
     }
-    true
+}
+
+/// Segments an [`Entry`] holds: a quarter arc makes one, or two when float rounding puts its
+/// sweep a hair over a quarter turn.
+const MEMO_SEGS: usize = 2;
+/// [`Memo`]'s size: 2^11 entries (about 360 KB), in sets of two. Measured on the nebula's 7,088
+/// star arcs in one frame, with nothing kept from earlier frames: 57% reused at 2^10, 66% at
+/// 2^11, 69% at 2^12 (a direct-mapped table: 54%, 61%, 66%), of at most 71%.
+const MEMO_BITS: u32 = 11;
+
+/// One arc's relative part: the key (the bits of the half-difference, radii, rotation, tolerance
+/// and flags), the centre's offset from the midpoint, and the segments relative to the centre.
+#[derive(Clone, Copy)]
+struct Entry {
+    key: [u64; 7],
+    offset: (f64, f64),
+    n: u8,
+    segs: [[(f64, f64); 3]; MEMO_SEGS],
+}
+
+impl Entry {
+    /// An unused slot: no key has these flag bits (`to_cubics` stores 0 to 3 as an f64).
+    const EMPTY: Entry = Entry {
+        key: [u64::MAX; 7],
+        offset: (0.0, 0.0),
+        n: 0,
+        segs: [[(0.0, 0.0); 3]; MEMO_SEGS],
+    };
+}
+
+/// A table of arcs' relative parts in sets of two (the most recently used first), kept for the
+/// thread's lifetime. An entry is used only when its key's bits equal the arc's, so a hit gives
+/// exactly what [`relative`] computes (the same operations on the same bits); a full set drops
+/// its older entry.
+struct Memo {
+    table: Vec<[Entry; 2]>,
+    /// Entries reused (the tests check the memo is exercised).
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl Memo {
+    fn set(key: &[u64; 7]) -> usize {
+        let h = key[0] ^ key[1].rotate_left(21) ^ key[2].rotate_left(42) ^ key[3].rotate_left(11);
+        let h = h ^ key[4].rotate_left(32) ^ key[5].rotate_left(53) ^ key[6];
+        (h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (65 - MEMO_BITS)) as usize
+    }
+
+    fn get(&mut self, key: &[u64; 7]) -> Option<Entry> {
+        let set = self.table.get_mut(Self::set(key))?;
+        if set[1].key == *key {
+            set.swap(0, 1);
+        }
+        let e = (set[0].key == *key).then_some(set[0]);
+        #[cfg(test)]
+        {
+            self.hits += usize::from(e.is_some());
+        }
+        e
+    }
+
+    fn put(&mut self, e: Entry) {
+        if self.table.is_empty() {
+            self.table = vec![[Entry::EMPTY; 2]; 1 << (MEMO_BITS - 1)];
+        }
+        let set = &mut self.table[Self::set(&e.key)];
+        set[1] = set[0];
+        set[0] = e;
+    }
+}
+
+thread_local! {
+    static MEMO: std::cell::RefCell<Memo> = const {
+        std::cell::RefCell::new(Memo {
+            table: Vec::new(),
+            #[cfg(test)]
+            hits: 0,
+        })
+    };
 }
 
 /// kurbo `sample_ellipse`: the point at `angle` on the ellipse with `radii`, rotated by the angle
@@ -146,11 +317,15 @@ fn sin_cos(a: f64) -> (f64, f64) {
 /// `a % (2.0 * PI)`, without the call under a turn: `fmod` is exact, and returns `a` itself
 /// when `|a|` is below the divisor.
 fn rem_turn(a: f64) -> f64 {
-    if a.abs() < 2.0 * PI {
-        a
-    } else {
-        a % (2.0 * PI)
-    }
+    if a.abs() < 2.0 * PI { a } else { fmod_turn(a) }
+}
+
+/// `a % (2.0 * PI)` out of line. Inline, LLVM turns [`rem_turn`]'s branch into a select and calls
+/// `fmod` on every arc (round 13: the libcall ran for each of the stars' 7,000 arcs).
+#[cold]
+#[inline(never)]
+fn fmod_turn(a: f64) -> f64 {
+    a % (2.0 * PI)
 }
 
 #[cfg(test)]
@@ -362,6 +537,74 @@ pub(crate) mod tests {
             }
         }
         assert!(cubics > 400_000, "{cubics}");
+    }
+
+    /// Arcs whose relative parts repeat at other positions (as the memo reuses them) match the
+    /// reference bit for bit, at two-decimal coordinates like Seedwall's and at exact shifts of
+    /// one arc, with quarters made of one, two and more segments, and both flags.
+    #[test]
+    fn repeated_relative_parts_match_the_reference() {
+        let mut rng = Rng::new(13.0);
+        let two = |v: f64| f64::from(((v * 100.0).round() / 100.0) as f32);
+        let mut cubics = 0;
+        for i in 0..60_000 {
+            // A star: centre and radius with two decimals, in f32 as the buffer holds them.
+            let (cx, cy) = (two(rng.range(0.0, 1920.0)), two(rng.range(0.0, 1080.0)));
+            let r = two(rng.range(0.4, [5.0, 40.0, 900.0][i % 3]));
+            let mut last = ((cx + r) as f32, cy as f32);
+            for (x, y) in [(cx, cy + r), (cx - r, cy), (cx, cy - r), (cx + r, cy)] {
+                let (x, y) = (x as f32, y as f32);
+                let (curved, c) = check(
+                    (f64::from(last.0), f64::from(last.1)),
+                    (f64::from(x), f64::from(y)),
+                    (r, r),
+                    0.0,
+                    false,
+                    true,
+                    0.1,
+                );
+                cubics += c.len();
+                last = match c.last() {
+                    Some(c) if curved => (f64::from_bits(c[4]) as f32, f64::from_bits(c[5]) as f32),
+                    _ => (x, y),
+                };
+            }
+            // One arc at many exact shifts: the same half-difference, other midpoints.
+            if i % 100 == 0 {
+                let (dx, dy) = (rng.range(-8.0, 8.0), rng.range(-8.0, 8.0));
+                let rr = (rng.range(0.5, 6.0), rng.range(0.5, 6.0));
+                let (large, sweep) = (i % 200 == 0, i % 300 == 0);
+                for k in 0..64 {
+                    let o = (f64::from(k) * 1024.0, f64::from(k % 7) * -512.0);
+                    check((o.0 + dx, o.1), (o.0, o.1 + dy), rr, 0.0, large, sweep, 0.1);
+                }
+            }
+        }
+        assert!(cubics > 240_000, "{cubics}");
+        let hits = super::MEMO.with_borrow(|m| m.hits);
+        assert!(hits > 30_000, "{hits}");
+    }
+
+    /// `rem_turn` is `%` bit for bit: under, at and past a turn, both signs, and odd values.
+    #[test]
+    fn rem_turn_is_fmod() {
+        let turn = 2.0 * std::f64::consts::PI;
+        let mut rng = Rng::new(12.0);
+        let mut xs: Vec<f64> = ODD.to_vec();
+        for t in [turn, 2.0 * turn, 1e6 * turn] {
+            for k in -3i64..=3 {
+                let b = (t.to_bits() as i64 + k) as u64;
+                xs.extend([f64::from_bits(b), -f64::from_bits(b)]);
+            }
+        }
+        xs.extend((0..100_000).map(|i| value(&mut rng, [1.0, 7.0, 100.0, 1e9][i % 4])));
+        for a in xs {
+            let (got, want) = (super::rem_turn(a), a % turn);
+            assert!(
+                got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                "{a}: {got} against {want}"
+            );
+        }
     }
 
     /// Radii either side of where `powf` starts to matter (kurbo's error bound at 4095).
