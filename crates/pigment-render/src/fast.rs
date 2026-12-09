@@ -1276,7 +1276,7 @@ fn cut_strips(alpha: &[f32], g: &Grid, b: Bounds, sigma: f32) -> Vec<(Bounds, Bo
     if alpha.is_empty() || sigma >= STRIP_MAX_SIGMA {
         return Vec::new();
     }
-    let reach = blur::box_reach(sigma) as i64 + 2;
+    let reach = (blur::box_reach(sigma) as i64).wrapping_add(2);
     let wide = (3.0 * sigma).ceil() as i64 + 1;
     let xs = cover(g.x0, g.s, g.gw, b.x0, b.x1);
     let ys = cover(g.y0, g.s, g.gh, b.y0, b.y1);
