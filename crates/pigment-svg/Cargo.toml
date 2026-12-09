@@ -1,0 +1,13 @@
+[package]
+name = "pigment-svg"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pigment's SVG reader (proof of concept): SVG text to a Pigment command buffer."
+
+[dependencies]
+pigment-render = { path = "../pigment-render" }
+
+[dev-dependencies]
+# Test oracle only: the fidelity tests and the suite runner compare against resvg.
+resvg = { version = "0.50", default-features = false }
