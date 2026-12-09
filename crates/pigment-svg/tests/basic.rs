@@ -20,8 +20,18 @@ fn switch_draws_the_first_child_whose_conditions_pass() {
 fn clamped_num_octaves_still_matches_resvg() {
     // pigment-svg draws 24 octaves; resvg draws all 40. The rest are below 8-bit precision.
     for kind in ["turbulence", "fractalNoise"] {
-        common::assert_parity(&format!(
+        let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><filter id="f" x="0" y="0" width="1" height="1"><feTurbulence type="{kind}" baseFrequency="0.03" numOctaves="40" seed="2"/></filter><rect width="96" height="96" filter="url(#f)"/></svg>"#
-        ));
+        );
+        // resvg 0.50 `filter/turbulence.rs:234` overflows an integer in a debug build (release
+        // wraps), so there the oracle may panic: skip the comparison, keep Pigment's own render.
+        if cfg!(debug_assertions)
+            && std::panic::catch_unwind(|| common::resvg_render(&svg)).is_err()
+        {
+            let (_, _, _, warnings) = common::pigment_render(&svg);
+            assert!(warnings.is_empty(), "warnings: {warnings:?}");
+            continue;
+        }
+        common::assert_parity(&svg);
     }
 }
