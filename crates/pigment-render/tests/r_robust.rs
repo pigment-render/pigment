@@ -212,7 +212,7 @@ fn noise_nested_past_the_limit_is_refused() {
 
 /// `segments` filled solid white with the identity on a transparent `w` x `h` canvas: Pigment's
 /// pixels in every quality, and the count of non-zero bytes tiny-skia's own fill writes.
-fn far_fill(segments: Vec<Segment>, w: u32, h: u32) -> (Vec<Image>, usize) {
+fn far_fill(segments: Vec<Segment>, w: u32, h: u32) -> (Vec<Image>, Option<usize>) {
     let mut b = SceneBuilder::new(w, h);
     let mut pb = ts::PathBuilder::new();
     for s in &segments {
@@ -234,14 +234,25 @@ fn far_fill(segments: Vec<Segment>, w: u32, h: u32) -> (Vec<Image>, usize) {
     let mut paint = ts::Paint::default();
     paint.set_color_rgba8(255, 255, 255, 255);
     let path = pb.finish().unwrap();
-    pm.fill_path(
-        &path,
-        &paint,
-        ts::FillRule::Winding,
-        ts::Transform::identity(),
-        None,
-    );
-    (ours, pm.data().iter().filter(|&&v| v != 0).count())
+    // tiny-skia `scan/path.rs:221` has a `debug_assert` that the wrapped far rect trips in a debug
+    // build (release draws it): there the oracle may panic, so its count is `None`.
+    let mut fill = AssertUnwindSafe(|| {
+        pm.fill_path(
+            &path,
+            &paint,
+            ts::FillRule::Winding,
+            ts::Transform::identity(),
+            None,
+        );
+    });
+    if cfg!(debug_assertions) {
+        if catch_unwind(fill).is_err() {
+            return (ours, None);
+        }
+    } else {
+        (fill.0)();
+    }
+    (ours, Some(pm.data().iter().filter(|&&v| v != 0).count()))
 }
 
 /// A deliberate deviation (docs/command-buffer.md, "Far paths"). The path's box runs from
@@ -263,7 +274,7 @@ fn far_wide_triangle_draws_nothing() {
     for img in ours {
         assert!(img.rgba.iter().all(|&v| v == 0));
     }
-    assert_eq!(theirs, 4412);
+    assert!(theirs.is_none_or(|t| t == 4412));
 }
 
 /// A deliberate deviation (docs/command-buffer.md, "Far paths"). The rect's top, y =
@@ -286,5 +297,5 @@ fn far_wrapped_rect_draws_nothing() {
     for img in ours {
         assert!(img.rgba.iter().all(|&v| v == 0));
     }
-    assert_eq!(theirs, 40);
+    assert!(theirs.is_none_or(|t| t == 40));
 }

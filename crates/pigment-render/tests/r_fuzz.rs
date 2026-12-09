@@ -527,10 +527,25 @@ fn try_render(cmds: &[u8], ext: &Externals, tally: &mut Tally) -> Option<String>
                 .cloned()
                 .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_default();
+            if tiny_skia_hairline_assert(&msg) {
+                continue;
+            }
             return Some(format!("{q:?}: {msg}"));
         }
     }
     None
+}
+
+/// A documented tiny-skia debug-only exception: its hairline scanner (`scan/hairline.rs`,
+/// `compute_nocheck_*_bounds`) has `debug_assert!(points[i].is_finite())`, and a scene with a
+/// non-finite hairline point (seeds 1155 at wild 0.25 and 101020 at wild 0.6) trips it in a debug
+/// build. Release compiles the assert out and draws what it draws, so those are the shipped bytes
+/// (the `result_hashes` corpus pins them). Not ours to patch; S5 replaces the hairline scanner.
+/// Only the debug build can see it, and only that exact message is let through.
+fn tiny_skia_hairline_assert(msg: &str) -> bool {
+    cfg!(debug_assertions)
+        && msg.starts_with("assertion failed: points[")
+        && msg.ends_with("].is_finite()")
 }
 
 /// Four copies of `cmds` with one to three bytes after the header changed.
