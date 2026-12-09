@@ -98,7 +98,8 @@ pub(crate) fn fill(
 /// draws nothing (see [`in_range`]). The steps it takes for a transform are taken here
 /// (the path and the shader moved to device space, then filled with the identity), so the bytes
 /// are its own and nothing is done twice. With `mine` (the same paint for `crate::raster`), a
-/// path inside the pixmap is filled by `crate::raster::fill_path`, with the same bytes.
+/// path within `crate::raster::FAR` pixels is filled by `crate::raster::fill_path`, with the
+/// same bytes (clipped to the pixmap, and tiled for a solid colour, as tiny-skia does).
 fn fill_path(
     canvas: &mut ts::PixmapMut,
     path: &ts::Path,
@@ -121,8 +122,8 @@ fn fill_path(
         &moved
     };
     if let Some(m) = mine {
-        // Before the far-path guard: `raster::fill_path` takes only paths inside a pixmap under
-        // 8192 px, where `in_range` always holds. A wider own filler (S3) must keep that true.
+        // Before the far-path guard: `raster::fill_path` takes only paths within `raster::FAR`
+        // pixels, where `in_range` always holds (`tests::in_range_holds_within_far`).
         if raster::fill_path(canvas, path, rule == ts::FillRule::EvenOdd, m) {
             debug_assert!(in_range(path.bounds(), canvas.width(), canvas.height()));
             return;
@@ -980,6 +981,91 @@ mod tests {
                 assert_eq!(old.data() == want.data(), same, "extent {m}");
             }
         }
+    }
+
+    /// `in_range` holds for every box within `raster::FAR` pixels of the origin, on small, tall,
+    /// edge-sized and tiled pixmaps (one and many tiles), so `crate::raster::fill_path`, which
+    /// draws only such boxes, never draws a path the far-path guard declines.
+    #[test]
+    fn in_range_holds_within_far() {
+        let f = raster::FAR;
+        let ends = [
+            -f,
+            -f.next_down() / 2.0,
+            -4_194_304.5,
+            -16_382.0,
+            -8191.5,
+            -0.25,
+            0.0,
+            7.75,
+            8190.5,
+            8191.0,
+            16_383.5,
+            1e6,
+            f / 2.0,
+            f,
+        ];
+        for (w, h) in [
+            (1, 1),
+            (40, 30),
+            (8191, 8191),
+            (8200, 3),
+            (3, 8200),
+            (16_400, 16_400),
+            (100_000, 70_000),
+        ] {
+            for (i, &l) in ends.iter().enumerate() {
+                for &r in &ends[i + 1..] {
+                    for (j, &t) in ends.iter().enumerate() {
+                        for &b in &ends[j + 1..] {
+                            let rect = ts::Rect::from_ltrb(l, t, r, b).unwrap();
+                            assert!(in_range(rect, w, h), "{rect:?} on {w}x{h}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The far paths of [`far_path`] at extents within `raster::FAR`, now drawn by
+    /// `crate::raster` (clipped, and tiled on the 8200-wide pixmap): tiny-skia's bytes.
+    #[test]
+    fn far_paths_within_far_match_tiny_skia() {
+        let paint = ts::Paint {
+            shader: ts::Shader::SolidColor(ts::Color::from_rgba8(200, 10, 10, 200)),
+            anti_alias: true,
+            ..ts::Paint::default()
+        };
+        let mine = raster::Paint::Solid(ts::Color::from_rgba8(200, 10, 10, 200));
+        let mut own = 0;
+        for kind in 0..FAR_KINDS {
+            for t in [40.0, 1e4, 4.19e6, 4.2e6, 3e7, raster::FAR / 1.5] {
+                for &(w, h) in &FAR_SIZES {
+                    let (path, ts) = far_path(kind, t);
+                    let dev = path.clone().transform(ts).unwrap();
+                    let b = dev.bounds();
+                    // Kind 8 reaches 2e9 pixels at every extent: `far_paths_match_tiny_skia`'s.
+                    if !in_range(b, w, h) {
+                        continue;
+                    }
+                    let near = [b.left(), b.top(), b.right(), b.bottom()];
+                    own += usize::from(near.iter().all(|v| v.abs() <= raster::FAR));
+                    let mut got = ts::Pixmap::new(w, h).unwrap();
+                    fill_path(
+                        &mut got.as_mut(),
+                        &path,
+                        paint.clone(),
+                        Some(&mine),
+                        ts::FillRule::Winding,
+                        ts,
+                    );
+                    let mut want = ts::Pixmap::new(w, h).unwrap();
+                    want.fill_path(&path, &paint, ts::FillRule::Winding, ts, None);
+                    assert!(got.data() == want.data(), "kind {kind} extent {t} {w}x{h}");
+                }
+            }
+        }
+        assert!(own > 200, "{own}");
     }
 
     /// A device-space path reaching `t` pixels out (`kind` picks which way), and its transform.
