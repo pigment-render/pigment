@@ -62,19 +62,30 @@ pub fn fidelity(a: &[u8], b: &[u8]) -> Fidelity {
     }
 }
 
-/// Assert that pigment-svg's rendering of `svg` meets the bar against resvg, with no warnings.
-pub fn assert_parity(svg: &str) {
+/// Whether pigment-svg's rendering of `svg` (Fast) meets the bar against resvg, with no
+/// warnings; the reason when it does not.
+pub fn parity(svg: &str) -> Result<(), String> {
     let (rw, rh, want) = resvg_render(svg);
     let (w, h, got, warnings) = pigment_render(svg);
-    assert_eq!((w, h), (rw, rh), "size");
-    assert!(warnings.is_empty(), "warnings: {warnings:?}");
+    if (w, h) != (rw, rh) {
+        return Err(format!("size {w}x{h}, resvg {rw}x{rh}"));
+    }
+    if !warnings.is_empty() {
+        return Err(format!("warnings: {warnings:?}"));
+    }
     let f = fidelity(&got, &want);
-    assert!(
-        f.meets_bar(),
-        "PSNR {:.2}, within2 {:.4}, within4 {:.4}, max {}",
-        f.psnr,
-        f.within2,
-        f.within4,
-        f.max_err
-    );
+    if !f.meets_bar() {
+        return Err(format!(
+            "PSNR {:.2}, within2 {:.4}, within4 {:.4}, max {}",
+            f.psnr, f.within2, f.within4, f.max_err
+        ));
+    }
+    Ok(())
+}
+
+/// Assert that pigment-svg's rendering of `svg` meets the bar against resvg, with no warnings.
+pub fn assert_parity(svg: &str) {
+    if let Err(e) = parity(svg) {
+        panic!("{e}");
+    }
 }

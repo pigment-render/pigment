@@ -36,6 +36,8 @@ use crate::xml::{Document, NodeId};
 const MAX_USE_DEPTH: usize = 32;
 /// Elements nest at most this deep in the render walk.
 const MAX_DEPTH: usize = 512;
+/// Containers this converter lets Pigment open at once (its decoder allows 256).
+const CONTAINER_LIMIT: usize = 240;
 
 const IDENTITY_MATRIX: ColorMatrix = [
     1.0, 0.0, 0.0, 0.0, 0.0, //
@@ -250,6 +252,8 @@ pub struct Converter<'d, 'a> {
     /// `use` elements being instantiated (cycle guard).
     use_stack: Vec<NodeId>,
     depth: usize,
+    /// Pigment containers open around the current element (see `CONTAINER_LIMIT`).
+    containers: usize,
 }
 
 impl<'d, 'a> Converter<'d, 'a> {
@@ -286,6 +290,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             viewport: (100.0, 100.0),
             use_stack: Vec::new(),
             depth: 0,
+            containers: 0,
         }
     }
 
@@ -970,6 +975,31 @@ impl<'d, 'a> Converter<'d, 'a> {
             body(self, b, ctm);
             return;
         }
+        // Pigment opens at most 256 containers at once (`cmd::MAX_DEPTH`); an element opens
+        // up to four here (two groups, a mask body, and a clip or noise body).
+        if self.containers + 4 > CONTAINER_LIMIT {
+            self.warn("group effects nest too deep; the innermost are dropped");
+            body(self, b, ctm);
+            return;
+        }
+        self.containers += 4;
+        self.effect_groups(b, style, ctm, body, opacity, filter, clip, mask);
+        self.containers -= 4;
+    }
+
+    /// The groups of [`Self::group_effects`].
+    #[allow(clippy::too_many_arguments)]
+    fn effect_groups(
+        &mut self,
+        b: &mut SceneBuilder,
+        style: &Style,
+        ctm: Tf,
+        body: &dyn Fn(&mut Self, &mut SceneBuilder, Tf),
+        opacity: f64,
+        filter: Option<Filter>,
+        clip: Option<(Vec<u8>, Option<Rect>)>,
+        mask: Option<Vec<u8>>,
+    ) {
         // Outer group: opacity and clip. Inner: filter and mask.
         let draw_inner = |c: &mut Self, b: &mut SceneBuilder| match &filter {
             Some(Filter::Noise(n)) => c.noise(b, n, style, ctm, body),
