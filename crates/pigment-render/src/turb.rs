@@ -294,7 +294,7 @@ impl Turbulence {
     pub fn axis(&self, coords: &[f64], freq: f64, octaves: u32, is_x: bool) -> Vec<Axis> {
         (0..octaves)
             .map(|o| {
-                let f = freq * (1u64 << o) as f64;
+                let f = freq * 1u64.wrapping_shl(o) as f64;
                 let mut a = Axis {
                     lo: Vec::with_capacity(coords.len()),
                     hi: Vec::with_capacity(coords.len()),
