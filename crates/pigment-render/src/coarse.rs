@@ -610,7 +610,11 @@ impl<'a> Upsampler<'a> {
     /// `turbo`: the final pass in fixed point ([`Upsampler::row_q`]).
     fn with(cells: &'a [[f32; 4]], g: &Cells, width: usize, turbo: bool) -> Upsampler<'a> {
         // Fast's rows, or Turbo's; empty otherwise.
-        let (f, q) = if turbo { (0, g.gw) } else { (g.gw, 0) };
+        let (f, q) = if turbo {
+            (0, fixed::row_len(g.gw))
+        } else {
+            (g.gw, 0)
+        };
         let row = || (usize::MAX, vec![F4::splat(0.0); f]);
         let qrow = || (usize::MAX, vec![[0; 4]; q]);
         Upsampler {
