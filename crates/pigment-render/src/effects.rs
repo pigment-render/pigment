@@ -132,14 +132,8 @@ fn exact_noise_layers(
     let mut merged = pool.pixmap(b.width(), b.height())?;
     let all: Vec<usize> = (0..opts.layers.len()).collect();
     exact_layers(opts, &all, shape, b, user, ctx, pool, |_, lay| {
-        merged.draw_pixmap(
-            0,
-            0,
-            lay.as_ref(),
-            &ts::PixmapPaint::default(),
-            ts::Transform::identity(),
-            None,
-        );
+        // tiny-skia's `draw_pixmap` bytes; at offset 0 it always draws.
+        layer::draw_over(&mut merged.as_mut(), lay.as_ref(), 0, 0, 1.0);
     })?;
     if opts.color_space == ColorSpace::Linear {
         layer::convert(merged.data_mut(), &layer::tables().to_srgb);
@@ -424,7 +418,7 @@ fn blit_tile(
 /// tiny-skia's high precision pipeline does (see [`blend_grain_f32`]). At opacity 1 (the usual
 /// case) in fixed point, which gives the same bytes for every input (research section 3.F,
 /// `fixed_point_grain_matches_f32_for_every_input`).
-fn blend_grain(dst: &mut [u8], src: &[u8], opacity: f32) {
+pub(crate) fn blend_grain(dst: &mut [u8], src: &[u8], opacity: f32) {
     if opacity == 1.0 {
         crate::simd::fixed::over(dst, src);
     } else {
