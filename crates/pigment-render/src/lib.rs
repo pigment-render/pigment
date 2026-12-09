@@ -20,6 +20,7 @@ pub mod profile;
 mod raster;
 mod render;
 pub mod rng;
+mod stroke;
 // Test and bench scenes only; never reachable from the WASM exports, so LTO drops them there.
 #[doc(hidden)]
 pub mod scenes;
