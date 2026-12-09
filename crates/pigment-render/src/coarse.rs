@@ -628,12 +628,14 @@ impl<'a> Upsampler<'a> {
         // right neighbour to the centre to the left one; the ends repeat.
         let at = |k: &[f32; 4]| F4::load(k).mul(F4::splat(255.0));
         let (mut l, mut c) = (at(&px[0]), at(&px[0]));
-        let next = px.iter().skip(1).chain(px.last());
-        for (o, r) in slot.1.iter_mut().zip(next) {
+        let (body, last) = slot.1.split_at_mut(self.gw - 1);
+        for (o, r) in body.iter_mut().zip(&px[1..]) {
             let r = at(r);
             *o = c.mul(c0).sub(l.add(r).mul(a));
             (l, c) = (c, r);
         }
+        // The last cell is its own right neighbour.
+        last[0] = c.mul(c0).sub(l.add(c).mul(a));
     }
 
     /// Cell row `j` sharpened along both axes into ring slot `j % 2`.
