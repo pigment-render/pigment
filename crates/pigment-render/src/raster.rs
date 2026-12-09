@@ -3268,6 +3268,119 @@ mod tests {
             assert!(got.data() == want.data(), "case {i}: {shape:?} {paint:?}");
         }
     }
+    /// Stroke outlines (wider than a pixel) are filled here too: `draw::stroke` gives tiny-skia's
+    /// `stroke_path` bytes for random rects, rounded rects, ellipses and paths, widths 0.3 to
+    /// 24, every cap and join, some dashed, under scale, rotation and skew, inside the pixmap
+    /// and across its edge.
+    #[test]
+    fn draw_stroke_matches_tiny_skia() {
+        use crate::cmd::{DrawOpts, LineCap, LineJoin, Segment, Shape, StrokeStyle};
+        let mut rng = Rng::new(47.0);
+        let (w, h) = (200u32, 150u32);
+        let mut outlines = 0;
+        for i in 0..1500 {
+            let r = |rng: &mut Rng, a: f32, b: f32| rng.range(f64::from(a), f64::from(b)) as f32;
+            let shape = match i % 4 {
+                0 => Shape::Rect {
+                    x: r(&mut rng, -20.0, 150.0),
+                    y: r(&mut rng, -20.0, 110.0),
+                    w: r(&mut rng, 1.0, 120.0),
+                    h: r(&mut rng, 1.0, 90.0),
+                    rx: if rng.next() < 0.5 {
+                        0.0
+                    } else {
+                        r(&mut rng, 0.0, 20.0)
+                    },
+                },
+                1 => Shape::Ellipse {
+                    cx: r(&mut rng, 0.0, 200.0),
+                    cy: r(&mut rng, 0.0, 150.0),
+                    rx: r(&mut rng, 1.0, 80.0),
+                    ry: r(&mut rng, 1.0, 60.0),
+                },
+                _ => {
+                    let mut p = || (r(&mut rng, -10.0, 210.0), r(&mut rng, -10.0, 160.0));
+                    let (x, y) = p();
+                    let mut segments = vec![Segment::MoveTo(x, y)];
+                    for k in 0..5 {
+                        let (x, y) = p();
+                        segments.push(match k % 3 {
+                            0 => Segment::LineTo(x, y),
+                            1 => {
+                                let (x1, y1) = p();
+                                Segment::QuadTo(x1, y1, x, y)
+                            }
+                            _ => {
+                                let ((x1, y1), (x2, y2)) = (p(), p());
+                                Segment::CubicTo(x1, y1, x2, y2, x, y)
+                            }
+                        });
+                    }
+                    if i % 4 == 2 {
+                        segments.push(Segment::Close);
+                    }
+                    Shape::Path {
+                        segments,
+                        fill_rule: Default::default(),
+                    }
+                }
+            };
+            let cap = [LineCap::Butt, LineCap::Round, LineCap::Square][i % 3];
+            let join = [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel][(i / 3) % 3];
+            let dash = if rng.next() < 0.2 {
+                vec![r(&mut rng, 1.0, 20.0), r(&mut rng, 1.0, 20.0)]
+            } else {
+                Vec::new()
+            };
+            let style = StrokeStyle {
+                width: (rng.next() as f32 * 80.0f32.ln()).exp() * 0.3,
+                dash_offset: r(&mut rng, 0.0, 10.0),
+                dash,
+                cap,
+                join,
+            };
+            let a = if rng.next() < 0.3 {
+                1.0
+            } else {
+                rng.next() as f32
+            };
+            let paint = crate::cmd::Paint::Solid([0.9, rng.next() as f32, 0.2, a]);
+            let opts = DrawOpts::default();
+            let base = match i % 3 {
+                0 => ts::Transform::identity(),
+                1 => ts::Transform::from_row(0.7, 0.0, 0.0, 1.3, 3.5, -2.0),
+                _ => ts::Transform::from_row(0.9, 0.3, -0.2, 0.8, 20.0, 5.0),
+            };
+            let bg = background(w, h, &mut rng);
+            let mut got = bg.clone();
+            crate::draw::stroke(&mut got.as_mut(), &shape, &paint, &style, &opts, base);
+            let mut want = bg.clone();
+            let stroke = ts::Stroke {
+                width: style.width,
+                miter_limit: 4.0,
+                line_cap: match cap {
+                    LineCap::Butt => ts::LineCap::Butt,
+                    LineCap::Round => ts::LineCap::Round,
+                    LineCap::Square => ts::LineCap::Square,
+                },
+                line_join: match join {
+                    LineJoin::Miter => ts::LineJoin::Miter,
+                    LineJoin::Round => ts::LineJoin::Round,
+                    LineJoin::Bevel => ts::LineJoin::Bevel,
+                },
+                dash: ts::StrokeDash::new(style.dash.clone(), style.dash_offset),
+            };
+            if let (Some(path), Some(p)) = (
+                crate::draw::path(&shape),
+                crate::draw::ts_paint(&paint, opts.opacity),
+            ) {
+                want.stroke_path(&path, &p, &stroke, base, None);
+            }
+            assert!(got.data() == want.data(), "case {i}: {shape:?} {style:?}");
+            outlines += usize::from(style.width > 1.5);
+        }
+        assert!(outlines > 800, "{outlines}");
+    }
 }
 
 /// Measurement for the round 7 decision (cubic outline or exact circle): an exact circle through
