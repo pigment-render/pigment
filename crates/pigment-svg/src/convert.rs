@@ -37,6 +37,9 @@ use crate::xml::{Document, NodeId};
 
 /// `use` elements nest at most this deep (also stops reference cycles).
 const MAX_USE_DEPTH: usize = 32;
+/// Elements drawn at most, counting every `use` instance and clip path child again: `use` of
+/// `use` fans out exponentially, so a tiny document could otherwise write gigabytes.
+const MAX_INSTANCES: usize = 250_000;
 /// Elements nest at most this deep in the render walk.
 const MAX_DEPTH: usize = 512;
 /// Containers this converter lets Pigment open at once (its decoder allows 256).
@@ -116,12 +119,7 @@ impl Rect {
     }
 
     fn region(&self) -> Region {
-        Region {
-            x: self.x0 as f32,
-            y: self.y0 as f32,
-            w: self.w() as f32,
-            h: self.h() as f32,
-        }
+        region_of(self.x0, self.y0, self.x1, self.y1)
     }
 }
 
@@ -257,6 +255,8 @@ pub struct Converter<'d, 'a> {
     depth: usize,
     /// Pigment containers open around the current element (see `CONTAINER_LIMIT`).
     containers: usize,
+    /// Elements instantiated so far (see `MAX_INSTANCES`).
+    instances: usize,
 }
 
 impl<'d, 'a> Converter<'d, 'a> {
@@ -294,6 +294,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             use_stack: Vec::new(),
             depth: 0,
             containers: 0,
+            instances: 0,
         }
     }
 
@@ -750,6 +751,18 @@ impl<'d, 'a> Converter<'d, 'a> {
         }
     }
 
+    /// Count one more element instance; false (with a warning) once the budget is spent.
+    fn instantiate(&mut self) -> bool {
+        if self.instances >= MAX_INSTANCES {
+            self.warn(format!(
+                "too many elements (over {MAX_INSTANCES}, counting `use` instances); the rest is skipped"
+            ));
+            return false;
+        }
+        self.instances += 1;
+        true
+    }
+
     fn element(&mut self, b: &mut SceneBuilder, id: NodeId, parent: &Style, ctm: Tf) {
         let name = self.doc.name(id);
         match name {
@@ -776,6 +789,9 @@ impl<'d, 'a> Converter<'d, 'a> {
             self.warn("elements nest too deep; the rest is skipped");
             return;
         }
+        if !self.instantiate() {
+            return;
+        }
         let style = self.style(id, parent);
         if !style.display {
             return;
@@ -786,6 +802,10 @@ impl<'d, 'a> Converter<'d, 'a> {
             None => ctm,
         };
         if ctm.det() == 0.0 || !ctm.det().is_finite() {
+            return;
+        }
+        if !finite(&ctm.to_matrix()) {
+            self.warn("non-finite geometry skipped");
             return;
         }
         self.depth += 1;
@@ -863,6 +883,10 @@ impl<'d, 'a> Converter<'d, 'a> {
                     opacity: 1.0,
                     transform: (!ctm.is_identity()).then(|| ctm.to_matrix()),
                 };
+                if !finite_draw(&rect, &Paint::Solid([1.0; 4]), &opts, None) {
+                    c.warn("non-finite geometry skipped");
+                    return;
+                }
                 let mask = |b: &mut SceneBuilder| {
                     b.fill(rect.clone(), Paint::Solid([1.0, 1.0, 1.0, 1.0]), opts);
                 };
@@ -1038,6 +1062,10 @@ impl<'d, 'a> Converter<'d, 'a> {
                     },
                     ..GroupOpts::default()
                 };
+                if !finite_group(&opts) {
+                    c.warn("non-finite filter skipped");
+                    return body(c, b, ctm);
+                }
                 let mask_fn = mask
                     .as_ref()
                     .map(|m| move |b: &mut SceneBuilder| b.raw_ops(m));
@@ -1247,7 +1275,11 @@ impl<'d, 'a> Converter<'d, 'a> {
                 let opacity = (style.fill_opacity * fold) as f32;
                 self.grain(b, g, opacity, &shape, ctm);
             } else if let Some(p) = self.paint(&style.fill, style.fill_opacity, style, bbox) {
-                b.fill(shape.clone(), p, opts);
+                if finite_draw(&shape, &p, &opts, None) {
+                    b.fill(shape.clone(), p, opts);
+                } else {
+                    self.warn("non-finite geometry skipped");
+                }
             }
         }
         if style.stroke != PaintSpec::None {
@@ -1273,7 +1305,11 @@ impl<'d, 'a> Converter<'d, 'a> {
                 join: style.linejoin,
             };
             if let Some(p) = self.paint(&style.stroke, style.stroke_opacity, style, bbox) {
-                b.stroke(shape, p, stroke_style, opts);
+                if finite_draw(&shape, &p, &opts, Some(&stroke_style)) {
+                    b.stroke(shape, p, stroke_style, opts);
+                } else {
+                    self.warn("non-finite geometry skipped");
+                }
             }
         }
     }
@@ -1384,6 +1420,14 @@ impl<'d, 'a> Converter<'d, 'a> {
         ctm: Tf,
     ) {
         g.opacity = opacity;
+        let opts = DrawOpts {
+            opacity: 1.0,
+            transform: (!ctm.is_identity()).then(|| ctm.to_matrix()),
+        };
+        if !finite_grain(&g) || !finite_draw(shape, &Paint::Solid([1.0; 4]), &opts, None) {
+            self.warn("non-finite geometry skipped");
+            return;
+        }
         let (w, h) = (f64::from(b.width()), f64::from(b.height()));
         // A rect over the whole canvas needs no mask.
         let covers = match *shape {
@@ -1423,10 +1467,6 @@ impl<'d, 'a> Converter<'d, 'a> {
             draw(b);
             return;
         }
-        let opts = DrawOpts {
-            opacity: 1.0,
-            transform: (!ctm.is_identity()).then(|| ctm.to_matrix()),
-        };
         let mask = |b: &mut SceneBuilder| b.fill(shape.clone(), Paint::Solid([1.0; 4]), opts);
         b.group(GroupOpts::default(), Some(&mask), draw);
     }
@@ -2190,6 +2230,10 @@ impl<'d, 'a> Converter<'d, 'a> {
         ctm: Tf,
         body: &dyn Fn(&mut Self, &mut SceneBuilder, Tf),
     ) {
+        if !finite_noise(&n.opts) {
+            self.warn("non-finite filter skipped");
+            return body(self, b, ctm);
+        }
         let draw = |c: &mut Self, b: &mut SceneBuilder| {
             b.noise_layers(n.opts.clone(), |b| {
                 if n.with_shape {
@@ -2282,7 +2326,7 @@ impl<'d, 'a> Converter<'d, 'a> {
         bounds: &mut Option<Rect>,
     ) {
         let doc = self.doc;
-        if depth > MAX_USE_DEPTH {
+        if depth > MAX_USE_DEPTH || !self.instantiate() {
             return;
         }
         let style = self.style(id, parent);
@@ -2329,14 +2373,16 @@ impl<'d, 'a> Converter<'d, 'a> {
                 if let Shape::Path { fill_rule, .. } = &mut shape {
                     *fill_rule = style.clip_rule;
                 }
-                b.fill(
-                    shape,
-                    Paint::Solid([1.0, 1.0, 1.0, 1.0]),
-                    DrawOpts {
-                        opacity: 1.0,
-                        transform: (!tf.is_identity()).then(|| tf.to_matrix()),
-                    },
-                );
+                let paint = Paint::Solid([1.0, 1.0, 1.0, 1.0]);
+                let opts = DrawOpts {
+                    opacity: 1.0,
+                    transform: (!tf.is_identity()).then(|| tf.to_matrix()),
+                };
+                if finite_draw(&shape, &paint, &opts, None) {
+                    b.fill(shape, paint, opts);
+                } else {
+                    self.warn("non-finite geometry skipped");
+                }
             }
             "text" => self.warn("unsupported element <text>"),
             _ => {}
@@ -2480,7 +2526,9 @@ fn turbulence(doc: &Document, p: NodeId) -> NoiseSource {
         .attr(p, "numOctaves")
         .and_then(values::number)
         .unwrap_or(1.0)
-        .round();
+        .round()
+        // Octave n adds noise at amplitude 2^-n: past 24 it is below 8-bit (and f32) precision.
+        .min(MAX_OCTAVES);
     let seed = doc.attr(p, "seed").and_then(values::number).unwrap_or(0.0);
     NoiseSource {
         kind: if doc.attr(p, "type") == Some("fractalNoise") {
@@ -2495,16 +2543,128 @@ fn turbulence(doc: &Document, p: NodeId) -> NoiseSource {
     }
 }
 
+/// `numOctaves` is clamped to this (see `turbulence`).
+const MAX_OCTAVES: f64 = 24.0;
+
 /// The pixel box resvg gives a layer for content bounded by `r` (device space): rounded out
 /// and grown by 2 pixels each side.
 fn layer_region(r: Rect) -> Region {
     let (x, y) = (r.x0.floor() - 2.0, r.y0.floor() - 2.0);
+    region_of(x, y, x + r.w().ceil() + 4.0, y + r.h().ceil() + 4.0)
+}
+
+/// Coordinates of regions are clamped to this: far beyond any canvas (Pigment's is at most
+/// 8192 pixels), and always finite as f32.
+const REGION_LIMIT: f64 = 1e7;
+
+/// The region from (x0, y0) to (x1, y1), clamped to finite values (NaN counts as 0).
+fn region_of(x0: f64, y0: f64, x1: f64, y1: f64) -> Region {
+    let c = |v: f64| {
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(-REGION_LIMIT, REGION_LIMIT)
+        }
+    };
+    let (x0, y0, x1, y1) = (c(x0), c(y0), c(x1), c(y1));
     Region {
-        x: x as f32,
-        y: y as f32,
-        w: (r.w().ceil() + 4.0) as f32,
-        h: (r.h().ceil() + 4.0) as f32,
+        x: x0 as f32,
+        y: y0 as f32,
+        w: (x1 - x0).max(0.0) as f32,
+        h: (y1 - y0).max(0.0) as f32,
     }
+}
+
+// ---- Finite checks: Pigment's decoder rejects any non-finite f32, and an f64 that is finite
+// can still overflow when cast. Each draw is checked before it is written; one that fails is
+// skipped with a warning, so `convert` never returns a buffer that `render` rejects.
+
+fn finite(v: &[f32]) -> bool {
+    v.iter().all(|v| v.is_finite())
+}
+
+fn finite_matrix(m: &Option<pigment_render::cmd::Matrix>) -> bool {
+    m.as_ref().is_none_or(|m| finite(m))
+}
+
+fn finite_shape(s: &Shape) -> bool {
+    match s {
+        Shape::Rect { x, y, w, h, rx } => finite(&[*x, *y, *w, *h, *rx]),
+        Shape::Ellipse { cx, cy, rx, ry } => finite(&[*cx, *cy, *rx, *ry]),
+        Shape::Path { segments, .. } => segments.iter().all(|s| match *s {
+            Segment::MoveTo(a, b) | Segment::LineTo(a, b) => finite(&[a, b]),
+            Segment::QuadTo(a, b, c, d) => finite(&[a, b, c, d]),
+            Segment::CubicTo(a, b, c, d, e, f) => finite(&[a, b, c, d, e, f]),
+            Segment::Close => true,
+        }),
+    }
+}
+
+fn finite_stops(stops: &[Stop]) -> bool {
+    stops
+        .iter()
+        .all(|s| s.offset.is_finite() && finite(&s.color))
+}
+
+fn finite_paint(p: &Paint) -> bool {
+    match p {
+        Paint::Solid(c) => finite(c),
+        Paint::Linear {
+            x1,
+            y1,
+            x2,
+            y2,
+            transform,
+            stops,
+            ..
+        } => finite(&[*x1, *y1, *x2, *y2]) && finite_matrix(transform) && finite_stops(stops),
+        Paint::Radial {
+            cx,
+            cy,
+            r,
+            fx,
+            fy,
+            transform,
+            stops,
+            ..
+        } => finite(&[*cx, *cy, *r, *fx, *fy]) && finite_matrix(transform) && finite_stops(stops),
+    }
+}
+
+/// Whether a fill (or, with `stroke`, a stroke) can be written.
+fn finite_draw(
+    shape: &Shape,
+    paint: &Paint,
+    opts: &DrawOpts,
+    stroke: Option<&StrokeStyle>,
+) -> bool {
+    finite_shape(shape)
+        && finite_paint(paint)
+        && opts.opacity.is_finite()
+        && finite_matrix(&opts.transform)
+        && stroke.is_none_or(|s| finite(&[s.width, s.dash_offset]) && finite(&s.dash))
+}
+
+fn finite_group(g: &GroupOpts) -> bool {
+    finite(&[g.opacity, g.blur])
+        && finite_matrix(&g.transform)
+        && g.color_matrix.as_ref().is_none_or(|m| finite(m))
+}
+
+fn finite_source(s: &NoiseSource) -> bool {
+    finite(&s.base_frequency)
+}
+
+fn finite_noise(n: &NoiseLayersOpts) -> bool {
+    n.opacity.is_finite()
+        && n.sources.iter().all(finite_source)
+        && n.layers
+            .iter()
+            .all(|l| finite(&l.matrix) && finite(&[l.opacity, l.blur]))
+}
+
+fn finite_grain(g: &GrainOpts) -> bool {
+    finite_source(&g.source) && finite(&g.matrix) && finite(&[g.tile_w, g.tile_h, g.opacity])
 }
 
 /// The id in `url(#id)` (quotes allowed), or `None`.

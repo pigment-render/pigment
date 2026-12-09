@@ -102,3 +102,95 @@ fn every_truncation_of_a_document_is_handled() {
         }
     }
 }
+
+/// `levels` entities, each referencing the one below `fanout` times; the bottom one is `leaf`.
+fn entity_bomb(levels: usize, fanout: usize, leaf: &str) -> String {
+    let mut d = format!("<!DOCTYPE svg [<!ENTITY e0 \"{leaf}\">");
+    for i in 1..=levels {
+        d.push_str(&format!(
+            "<!ENTITY e{i} \"{}\">",
+            format!("&e{};", i - 1).repeat(fanout)
+        ));
+    }
+    format!(
+        "{d}]><svg {NS} width=\"4\" height=\"4\"><desc>&e{levels};</desc><g>&e{levels};</g></svg>"
+    )
+}
+
+#[test]
+fn entity_fan_out_is_bounded() {
+    let start = std::time::Instant::now();
+    // 1000^3 copies of the leaf: text, then markup, then in an attribute.
+    for leaf in ["xxxxxxxxxx", "<rect width='1' height='1'/>"] {
+        let bomb = entity_bomb(3, 1000, leaf);
+        assert!(bomb.len() < 20_000);
+        match convert(&bomb) {
+            Err(Error::Xml(e)) => assert!(e.reason.contains("expand"), "{e}"),
+            other => panic!("{:?}", other.map(|c| c.commands.len())),
+        }
+    }
+    let attr = entity_bomb(3, 1000, "x").replace("<g>&e3;</g>", "<g id=\"&e3;\"/>");
+    assert!(matches!(convert(&attr), Err(Error::Xml(_))));
+    // A modest, legitimate use of entities still works.
+    assert!(convert(&entity_bomb(2, 10, "<rect width='1' height='1'/>")).is_ok());
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+#[test]
+fn use_fan_out_is_bounded() {
+    let start = std::time::Instant::now();
+    // Each level holds 10 `use`s of the level below: 10^10 rects if unbounded.
+    let mut d = format!(
+        r#"<svg {NS} xmlns:x="http://www.w3.org/1999/xlink" width="20" height="20"><defs><rect id="l0" width="1" height="1"/>"#
+    );
+    for i in 1..=10 {
+        d.push_str(&format!(r#"<g id="l{i}">"#));
+        for _ in 0..10 {
+            d.push_str(&format!(r##"<use href="#l{}"/>"##, i - 1));
+        }
+        d.push_str("</g>");
+    }
+    d.push_str(r##"</defs><use href="#l10"/></svg>"##);
+    assert!(d.len() < 4_000);
+    let c = convert(&d).expect("converts");
+    assert!(
+        c.warnings.iter().any(|w| w.contains("too many")),
+        "{:?}",
+        c.warnings
+    );
+    assert!(c.commands.len() < 64 << 20, "{} bytes", c.commands.len());
+    render(&c.commands, Quality::Fast, &[]).expect("renders");
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}
+
+#[test]
+fn huge_num_octaves_is_clamped() {
+    let start = std::time::Instant::now();
+    for n in ["1e9", "4294967296", "300", "1e300"] {
+        let svg = format!(
+            r#"<svg {NS} width="64" height="64"><filter id="f"><feTurbulence baseFrequency="0.05" numOctaves="{n}"/></filter><rect width="64" height="64" filter="url(#f)"/></svg>"#
+        );
+        let c = convert(&svg).expect("converts");
+        render(&c.commands, Quality::Fast, &[]).expect("renders");
+    }
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+#[test]
+fn non_finite_geometry_never_reaches_the_buffer() {
+    // Each overflows f32 only after the transform: it must be skipped or rejected, and
+    // whatever `convert` returns must render.
+    for body in [
+        r#"<rect width="1e30" height="1e30" transform="scale(1e30)"/>"#,
+        r#"<circle cx="1e38" cy="1" r="1e38" transform="scale(1e10)"/>"#,
+        r#"<path d="M0 0L1e300 1e300" stroke="red"/>"#,
+        r#"<rect width="10" height="10" transform="matrix(1e300 0 0 1e300 0 0)"/>"#,
+        r#"<rect width="10" height="10" stroke="red" stroke-width="1e300"/>"#,
+        r#"<linearGradient id="g" x2="1e300" gradientUnits="userSpaceOnUse"><stop offset="0"/><stop offset="1" stop-color="red"/></linearGradient><rect width="10" height="10" fill="url(#g)"/>"#,
+    ] {
+        let svg = format!(r#"<svg {NS} width="10" height="10">{body}</svg>"#);
+        if let Ok(c) = convert(&svg) {
+            render(&c.commands, Quality::Fast, &[]).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        }
+    }
+}

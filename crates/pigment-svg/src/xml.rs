@@ -21,6 +21,11 @@ pub const FOREIGN: &str = "#foreign";
 
 /// Entities expand inside entities at most this deep (guards against "billion laughs").
 const MAX_ENTITY_DEPTH: u32 = 4;
+/// Entity references may expand to at most this many bytes in total (counted at every nesting
+/// level), plus [`EXPANSION_PER_INPUT_BYTE`] times the input length. This bounds both expanded
+/// text and the nodes that entities holding markup create.
+const EXPANSION_ALLOWANCE: usize = 1 << 20;
+const EXPANSION_PER_INPUT_BYTE: usize = 16;
 /// Elements nest at most this deep; deeper input is an error, not a stack overflow.
 pub const MAX_DEPTH: usize = 1024;
 
@@ -88,6 +93,11 @@ impl<'a> Document<'a> {
             open: vec![(0, "")],
             seen_root: false,
             raw: Vec::new(),
+            budget: std::cell::Cell::new(
+                text.len()
+                    .saturating_mul(EXPANSION_PER_INPUT_BYTE)
+                    .saturating_add(EXPANSION_ALLOWANCE),
+            ),
         };
         p.doc.nodes.push(Node {
             kind: Kind::Root,
@@ -196,6 +206,8 @@ struct Parser<'a> {
     seen_root: bool,
     /// A start tag's attributes before namespace resolution (reused between tags).
     raw: Vec<(&'a str, usize, &'a str)>,
+    /// Entity bytes still allowed to expand (see `EXPANSION_ALLOWANCE`).
+    budget: std::cell::Cell<usize>,
 }
 
 fn err<T>(offset: usize, reason: &'static str) -> Result<T, XmlError> {
@@ -616,6 +628,7 @@ impl<'a> Parser<'a> {
                     if depth >= MAX_ENTITY_DEPTH {
                         return err(at + k, "entities nest too deep");
                     }
+                    self.spend(v.len(), at + k)?;
                     self.expand_into(v, at + k, depth + 1, out, attr)?;
                 }
                 None => return err(at + k, "unknown entity"),
@@ -625,6 +638,19 @@ impl<'a> Parser<'a> {
         }
         out.push_str(rest);
         Ok(())
+    }
+
+    /// Charge `n` expanded bytes against the expansion budget.
+    fn spend(&self, n: usize, offset: usize) -> Result<(), XmlError> {
+        // An empty entity still costs a byte, so fan-out of empty entities is bounded too.
+        let n = n.max(1);
+        match self.budget.get().checked_sub(n) {
+            Some(left) => {
+                self.budget.set(left);
+                Ok(())
+            }
+            None => err(offset, "entities expand too much"),
+        }
     }
 
     /// A reference's meaning: a character, or a declared entity's raw value.
@@ -682,6 +708,7 @@ impl<'a> Parser<'a> {
                     if depth >= MAX_ENTITY_DEPTH {
                         return err(at + k, "entities nest too deep");
                     }
+                    self.spend(v.len(), at + k)?;
                     if v.contains('<') {
                         if !buf.is_empty() {
                             self.push_text(Cow::Owned(std::mem::take(&mut buf)));
