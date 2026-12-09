@@ -120,6 +120,30 @@ describe('encodePng "speed" (owned writer)', () => {
     await sweep(cases);
   });
 
+  it("sweeps Adler-32 lengths around its 32-byte pairs, its 4,096-byte runs and its 5,536-byte blocks", async () => {
+    // One row of 1 + 3w (RGB) or 1 + 4w (RGBA) bytes is one stored block's payload: widths that
+    // put it just around each boundary, in random bytes and all 255 (the largest sums).
+    const api = await loadPigment();
+    for (const alpha of [false, true]) {
+      const bpp = alpha ? 4 : 3;
+      const widths = new Set<number>();
+      for (const len of [32, 64, 4096, 4128, 5536, 5568, 8192, 11072, 16384]) {
+        for (let d = -40; d <= 40; d++) {
+          const w = Math.round((len + d - 1) / bpp);
+          if (w >= 1) widths.add(w);
+        }
+      }
+      for (const w of widths) {
+        for (const white of [false, true]) {
+          const rgba = white ? new Uint8Array(w * 4).fill(255) : pixels(w, 1, alpha, w * 17 + 1);
+          const ch = chunks(api.encodePng(rgba, w, 1, alpha, "speed"));
+          const raw = inflateSync(ch[1]!.data);
+          expect(raw.length, `${w} ${alpha}`).toBe(1 + w * bpp);
+        }
+      }
+    }
+  });
+
   it("the Adler-32 at its largest sums: every byte 255 (white), RGB and RGBA, 1080p and 4K", async () => {
     // Node's zlib checks the Adler-32 when it inflates; each stored block is full of 255s, the
     // most the simd128 sums can hold.
