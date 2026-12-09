@@ -7,6 +7,7 @@
 mod arc;
 pub mod blur;
 pub mod builder;
+mod clip;
 pub mod cmd;
 #[doc(hidden)]
 pub mod coarse;

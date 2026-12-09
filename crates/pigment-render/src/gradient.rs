@@ -167,7 +167,10 @@ pub(crate) fn linear(
 }
 
 /// `average_gradient_color`: the colour a degenerate reflected or repeated linear gradient
-/// paints. `None` when it falls outside 0..1 (tiny-skia would panic unwrapping it).
+/// paints. `None` when it falls outside 0..1, where tiny-skia panics unwrapping it. `None`
+/// declines the fill, so the fallback to tiny-skia inherits that panic: this copy neither adds
+/// nor removes it. The average is a weighted mean of clamped colours, so only rounding could
+/// push it out.
 fn average(stops: &[(f32, Color)]) -> Option<Color> {
     let rgba = |c: Color| [c.red(), c.green(), c.blue(), c.alpha()];
     let mut blend = [0f32; 4];
@@ -884,6 +887,8 @@ mod tests {
         declined: usize,
         not_contained: usize,
         nothing: usize,
+        /// Drawn, with the path's box leaving the pixmap (clipped: `crate::clip`).
+        clipped: usize,
     }
 
     /// Draw `path` (user space, filled under `device`) with tiny-skia's `shader` and with
@@ -965,6 +970,10 @@ mod tests {
             );
         }
         *t.drawn.entry(name).or_default() += 1;
+        let b = dev.bounds();
+        if b.left() < 0.0 || b.top() < 0.0 || b.right() > w as f32 || b.bottom() > h as f32 {
+            t.clipped += 1;
+        }
     }
 
     fn ts_stops(stops: &[(f32, Color)]) -> Vec<ts::GradientStop> {
@@ -987,11 +996,17 @@ mod tests {
         let side = (size * 2.0) as u32 + 8;
         let (w, h) = (side, side - 4);
         let device = random_transform(rng, false);
-        // The shape's centre in user space lands on the canvas's centre.
+        // The shape's centre in user space lands on the canvas's centre, or (40%) anywhere on
+        // and around it, so the shape crosses the pixmap's edges and is clipped (`crate::clip`).
+        let (ax, ay) = if rng.next() < 0.4 {
+            (r(rng, -0.2, 1.2) * w as f32, r(rng, -0.2, 1.2) * h as f32)
+        } else {
+            (w as f32 / 2.0, h as f32 / 2.0)
+        };
         let c = device
             .invert()
             .map(|inv| {
-                let mut p = [Point::from_xy(w as f32 / 2.0, h as f32 / 2.0)];
+                let mut p = [Point::from_xy(ax, ay)];
                 inv.map_points(&mut p);
                 p[0]
             })
@@ -1125,6 +1140,7 @@ mod tests {
         println!("{t:?}");
         assert!(t.drawn["linear"] > 3000, "{t:?}");
         assert!(t.drawn["solid"] > 100, "{t:?}");
+        assert!(t.clipped > 1000, "{t:?}");
     }
 
     /// Radial gradients with a focus (two-point conical from a point) against tiny-skia's fill:
@@ -1143,6 +1159,7 @@ mod tests {
         ] {
             assert!(t.drawn.get(kind).is_some_and(|&n| n > 50), "{kind}: {t:?}");
         }
+        assert!(t.clipped > 1000, "{t:?}");
     }
 
     /// The same on larger shapes, up to 600 pixels.
@@ -1343,6 +1360,9 @@ mod tests {
     /// the tile stages' `floor` and the pins meet values where tiny-skia's SIMD lanes differ by
     /// target. Every spread, linear and two-point conical, against tiny-skia's fill; and the
     /// cases must reach such `t` on many pixels, in both pipelines.
+    ///
+    /// On x86_64 it checks the SSE branches of `pin` and `floor_highp` (aarch64 and wasm32 run
+    /// the others): `cargo test --release -p pigment-render --lib gradient::tests`.
     #[test]
     fn far_gradients_match_tiny_skia() {
         let mut rng = Rng::new(11.0);

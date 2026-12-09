@@ -1224,7 +1224,7 @@ pub(crate) fn group_layer(
             edge: None,
             loss: None,
         }];
-        merge_onto(tgt, &layers, b, false, opacity);
+        merge_onto(tgt, &layers, b, false, opacity, ctx.turbo);
         return Ok(None);
     }
     if tgt.scale > 1 && !strips.is_empty() {
@@ -1252,7 +1252,14 @@ pub(crate) fn group_layer(
         };
         // Into a transparent layer, so the merge's source-over is a plain write; flat layers keep
         // their colour through the colour space round trip, so only general ones convert.
-        merge_onto(&mut lt, &layers, b, linear && flat.is_none(), 1.0);
+        merge_onto(
+            &mut lt,
+            &layers,
+            b,
+            linear && flat.is_none(),
+            1.0,
+            ctx.turbo,
+        );
     }
     for (strip, ext) in strips {
         exact_strip(&mut pm, b, strip, ext, opts, children, user, ctx, pool)?;
@@ -1441,8 +1448,16 @@ struct Edge {
 /// and composite the result with `opacity` onto `tgt` over the device box `b`. On a cell grid
 /// (`tgt.scale` above 1) each cell takes the value at its centre, and the cells one past `b`
 /// are written too (from the layers' extended edges), so the final upsampling near the box edge
-/// does not lean on cells the layer never reached (see `crate::coarse`).
-fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opacity: f32) {
+/// does not lean on cells the layer never reached (see `crate::coarse`). In Turbo (`turbo`), a
+/// layer not on the target's columns is upsampled along x first ([`XRows`]).
+fn merge_onto(
+    tgt: &mut Target,
+    layers: &[Layer],
+    b: Bounds,
+    linear: bool,
+    opacity: f32,
+    turbo: bool,
+) {
     let _p = profile::span(Stage::Composite);
     let (tw, th) = (i64::from(tgt.pm.width()), i64::from(tgt.pm.height()));
     let (ox, oy) = (i64::from(tgt.ox), i64::from(tgt.oy));
@@ -1538,7 +1553,14 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
     let mut span = vec![(0usize, 0usize); layers.len()];
     let mut up: Vec<Vec<Vec<f32>>> = layers
         .iter()
-        .map(|l| vec![vec![0f32; nx]; l.planes.len()])
+        .map(|l| vec![vec![0f32; nx.next_multiple_of(4)]; l.planes.len()])
+        .collect();
+    // Turbo: layers not on the target's columns are upsampled along x once per grid row (into a
+    // ring of the last four, see `XRows`), and a target row is those rows' sum along y.
+    let mut xrows: Vec<Option<XRows>> = layers
+        .iter()
+        .zip(&shift)
+        .map(|(l, sh)| (turbo && sh.is_none()).then(|| XRows::new(l.planes.len(), nx)))
         .collect();
     let colors: Vec<[f32; 3]> = layers.iter().map(|l| l.color.unwrap_or([0.0; 3])).collect();
     // The merged row in blocks of four pixels, and one pixel per entry (whole blocks).
@@ -1555,7 +1577,7 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
         // interpolated into `rows`.
         for (li, l) in layers.iter().enumerate() {
             let t = ty[li][yy];
-            if t.w == IDENTITY {
+            if t.w == IDENTITY || xrows[li].is_some() {
                 continue;
             }
             let gw = l.grid.gw;
@@ -1569,27 +1591,32 @@ fn merge_onto(tgt: &mut Target, layers: &[Layer], b: Bounds, linear: bool, opaci
         for (li, l) in layers.iter().enumerate() {
             let t = ty[li][yy];
             let flat = l.color.is_some();
-            let gw = l.grid.gw;
-            // A cell centre on the target's centre: the interpolated row is exactly this one.
-            let at = t.i[1] as usize * gw;
-            let row = |pi: usize| -> &[f32] {
-                if t.w == IDENTITY {
-                    &l.planes[pi][at..at + gw]
-                } else {
-                    &rows[li][pi]
+            let (s0, s1) = if let Some(xr) = &mut xrows[li] {
+                xr.row(l, t, &tx[li], phases[li].as_ref(), &mut up[li])
+            } else {
+                let gw = l.grid.gw;
+                // A cell centre on the target's centre: the interpolated row is exactly this one.
+                let at = t.i[1] as usize * gw;
+                let row = |pi: usize| -> &[f32] {
+                    if t.w == IDENTITY {
+                        &l.planes[pi][at..at + gw]
+                    } else {
+                        &rows[li][pi]
+                    }
+                };
+                // The alpha plane is the last one; only pixels whose taps reach a cell with
+                // alpha are computed.
+                let (s0, s1) = reach(row(l.planes.len() - 1), &tx[li]);
+                // A flat layer's identity taps are read in place by the merge, and its edge
+                // profile is applied there.
+                if s0 < s1 && !(flat && shift[li].is_some()) {
+                    for (pi, u) in up[li].iter_mut().enumerate() {
+                        let ph = phases[li].as_ref();
+                        upsample_x(row(pi), u, &tx[li], shift[li], ph, s0, s1);
+                    }
                 }
+                (s0, s1)
             };
-            // The alpha plane is the last one; only pixels whose taps reach a cell with
-            // alpha are computed.
-            let (s0, s1) = reach(row(l.planes.len() - 1), &tx[li]);
-            // A flat layer's identity taps are read in place by the merge, and its edge
-            // profile is applied there.
-            if s0 < s1 && !(flat && shift[li].is_some()) {
-                for (pi, u) in up[li].iter_mut().enumerate() {
-                    let ph = phases[li].as_ref();
-                    upsample_x(row(pi), u, &tx[li], shift[li], ph, s0, s1);
-                }
-            }
             span[li] = (s0, s1);
             if s0 >= s1 {
                 continue;
@@ -1752,6 +1779,93 @@ fn upsample_x(
         for (o, t) in u[s0..s1].iter_mut().zip(&tx[s0..s1]) {
             *o = t.apply(r);
         }
+    }
+}
+
+/// Turbo's upsampling of a layer not on the target's columns (see [`merge_onto`]): each grid
+/// row is upsampled along x once, into slot `j % 4` of a ring (a target row's taps read four
+/// consecutive grid rows), and a target row is the sum along y of its rows' upsampled values,
+/// four pixels at a time. Fast upsamples along y first, per target row, then along x; the two
+/// orders differ in f32 rounding, plus near-zero Catmull-Rom ringing (about a level at most)
+/// on the pixels where Fast's span clips and XRows' wider span does not
+/// (`tests::xrows_match_the_y_first_upsample`), but the x
+/// pass then runs once per grid row instead of once per target row (a step 6 layer on 2 pixel
+/// cells: a third as often). The nebula's composite at 1080p: -0.3 ms with Fast's steps, -0.5
+/// with Turbo's step 3 filaments (Task 11 round 14).
+struct XRows {
+    /// Per slot: the grid row it holds (`u32::MAX` for none), its span of target pixels (taps
+    /// reaching a cell with alpha; 0 outside it) and its upsampled planes.
+    key: [u32; 4],
+    span: [(usize, usize); 4],
+    planes: [Vec<Vec<f32>>; 4],
+}
+
+impl XRows {
+    fn new(n: usize, nx: usize) -> XRows {
+        XRows {
+            key: [u32::MAX; 4],
+            span: [(0, 0); 4],
+            planes: std::array::from_fn(|_| vec![vec![0f32; nx.next_multiple_of(4)]; n]),
+        }
+    }
+
+    /// Grid row `j` of `l` upsampled along x into its slot (if it is not there already).
+    fn load(&mut self, l: &Layer, j: u32, tx: &[Tap], ph: Option<&Phases>) {
+        let k = j as usize % 4;
+        if self.key[k] == j {
+            return;
+        }
+        let (o0, o1) = self.span[k];
+        for p in self.planes[k].iter_mut() {
+            p[o0..o1].fill(0.0);
+        }
+        let gw = l.grid.gw;
+        let at = j as usize * gw;
+        let (s0, s1) = reach(&l.planes[l.planes.len() - 1][at..at + gw], tx);
+        for (p, u) in l.planes.iter().zip(self.planes[k].iter_mut()) {
+            upsample_x(&p[at..at + gw], u, tx, None, ph, s0, s1);
+        }
+        self.key[k] = j;
+        self.span[k] = (s0, s1);
+    }
+
+    /// The target row whose taps along y are `t` into `up` (per plane, padded to whole groups of
+    /// four), over the span it returns (the union of its rows' spans). Whole groups of four, so
+    /// a few pixels either side of the span are written too.
+    fn row(
+        &mut self,
+        l: &Layer,
+        t: Tap,
+        tx: &[Tap],
+        ph: Option<&Phases>,
+        up: &mut [Vec<f32>],
+    ) -> (usize, usize) {
+        for &j in &t.i {
+            self.load(l, j, tx, ph);
+        }
+        let ks = t.i.map(|j| j as usize % 4);
+        let (s0, s1) = ks
+            .iter()
+            .map(|&k| self.span[k])
+            .filter(|s| s.0 < s.1)
+            .fold((usize::MAX, 0), |a, s| (a.0.min(s.0), a.1.max(s.1)));
+        if s0 >= s1 {
+            return (0, 0);
+        }
+        let (g0, g1) = (s0 / 4, s1.div_ceil(4));
+        let w = t.w.map(F4::splat);
+        for (pi, u) in up.iter_mut().enumerate() {
+            let r = ks.map(|k| &self.planes[k][pi].as_chunks::<4>().0[g0..g1]);
+            for (i, o) in u.as_chunks_mut::<4>().0[g0..g1].iter_mut().enumerate() {
+                *o = F4::load(&r[0][i])
+                    .mul(w[0])
+                    .add(F4::load(&r[1][i]).mul(w[1]))
+                    .add(F4::load(&r[2][i]).mul(w[2]))
+                    .add(F4::load(&r[3][i]).mul(w[3]))
+                    .to_array();
+            }
+        }
+        (s0, s1)
     }
 }
 
@@ -2721,6 +2835,7 @@ pub(crate) fn noise_layers(
         b,
         opts.color_space == ColorSpace::Linear,
         opacity,
+        ctx.turbo,
     );
     Ok(())
 }
@@ -3526,6 +3641,111 @@ mod tests {
         // Row 0 (outside) copies row 1 when held.
         assert_eq!(&held[0..4], &held[4..8]);
         assert_ne!(&linear[0..4], &linear[4..8]);
+    }
+
+    /// Turbo's x-first upsampling (`XRows`) gives what Fast's y-first one gives, to f32 rounding,
+    /// over the span Fast's makes: layers of steps 3 to 16 on 2 pixel cells, offset by fractions
+    /// of a cell, with zero rows and columns at the edges and planes of alpha and colour. From
+    /// case 60 the grids are 1 to 4 cells a side and the rows 1 to 4 target pixels long (taps
+    /// clamped onto fewer than four cells, rows shorter than one group of four).
+    #[test]
+    fn xrows_match_the_y_first_upsample() {
+        let mut rng = crate::rng::Rng::new(11.0);
+        let k = 2usize;
+        let mut rows_checked = 0;
+        let mut small = 0;
+        for case in 0..124 {
+            let s = [3usize, 5, 6, 7, 10, 16][case % 6];
+            let tiny = case >= 60;
+            let (gw, gh) = if tiny {
+                (1 + case % 4, 1 + (case / 4) % 4)
+            } else {
+                (5 + case % 23, 4 + case % 17)
+            };
+            let origin = (
+                -(s as f64) * 1.5 + [0.0, 0.5, 1.0 / 3.0][case % 3] * k as f64,
+                -3.0,
+            );
+            let grid = Grid {
+                x0: origin.0,
+                y0: origin.1,
+                s,
+                gw,
+                gh,
+            };
+            // Alpha last; zero the first and last columns and rows on some cases.
+            let n = 1 + 3 * (case % 2);
+            let planes: Vec<Vec<f32>> = (0..n)
+                .map(|_| {
+                    (0..gw * gh)
+                        .map(|c| {
+                            let (i, j) = (c % gw, c / gw);
+                            let edge = i == 0 || j == 0 || i == gw - 1 || j == gh - 1;
+                            if case % 4 < 2 && edge {
+                                0.0
+                            } else {
+                                rng.next() as f32
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let layer = Layer {
+                grid,
+                color: None,
+                planes,
+                edge: None,
+                loss: None,
+            };
+            let (nx, x0) = if tiny {
+                (1 + (case / 16) % 4, case % 5)
+            } else {
+                ((gw * s).div_ceil(k) + 3, 0)
+            };
+            let ny = (gh * s).div_ceil(k) + 3;
+            let centre = |i: usize| (i * k) as f64 + 0.5 * k as f64;
+            let tx = taps(grid.x0, s, gw, (x0..x0 + nx).map(centre));
+            let ty = taps(grid.y0, s, gh, (0..ny).map(centre));
+            let ph = Phases::of(&tx, s, k);
+            let mut xr = XRows::new(n, nx);
+            let mut up = vec![vec![0f32; nx.next_multiple_of(4)]; n];
+            for t in &ty {
+                let (s0, s1) = xr.row(&layer, *t, &tx, ph.as_ref(), &mut up);
+                // Fast's: along y, then the span from the alpha row, then along x.
+                let rows: Vec<Vec<f32>> = layer
+                    .planes
+                    .iter()
+                    .map(|p| {
+                        (0..gw)
+                            .map(|x| {
+                                t.apply(&p.iter().skip(x).step_by(gw).copied().collect::<Vec<_>>())
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let (f0, f1) = reach(&rows[n - 1], &tx);
+                if f0 < f1 {
+                    assert!(
+                        s0 <= f0 && f1 <= s1,
+                        "case {case}: span {s0}..{s1} misses {f0}..{f1}"
+                    );
+                }
+                for (pi, row) in rows.iter().enumerate() {
+                    for x in s0..s1 {
+                        let want = tx[x].apply(row);
+                        let got = up[pi][x];
+                        assert!(
+                            (got - want).abs() <= 1e-5,
+                            "case {case} plane {pi} x {x}: {got} against {want}"
+                        );
+                    }
+                }
+                rows_checked += 1;
+                small += usize::from(tiny && s0 < s1);
+            }
+        }
+        assert!(rows_checked > 1000, "{rows_checked}");
+        assert!(small > 200, "rows on small grids with alpha: {small}");
     }
 
     /// Turbo coarsens only the finest noise grids, and only for noise slow against the new cell
