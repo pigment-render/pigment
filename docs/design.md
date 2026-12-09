@@ -49,7 +49,7 @@ Across all 37 generators the filter primitives in use are only: `feTurbulence` (
 ### Built on proven parts, not from scratch
 - Start from the POC code in this repo (noise, blur, colour matrix, grain, PNG encoder, the RNG and the parity tests): it is ours and already measured.
 - Geometry and paint come from `tiny-skia` (the rasteriser inside resvg: paths, strokes, anti-aliasing, gradients, masks, clips, transforms; mature, about 85M downloads). We use it as a dependency, not a fork, so we get its fixes for free. Pigment's own code is the fast effect layers, the coarse-grid blur trick, compositing and encoding.
-- Bindings: `wasm-bindgen` for WASM and `napi-rs` for the native Node addon, both as dependencies. Their example repos are the templates for the build setup; nothing is cloned and vendored.
+- Bindings: raw WASM exports with Pigment's own small JS glue (`crates/pigment-wasm/js/`, since round 14; wasm-bindgen was used before), and `napi-rs` for the native Node addon.
 - Not a resvg fork: that would pull back the full SVG scope this design avoids.
 
 ### Packaging

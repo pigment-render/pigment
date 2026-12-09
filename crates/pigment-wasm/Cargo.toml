@@ -3,18 +3,18 @@ name = "pigment-wasm"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "WebAssembly binding for Pigment's drawing engine."
+description = "WebAssembly binding for Pigment's drawing engine: raw exports and Pigment's own JS glue (js/)."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# Exports profileTake/profileStages for bench/perf.mjs (scripts/build-wasm.sh --profile).
+# Exports pg_profile_take/pg_profile_stages (profileTake/profileStages in the glue) for
+# bench/perf.mjs (scripts/build-wasm.sh --profile).
 profile = ["pigment-render/profile"]
 
 [dependencies]
 pigment-render = { path = "../pigment-render" }
-wasm-bindgen = "=0.2.130"
 
 # Size (Task 11): tiny-skia's `log::warn!` calls, and their strings, compile to nothing in the WASM
 # build, which never installs a logger. Native builds keep their logging.
