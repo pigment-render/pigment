@@ -837,10 +837,11 @@ fn composite_external(
     Ok(())
 }
 
-/// A noise source with more than [`MAX_OCTAVES`] octaves. Each octave is a pass over every
-/// pixel (and Fast builds a table per octave first), so a huge count would loop for hours (as
-/// resvg does) or exhaust memory (a trap in WASM).
-const OCTAVES: Error = Error::Invalid("noise octaves above 255");
+/// A noise source with more than [`MAX_OCTAVES`] octaves, or noise layers nested more than
+/// [`MAX_NOISE_DEPTH`] deep. Each octave is a pass over every pixel (and Fast builds a table per
+/// octave first), so a huge count would loop for hours (as resvg does) or exhaust memory; each
+/// nested level takes about 20 KB of stack in Fast, and WASM has 1 MiB. Either is a trap in WASM.
+const NOISE: Error = Error::Invalid("noise past 255 octaves or 16 nested layers");
 
 /// Check the scene before drawing anything: every external slot (in masks, children and noise
 /// shape bodies too, visible or not), the rule that a group's transform cannot go with an
@@ -871,17 +872,13 @@ fn check_in(ops: &[Op], ctx: &Ctx, noise: usize) -> Result<(), Error> {
                 check_in(children, ctx, noise)?;
             }
             Op::NoiseLayers { opts, shape } => {
-                if opts.sources.iter().any(|s| s.octaves > MAX_OCTAVES) {
-                    return Err(OCTAVES);
-                }
-                if noise == MAX_NOISE_DEPTH {
-                    // Each level takes about 20 KB of stack in Fast: deeper nesting would exhaust
-                    // WASM's 1 MiB (a trap).
-                    return Err(Error::Invalid("noise layers nested more than 16 deep"));
+                if noise == MAX_NOISE_DEPTH || opts.sources.iter().any(|s| s.octaves > MAX_OCTAVES)
+                {
+                    return Err(NOISE);
                 }
                 check_in(shape, ctx, noise + 1)?
             }
-            Op::Grain(g) if g.source.octaves > MAX_OCTAVES => return Err(OCTAVES),
+            Op::Grain(g) if g.source.octaves > MAX_OCTAVES => return Err(NOISE),
             Op::Fill { .. } | Op::Stroke { .. } | Op::Grain(_) => {}
         }
     }
