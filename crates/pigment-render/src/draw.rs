@@ -121,7 +121,10 @@ fn fill_path(
         &moved
     };
     if let Some(m) = mine {
+        // Before the far-path guard: `raster::fill_path` takes only paths inside a pixmap under
+        // 8192 px, where `in_range` always holds. A wider own filler (S3) must keep that true.
         if raster::fill_path(canvas, path, rule == ts::FillRule::EvenOdd, m) {
+            debug_assert!(in_range(path.bounds(), canvas.width(), canvas.height()));
             return;
         }
         if !ts.is_identity() {
