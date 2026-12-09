@@ -2002,6 +2002,28 @@ fn noise_planes(
         }
     }
     let flat: Vec<bool> = layers.iter().map(|l| flat_matrix(&l.matrix)).collect();
+    // A flat layer whose alpha row reads one channel `c` alone (every other coefficient a signed
+    // zero on a finite channel, whose samples are 0 or more): `(v_c m_c + z) + m_19`, the
+    // matrix's sum to the bit. The other terms are signed zeros (each the sign of its
+    // coefficient) and add up to `z`: +0 if any is +0, else -0 (`x + -0` is `x`; `x + +0` is `x`
+    // but for `-0`, so a +0 anywhere in the sum leaves `v_c m_c + 0`).
+    let one: Vec<Option<(usize, f32)>> = layers
+        .iter()
+        .zip(&flat)
+        .map(|(l, &f)| {
+            let m = &l.matrix[15..19];
+            let terms: Vec<usize> = (0..4).filter(|&c| m[c] != 0.0 || !t.finite(c)).collect();
+            let plus = (0..4).any(|d| m[d].to_bits() == 0);
+            match terms[..] {
+                [c] if f => Some((c, if plus { 0.0 } else { -0.0 })),
+                _ => None,
+            }
+        })
+        .collect();
+    // The channels whose 0..1 values a layer reads: all of them unless it reads one alone.
+    // Alpha sampled only to pick the cells sampled `q` x `q` times keeps its levels alone.
+    let units: [bool; 4] =
+        std::array::from_fn(|c| one.iter().any(|o| o.is_none_or(|(d, _)| d == c)));
     let mut planes = Vec::with_capacity(layers.len());
     for &f in &flat {
         let n = if f { 1 } else { 4 };
@@ -2015,7 +2037,7 @@ fn noise_planes(
     // levels; the shape's alpha; a flat layer's row. Padded to whole groups of four cells.
     let gw4 = g.gw.next_multiple_of(4);
     let mut v: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0.0; gw4]);
-    let (mut lev3, mut lev) = (vec![0f32; gw4], vec![0f32; gw4]);
+    let mut lev3 = vec![0f32; gw4];
     let frac = M4::splat(if fractal { !0 } else { 0 });
     let mut sa_row = vec![0f32; gw4];
     let mut out_row = vec![0f32; gw4];
@@ -2055,14 +2077,18 @@ fn noise_planes(
         for &c in &chans {
             let vc = &mut v[c].as_chunks_mut::<4>().0[g0..g1];
             // Alpha's levels are kept, for the cells sampled `q` x `q` times.
-            let lv = if c == 3 { &mut lev3 } else { &mut lev };
-            let lv = &mut lv.as_chunks_mut::<4>().0[g0..g1];
+            let lv = &mut lev3.as_chunks_mut::<4>().0[g0..g1];
+            let (keep, unit) = (c == 3, units[c]);
             for (x, lv) in vc.iter_mut().zip(lv) {
                 let s = V4::load(x).mul(v255);
                 let n = s.add(v255).mul(half).select(frac, s);
                 let l = n.clamp(v0, v255).add(half).floor();
-                l.store(lv);
-                l.div(v255).store(x);
+                if keep {
+                    l.store(lv);
+                }
+                if unit {
+                    l.div(v255).store(x);
+                }
             }
         }
         if q > 1 {
@@ -2074,7 +2100,7 @@ fn noise_planes(
         }
         sa_row[..g.gw].copy_from_slice(row);
         let base = j * g.gw;
-        for ((l, &f), p) in layers.iter().zip(&flat).zip(planes.iter_mut()) {
+        for (((l, &f), one), p) in layers.iter().zip(&flat).zip(&one).zip(planes.iter_mut()) {
             let (m, k1) = (&l.matrix, l.opacity);
             if f {
                 // `trunc8(k1 row(v, 15) sa)` where the shape shows, as below.
@@ -2084,17 +2110,26 @@ fn noise_planes(
                 let sa = sa_row.as_chunks::<4>().0;
                 let vs: [&[[f32; 4]]; 4] = std::array::from_fn(|c| v[c].as_chunks::<4>().0);
                 let out = out_row.as_chunks_mut::<4>().0;
-                for k in g0..g1 {
-                    let r = V4::load(&vs[0][k])
-                        .mul(mv[0])
-                        .add(V4::load(&vs[1][k]).mul(mv[1]))
-                        .add(V4::load(&vs[2][k]).mul(mv[2]))
-                        .add(V4::load(&vs[3][k]).mul(mv[3]))
-                        .add(mv[4]);
-                    let sa = V4::load(&sa[k]);
-                    trunc8(k1v.mul(trunc8(r)).mul(sa))
-                        .keep(sa.gt0())
-                        .store(&mut out[k]);
+                let tail = |r: V4, sa: &[f32; 4], o: &mut [f32; 4]| {
+                    let sa = V4::load(sa);
+                    trunc8(k1v.mul(trunc8(r)).mul(sa)).keep(sa.gt0()).store(o);
+                };
+                if let Some((c, z)) = *one {
+                    let (mc, z) = (V4::splat(m[15 + c]), V4::splat(z));
+                    for k in g0..g1 {
+                        let r = V4::load(&vs[c][k]).mul(mc).add(z).add(mv[4]);
+                        tail(r, &sa[k], &mut out[k]);
+                    }
+                } else {
+                    for k in g0..g1 {
+                        let r = V4::load(&vs[0][k])
+                            .mul(mv[0])
+                            .add(V4::load(&vs[1][k]).mul(mv[1]))
+                            .add(V4::load(&vs[2][k]).mul(mv[2]))
+                            .add(V4::load(&vs[3][k]).mul(mv[3]))
+                            .add(mv[4]);
+                        tail(r, &sa[k], &mut out[k]);
+                    }
                 }
                 p[0][base + i0..=base + i1].copy_from_slice(&out_row[i0..=i1]);
             } else {
@@ -3977,8 +4012,11 @@ mod tests {
                     }
                 };
                 match kind {
-                    // A one-channel tint, as the nebula's.
+                    // A one-channel tint, as the nebula's (or with -0 for every 0).
                     0 | 1 => {
+                        if kind == 1 {
+                            m = [-0.0; 20];
+                        }
                         m[4] = r(0.0, 1.0) as f32;
                         m[9] = r(0.0, 1.0) as f32;
                         m[14] = r(0.0, 1.0) as f32;
