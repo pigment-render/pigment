@@ -16,6 +16,13 @@ pub const MAGIC: [u8; 4] = *b"PGM1";
 pub const MAX_SIZE: u32 = 8192;
 /// Most containers (group body, mask body, noise shape body) open at once.
 pub const MAX_DEPTH: usize = 256;
+/// Most octaves a noise source may ask for; the renderer refuses a scene with more
+/// (`Error::Invalid`). Skia's limit: past it Chrome draws no noise.
+pub const MAX_OCTAVES: u32 = 255;
+/// Most noise layers nested in each other's shape bodies; the renderer refuses a scene with more
+/// (`Error::Invalid`). Each level takes about 20 KB of WASM's 1 MiB stack in Fast.
+pub const MAX_NOISE_DEPTH: usize = 16;
+
 /// Op codes. `END` closes the buffer and must be its last byte.
 pub mod op {
     pub const END: u8 = 0;
