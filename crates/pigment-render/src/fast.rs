@@ -2091,14 +2091,20 @@ fn noise_planes(
                 }
             }
         }
+        sa_row[..g.gw].copy_from_slice(row);
         if q > 1 {
-            for i in i0..=i1 {
-                if row[i] > 0.0 && lev3[i] < a_min {
-                    fine_cells.push(j * g.gw + i);
+            // The cells where the shape shows (only those of `i0..=i1` do; the padding is 0) and
+            // alpha's level is under `a_min`, four at a time, in order.
+            let (lv, sa) = (lev3.as_chunks::<4>().0, sa_row.as_chunks::<4>().0);
+            let (amin, zero) = (F4::splat(a_min), F4::splat(0.0));
+            for k in g0..g1 {
+                let mut m = F4::load(&lv[k]).lt(amin) & zero.lt(F4::load(&sa[k]));
+                while m != 0 {
+                    fine_cells.push(j * g.gw + k * 4 + m.trailing_zeros() as usize);
+                    m &= m - 1;
                 }
             }
         }
-        sa_row[..g.gw].copy_from_slice(row);
         let base = j * g.gw;
         for (((l, &f), one), p) in layers.iter().zip(&flat).zip(&one).zip(planes.iter_mut()) {
             let (m, k1) = (&l.matrix, l.opacity);

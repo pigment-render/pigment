@@ -8,7 +8,8 @@
 //! `min` and `max` are only used on values that are not NaN. `max_num` and `min_num` are `max` and `min` that take `o`
 //! where `self` is NaN, on every target (`o` must not be NaN). `clamp` is `f32::clamp` lane by
 //! lane, on every target: `lo` where `self < lo`, then `hi` where above `hi`, so a NaN or a
-//! negative zero passes through.
+//! negative zero passes through. `lt` gives the lanes where `self < o` as bits 0 to 3 (lane 0
+//! in bit 0); a NaN lane is not less.
 
 #[cfg(target_arch = "aarch64")]
 mod imp {
@@ -68,6 +69,14 @@ mod imp {
         #[inline(always)]
         pub fn div(self, o: Self) -> Self {
             unsafe { F4(vdivq_f32(self.0, o.0)) }
+        }
+        #[inline(always)]
+        pub fn lt(self, o: Self) -> u32 {
+            unsafe {
+                let m = vcltq_f32(self.0, o.0);
+                let w: [u32; 4] = [1, 2, 4, 8];
+                vaddvq_u32(vandq_u32(m, vld1q_u32(w.as_ptr())))
+            }
         }
         #[inline(always)]
         pub fn floor(self) -> Self {
@@ -177,6 +186,10 @@ mod imp {
         #[inline(always)]
         pub fn div(self, o: Self) -> Self {
             F4(f32x4_div(self.0, o.0))
+        }
+        #[inline(always)]
+        pub fn lt(self, o: Self) -> u32 {
+            u32::from(i32x4_bitmask(f32x4_lt(self.0, o.0)))
         }
         #[inline(always)]
         pub fn floor(self) -> Self {
@@ -300,6 +313,10 @@ mod imp {
         #[inline(always)]
         pub fn div(self, o: Self) -> Self {
             F4(std::array::from_fn(|i| self.0[i] / o.0[i]))
+        }
+        #[inline(always)]
+        pub fn lt(self, o: Self) -> u32 {
+            (0..4).fold(0, |m, i| m | u32::from(self.0[i] < o.0[i]) << i)
         }
         #[inline(always)]
         pub fn floor(self) -> Self {
