@@ -229,10 +229,9 @@ pub(crate) fn linear(
 }
 
 /// `average_gradient_color`: the colour a degenerate reflected or repeated linear gradient
-/// paints. `None` when it falls outside 0..1, where tiny-skia panics unwrapping it. `None`
-/// declines the fill, so the fallback to tiny-skia inherits that panic: this copy neither adds
-/// nor removes it. The average is a weighted mean of clamped colours, so only rounding could
-/// push it out.
+/// paints. `None` when it falls outside 0..1, where tiny-skia panics unwrapping it: the fill
+/// then draws nothing, a deliberate deviation (docs/command-buffer.md, "Paints tiny-skia cannot
+/// make"). The average is a weighted mean of clamped colours, so only rounding could push it out.
 fn average(stops: &[(f32, Color)]) -> Option<Color> {
     let rgba = |c: Color| [c.red(), c.green(), c.blue(), c.alpha()];
     let mut blend = [0f32; 4];
@@ -1026,7 +1025,6 @@ pub(crate) mod tests {
     #[derive(Default, Debug)]
     struct Tally {
         drawn: std::collections::BTreeMap<&'static str, usize>,
-        not_contained: usize,
         nothing: usize,
         /// Drawn gradients with more than [`INLINE_STOPS`] intervals.
         many_stops: usize,
@@ -1094,11 +1092,7 @@ pub(crate) mod tests {
         let Some(dev) = path.clone().transform(device) else {
             return;
         };
-        if !raster::fill_path(&mut got.as_mut(), &dev, even_odd, &paint) {
-            t.not_contained += 1;
-            assert!(got.data() == bg.data(), "{case}: declined after drawing");
-            return;
-        }
+        raster::fill_path(&mut got.as_mut(), &dev, even_odd, &paint, &mut |_| None);
         let mut want = bg.clone();
         let ts_paint = ts::Paint {
             shader,

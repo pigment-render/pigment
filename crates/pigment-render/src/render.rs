@@ -759,8 +759,7 @@ pub(crate) fn content_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Opti
 
 /// Draw `layer` (placed at `b`) onto `tgt` with `opacity`, the way resvg composites a group layer:
 /// a pattern of the layer filling its box. On a cell grid, `b` is whole cells of it. Pigment's
-/// own blend with tiny-skia's bytes ([`layer::draw_over`]); tiny-skia's pattern fill past its
-/// offset limit.
+/// own blend with tiny-skia's bytes ([`layer::composite`]).
 pub(crate) fn composite(tgt: &mut Target, layer: &ts::Pixmap, b: Bounds, opacity: f32) {
     let _p = profile::span(Stage::Composite);
     let s = i64::from(tgt.scale);
@@ -768,32 +767,7 @@ pub(crate) fn composite(tgt: &mut Target, layer: &ts::Pixmap, b: Bounds, opacity
         (b.x0 - i64::from(tgt.ox)) / s,
         (b.y0 - i64::from(tgt.oy)) / s,
     );
-    if layer::draw_over(&mut tgt.pm, layer.as_ref(), dx, dy, opacity) {
-        return;
-    }
-    let (dx, dy) = (dx as f32, dy as f32);
-    let Some(rect) = ts::Rect::from_xywh(dx, dy, layer.width() as f32, layer.height() as f32)
-    else {
-        return;
-    };
-    let paint = ts::Paint {
-        shader: ts::Pattern::new(
-            layer.as_ref(),
-            ts::SpreadMode::Pad,
-            ts::FilterQuality::Bilinear,
-            opacity,
-            ts::Transform::from_translate(dx, dy),
-        ),
-        anti_alias: true,
-        ..ts::Paint::default()
-    };
-    tgt.pm.fill_path(
-        &ts::PathBuilder::from_rect(rect),
-        &paint,
-        ts::FillRule::Winding,
-        ts::Transform::identity(),
-        None,
-    );
+    layer::composite(&mut tgt.pm, layer.as_ref(), dx, dy, opacity);
 }
 
 /// Composite a checked external image source-over at its bounds.
@@ -828,18 +802,9 @@ fn composite_external(
     }
     let src = fixed.as_deref().unwrap_or(rgba);
     if let Some(img) = ts::PixmapRef::from_bytes(src, w, h) {
-        // tiny-skia's `draw_pixmap` bytes, drawn by Pigment within its offset limit.
+        // tiny-skia's `draw_pixmap` bytes.
         let (x, y) = (bounds.x as i32 - tgt.ox, bounds.y as i32 - tgt.oy);
-        if !layer::draw_over(&mut tgt.pm, img, x.into(), y.into(), 1.0) {
-            tgt.pm.draw_pixmap(
-                x,
-                y,
-                img,
-                &ts::PixmapPaint::default(),
-                ts::Transform::identity(),
-                None,
-            );
-        }
+        layer::draw_pixmap(&mut tgt.pm, img, x, y);
     }
     if let Some(v) = fixed {
         pool.give(v);

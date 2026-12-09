@@ -75,8 +75,8 @@ pub(crate) fn fill(
     {
         // A rect over the whole canvas (the nebula's sky, a mask's white): tiny-skia's bytes,
         // every pixel at full coverage (`crate::raster::fill_cover`, `fill_cover_solid`). A rect
-        // reaching past `PAIR_EXTENT` goes to tiny-skia, which drops one reaching about 5.4e8
-        // pixels out.
+        // reaching past `PAIR_EXTENT` takes the general fill, which (as tiny-skia's) drops one
+        // reaching about 5.4e8 pixels out.
         match mine {
             raster::Paint::Radial(g) => raster::fill_cover(canvas, &g, None),
             raster::Paint::Gradient(g) => crate::gradient::fill_cover(canvas, &g),
@@ -87,25 +87,54 @@ pub(crate) fn fill(
     let Some(path) = path(shape) else {
         return;
     };
-    let mine = raster_paint(paint, opts.opacity, ts);
-    let Some(paint) = ts_paint(paint, opts.opacity) else {
+    // `None` only where tiny-skia's shader draws nothing (or, for one degenerate gradient, where
+    // tiny-skia panics: docs/command-buffer.md, "Paints tiny-skia cannot make").
+    let Some(mine) = raster_paint(paint, opts.opacity, ts) else {
         return;
     };
     profile::retag(&p, || path_stage(&path, ts));
-    fill_path(canvas, &path, paint, mine.as_ref(), fill_rule(shape), ts);
+    fill_path(
+        canvas,
+        &path,
+        &mine,
+        &mut tiled(paint, opts.opacity, ts),
+        fill_rule(shape),
+        ts,
+    );
 }
 
-/// tiny-skia's anti-aliased `fill_path`, except that a path it would walk past the pixmap with
-/// draws nothing (see [`in_range`]). The steps it takes for a transform are taken here
-/// (the path and the shader moved to device space, then filled with the identity), so the bytes
-/// are its own and nothing is done twice. With `mine` (the same paint for `crate::raster`), a
-/// path within `crate::raster::FAR` pixels is filled by `crate::raster::fill_path`, with the
-/// same bytes (clipped to the pixmap, and tiled for a solid colour, as tiny-skia does).
+/// For [`fill_path`] on a tiled pixmap: `paint` at `opacity` for each tile, its gradient moved as
+/// tiny-skia moves the shader (by the fill's transform `ts`, then the tile moves so far).
+fn tiled(
+    paint: &Paint,
+    opacity: f32,
+    ts: ts::Transform,
+) -> impl FnMut(&[ts::Transform]) -> Option<raster::Paint> {
+    let mut all = Vec::new();
+    move |moves| {
+        all.clear();
+        if !ts.is_identity() {
+            all.push(ts);
+        }
+        all.extend_from_slice(moves);
+        let hair = Hair {
+            opacity: None,
+            moves: &all,
+        };
+        own_paint(paint, opacity, ts, Some(hair))
+    }
+}
+
+/// tiny-skia's anti-aliased `fill_path` of `path` (user space) under `ts`, drawn by
+/// `crate::raster::fill_path` with `mine` (and `tile_paint` per tile of a pixmap over 8191 pixels
+/// a side), except that a path it would walk past the pixmap with draws nothing (see
+/// [`in_range`]). The steps it takes for a transform are taken here (the path moved to device
+/// space, then filled with the identity), so the bytes are its own.
 fn fill_path(
     canvas: &mut ts::PixmapMut,
     path: &ts::Path,
-    mut paint: ts::Paint,
-    mine: Option<&raster::Paint>,
+    mine: &raster::Paint,
+    tile_paint: &mut dyn FnMut(&[ts::Transform]) -> Option<raster::Paint>,
     rule: ts::FillRule,
     ts: ts::Transform,
 ) {
@@ -116,27 +145,19 @@ fn fill_path(
         let Some(p) = path.clone().transform(ts) else {
             return;
         };
-        if mine.is_none() {
-            paint.shader.transform(ts);
-        }
         moved = p;
         &moved
     };
-    if let Some(m) = mine {
-        // Before the far-path guard: `raster::fill_path` takes only paths within `raster::FAR`
-        // pixels, where `in_range` always holds (`tests::in_range_holds_within_far`).
-        if raster::fill_path(canvas, path, rule == ts::FillRule::EvenOdd, m) {
-            debug_assert!(in_range(path.bounds(), canvas.width(), canvas.height()));
-            return;
-        }
-        if !ts.is_identity() {
-            paint.shader.transform(ts);
-        }
-    }
     if !in_range(path.bounds(), canvas.width(), canvas.height()) {
         return;
     }
-    canvas.fill_path(path, &paint, rule, ts::Transform::identity(), None);
+    raster::fill_path(
+        canvas,
+        path,
+        rule == ts::FillRule::EvenOdd,
+        mine,
+        tile_paint,
+    );
 }
 
 /// tiny-skia's largest tile side: it fills a wider or taller pixmap one tile at a time.
@@ -157,7 +178,7 @@ const TILE: u32 = 8191;
 /// whose stale edges stay on the runs, or a saturated box whose spans on the pixmap's rows stay
 /// left of its end, draws (wrong coverage, or the right pixels) where this declines
 /// (`tests/r_robust.rs`, `far_*`). Exactness would need tiny-skia's edge builder and walk.
-fn in_range(b: ts::Rect, w: u32, h: u32) -> bool {
+pub(crate) fn in_range(b: ts::Rect, w: u32, h: u32) -> bool {
     let tiled = w > TILE || h > TILE;
     let (mut l, mut t, mut r, mut bt) = (b.left(), b.top(), b.right(), b.bottom());
     let mut y = 0;
@@ -233,7 +254,7 @@ const PAIR_EXTENT: f32 = (1 << 24) as f32;
 
 /// Whether `rect`'s device extents under `ts` (a scale and translate, mapped as
 /// `crate::raster::covers` maps them) are all within [`PAIR_EXTENT`] pixels: past it, a
-/// covering rect is left to tiny-skia's anti-aliased fill, which drops a rect reaching about
+/// covering rect is left to the general anti-aliased fill, which drops a rect reaching about
 /// 5.4e8 pixels out (`crate::raster::fill_cover` would not know).
 fn near(rect: ts::Rect, ts: ts::Transform) -> bool {
     let ends = [
@@ -296,9 +317,9 @@ pub(crate) fn fill_pair(
     true
 }
 
-/// `paint` at `opacity` for `crate::raster`, drawn with `ts`: the shader [`ts_paint`] makes,
+/// `paint` at `opacity` for `crate::raster`, drawn with `ts`: the shader tiny-skia makes (`ts_paint`),
 /// as `crate::raster` or `crate::gradient` copies it (a solid colour, any linear or radial
-/// gradient). `None` exactly when [`ts_paint`] is `None` or tiny-skia's shader draws nothing.
+/// gradient). `None` exactly when `ts_paint` is `None` or tiny-skia's shader draws nothing.
 fn raster_paint(paint: &Paint, opacity: f32, ts: ts::Transform) -> Option<raster::Paint> {
     own_paint(paint, opacity, ts, None)
 }
@@ -433,9 +454,9 @@ fn own_paint(
     })
 }
 
-/// `stops` as [`ts_stops`] makes them (clamped colours with `opacity`, offsets made
+/// `stops` as `ts_stops` makes them (clamped colours with `opacity`, offsets made
 /// non-decreasing), in `small` (or `big`, when there are more), and the last stop's colour.
-/// `None` when there are none, or a colour is not valid (as [`ts_stops`]).
+/// `None` when there are none, or a colour is not valid (as `ts_stops`).
 fn own_stops<'a>(
     stops: &[Stop],
     opacity: f32,
@@ -477,9 +498,6 @@ pub(crate) fn stroke(
     let Some(path) = path(shape) else {
         return;
     };
-    let Some(ts_paint) = ts_paint(paint, opts.opacity) else {
-        return;
-    };
     profile::retag(&p, || path_stage(&path, ts));
     // tiny-skia's `stroke_path`: dash, then a hairline, or an outline filled.
     let res_scale = ts::PathStroker::compute_resolution_scale(&ts);
@@ -511,12 +529,15 @@ pub(crate) fn stroke(
     ) else {
         return;
     };
-    let mine = raster_paint(paint, opts.opacity, ts);
+    let Some(mine) = raster_paint(paint, opts.opacity, ts) else {
+        return;
+    };
+    let tile_paint = &mut tiled(paint, opts.opacity, ts);
     fill_path(
         canvas,
         &outline,
-        ts_paint,
-        mine.as_ref(),
+        &mine,
+        tile_paint,
         ts::FillRule::Winding,
         ts,
     );
@@ -829,7 +850,9 @@ fn dash(array: &[f32], offset: f32) -> Option<crate::dash::Dash> {
     crate::dash::Dash::new(list, offset)
 }
 
-/// tiny-skia's paint for `paint` at `opacity`, or `None` when it paints nothing.
+/// tiny-skia's paint for `paint` at `opacity`, or `None` when it paints nothing: the oracle
+/// [`own_paint`] is tested against.
+#[cfg(test)]
 pub(crate) fn ts_paint(paint: &Paint, opacity: f32) -> Option<ts::Paint<'static>> {
     let opacity = unit(opacity);
     if opacity == 0.0 {
@@ -903,6 +926,7 @@ fn gradient_transform(t: &Option<Matrix>) -> Option<ts::Transform> {
 /// Stops with clamped colours and offsets made non-decreasing (SVG: each offset is at least the
 /// one before it), with `opacity` folded into alpha, and the last stop's colour. `None` when there
 /// are none.
+#[cfg(test)]
 fn ts_stops(stops: &[Stop], opacity: f32) -> Option<(Vec<ts::GradientStop>, ts::Color)> {
     let last = color(&stops.last()?.color, opacity)?;
     let mut prev = 0.0f32;
@@ -1208,12 +1232,11 @@ mod tests {
         }
     }
 
-    /// `in_range` holds for every box within `raster::FAR` pixels of the origin, on small, tall,
-    /// edge-sized and tiled pixmaps (one and many tiles), so `crate::raster::fill_path`, which
-    /// draws only such boxes, never draws a path the far-path guard declines.
+    /// `in_range` holds for every box within 2^26 pixels of the origin, on small, tall,
+    /// edge-sized and tiled pixmaps (one and many tiles): the guard declines nothing near.
     #[test]
     fn in_range_holds_within_far() {
-        let f = raster::FAR;
+        let f = NEAR;
         let ends = [
             -f,
             -f.next_down() / 2.0,
@@ -1252,19 +1275,28 @@ mod tests {
         }
     }
 
-    /// The far paths of [`far_path`] at extents within `raster::FAR`, now drawn by
-    /// `crate::raster` (clipped, and tiled on the 8200-wide pixmap): tiny-skia's bytes.
+    /// 2^26 pixels: within it `in_range` always holds (`in_range_holds_within_far`).
+    const NEAR: f32 = (1 << 26) as f32;
+
+    /// [`fill_path`] with a solid colour, as `fill` calls it.
+    fn fill_solid(pm: &mut ts::PixmapMut, path: &ts::Path, c: ts::Color, ts: ts::Transform) {
+        let mine = raster::Paint::Solid(c);
+        fill_path(pm, path, &mine, &mut |_| None, ts::FillRule::Winding, ts);
+    }
+
+    /// The far paths of [`far_path`] at extents within 2^26 pixels (clipped, and tiled on the
+    /// 8200-wide pixmap): tiny-skia's bytes.
     #[test]
     fn far_paths_within_far_match_tiny_skia() {
+        let c = ts::Color::from_rgba8(200, 10, 10, 200);
         let paint = ts::Paint {
-            shader: ts::Shader::SolidColor(ts::Color::from_rgba8(200, 10, 10, 200)),
+            shader: ts::Shader::SolidColor(c),
             anti_alias: true,
             ..ts::Paint::default()
         };
-        let mine = raster::Paint::Solid(ts::Color::from_rgba8(200, 10, 10, 200));
         let mut own = 0;
         for kind in 0..FAR_KINDS {
-            for t in [40.0, 1e4, 4.19e6, 4.2e6, 3e7, raster::FAR / 1.5] {
+            for t in [40.0, 1e4, 4.19e6, 4.2e6, 3e7, NEAR / 1.5] {
                 for &(w, h) in &FAR_SIZES {
                     let (path, ts) = far_path(kind, t);
                     let dev = path.clone().transform(ts).unwrap();
@@ -1273,17 +1305,9 @@ mod tests {
                     if !in_range(b, w, h) {
                         continue;
                     }
-                    let near = [b.left(), b.top(), b.right(), b.bottom()];
-                    own += usize::from(near.iter().all(|v| v.abs() <= raster::FAR));
+                    own += 1;
                     let mut got = ts::Pixmap::new(w, h).unwrap();
-                    fill_path(
-                        &mut got.as_mut(),
-                        &path,
-                        paint.clone(),
-                        Some(&mine),
-                        ts::FillRule::Winding,
-                        ts,
-                    );
+                    fill_solid(&mut got.as_mut(), &path, c, ts);
                     let mut want = ts::Pixmap::new(w, h).unwrap();
                     want.fill_path(&path, &paint, ts::FillRule::Winding, ts, None);
                     assert!(got.data() == want.data(), "kind {kind} extent {t} {w}x{h}");
@@ -1291,6 +1315,90 @@ mod tests {
             }
         }
         assert!(own > 200, "{own}");
+    }
+
+    /// On pixmaps tiny-skia tiles (8192 pixels or more a side), fills and strokes with random
+    /// solid and gradient paints across the seams between tiles: each gradient is moved per
+    /// tile as tiny-skia moves its shader (`tiled`), with tiny-skia's bytes.
+    #[test]
+    fn tiled_gradients_match_tiny_skia() {
+        use crate::cmd::{LineCap, LineJoin, StrokeStyle};
+        let mut rng = Rng::new(91.0);
+        let (mut gradients, mut strokes) = (0, 0);
+        let pixmaps = [
+            (8200u32, 24u32, (8191.0f32, 0.0f32)),
+            (24, 8200, (0.0, 8191.0)),
+            (16_400, 12, (16_382.0, 0.0)),
+        ];
+        for (w, h, seam) in pixmaps {
+            let mut bg = ts::Pixmap::new(w, h).unwrap();
+            bg.fill(ts::Color::from_rgba8(20, 90, 160, 200));
+            for i in 0..60 {
+                let paint = crate::hairline::tests::random_paint(&mut rng, 40.0);
+                let s = rng.range(0.5, 1.5) as f32;
+                let skew = if i % 2 == 0 {
+                    0.0
+                } else {
+                    rng.range(-0.3, 0.3) as f32
+                };
+                let at = |v: f32, rng: &mut Rng| v - 20.0 * s + rng.range(-12.0, 12.0) as f32;
+                let (tx, ty) = (at(seam.0, &mut rng), at(seam.1, &mut rng));
+                let base = ts::Transform::from_row(s, 0.0, skew, s, tx, ty);
+                let shape = match i % 3 {
+                    0 => Shape::Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 40.0,
+                        h: 30.0,
+                        rx: 0.0,
+                    },
+                    1 => Shape::Ellipse {
+                        cx: 20.0,
+                        cy: 15.0,
+                        rx: 20.0,
+                        ry: 12.0,
+                    },
+                    _ => Shape::Rect {
+                        x: 2.0,
+                        y: 3.0,
+                        w: 36.0,
+                        h: 25.0,
+                        rx: 6.0,
+                    },
+                };
+                let opacity = if i % 4 == 0 { rng.next() as f32 } else { 1.0 };
+                let opts = DrawOpts {
+                    opacity,
+                    transform: None,
+                };
+                let Some(tsp) = ts_paint(&paint, opacity) else {
+                    continue;
+                };
+                gradients += usize::from(!matches!(paint, Paint::Solid(_)));
+                let p = path(&shape).unwrap();
+                let (mut want, mut got) = (bg.clone(), bg.clone());
+                if i % 5 == 4 {
+                    let style = StrokeStyle {
+                        width: rng.range(1.5, 6.0) as f32,
+                        dash: Vec::new(),
+                        dash_offset: 0.0,
+                        cap: LineCap::Butt,
+                        join: LineJoin::Miter,
+                    };
+                    want.stroke_path(&p, &tsp, &ts_stroke(&style).unwrap(), base, None);
+                    stroke(&mut got.as_mut(), &shape, &paint, &style, &opts, base);
+                    strokes += 1;
+                } else {
+                    want.fill_path(&p, &tsp, ts::FillRule::Winding, base, None);
+                    fill(&mut got.as_mut(), &shape, &paint, &opts, base);
+                }
+                assert!(
+                    got.data() == want.data(),
+                    "{w}x{h} case {i}: {paint:?} {base:?}"
+                );
+            }
+        }
+        assert!(gradients > 100 && strokes > 20, "{gradients} {strokes}");
     }
 
     /// A device-space path reaching `t` pixels out (`kind` picks which way), and its transform.
@@ -1394,8 +1502,6 @@ mod tests {
             anti_alias: true,
             ..ts::Paint::default()
         };
-        // The same colour for `crate::raster`, which declines every far path.
-        let mine = raster::Paint::Solid(ts::Color::from_rgba8(200, 10, 10, 200));
         let exe = std::env::current_exe().unwrap();
         let (mut drawn, mut declined, mut panics) = (0, 0, 0);
         for kind in 0..FAR_KINDS {
@@ -1403,14 +1509,8 @@ mod tests {
                 for (size, &(w, h)) in FAR_SIZES.iter().enumerate() {
                     let (path, ts) = far_path(kind, t);
                     let mut got = ts::Pixmap::new(w, h).unwrap();
-                    fill_path(
-                        &mut got.as_mut(),
-                        &path,
-                        paint.clone(),
-                        Some(&mine),
-                        ts::FillRule::Winding,
-                        ts,
-                    );
+                    let c = ts::Color::from_rgba8(200, 10, 10, 200);
+                    fill_solid(&mut got.as_mut(), &path, c, ts);
                     let dev = path.clone().transform(ts).unwrap();
                     if in_range(dev.bounds(), w, h) {
                         let mut want = ts::Pixmap::new(w, h).unwrap();
@@ -1450,8 +1550,8 @@ mod tests {
     /// No paint is declined where tiny-skia draws: for random paints (solids, linear and radial
     /// gradients with 1 to 64 stops, every spread, gradient transforms from ordinary to so small
     /// that the device-to-gradient transform is not finite), opacities and drawing transforms,
-    /// [`own_paint`] (a fill's, and a hairline's, tiled or not) is `None` only when [`ts_paint`]
-    /// is, or when tiny-skia's fill with that paint leaves the pixmap as it was. Fills of the
+    /// [`own_paint`] (a fill's, and a hairline's, tiled or not) is `None` whenever [`ts_paint`]
+    /// is, and only when it is, or when tiny-skia's fill with that paint leaves the pixmap as it was. Fills of the
     /// same paints through [`fill`] draw tiny-skia's bytes.
     #[test]
     fn paints_decline_only_where_tiny_skia_draws_nothing() {
@@ -1520,6 +1620,12 @@ mod tests {
             if let Some(p) = &tsp {
                 want.fill_path(&path(&shape).unwrap(), p, ts::FillRule::Winding, base, None);
             }
+            // Nothing gates on tiny-skia's paint at runtime: where it makes none, neither does
+            // this.
+            assert!(
+                tsp.is_some() || mine.iter().all(Option::is_none),
+                "case {i}: drew where tiny-skia makes no paint: {paint:?} {base:?}"
+            );
             for m in &mine {
                 if m.is_none() {
                     assert!(

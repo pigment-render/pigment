@@ -262,15 +262,17 @@ through to the renderer, which handles them:
 
 ### Far paths
 
-Pigment fills with tiny-skia, which rounds a path's device-space box out to whole pixels in
+Pigment's fill copies tiny-skia's, which rounds a path's device-space box out to whole pixels in
 32-bit integers. Far enough out that arithmetic overflows: tiny-skia then aborts on some paths and
 draws wrong coverage on others (resvg, which uses it, does the same). Telling the two apart would
 take tiny-skia's own scan conversion, so Pigment draws nothing for every fill where the overflow
 changes what tiny-skia does. This is a deliberate deviation from tiny-skia and resvg. It needs a
 device coordinate past about ±5e8 pixels; nothing nearer is affected.
 
-The exact condition, for a fill, and for a stroke wider than a pixel (drawn as a filled outline;
-hairlines are not affected). Take the path's box in device pixels (after its transform), rounded
+The exact condition, for a fill, for a stroke wider than a pixel (drawn as a filled outline;
+hairlines are not affected), and for the two things tiny-skia draws as an anti-aliased fill of a
+rect: a group layer composited onto its parent, and grain whose tile does not land on whole
+pixels (the rect is the layer's box, or the canvas, in the target's pixels). Take the path's box in device pixels (after its transform), rounded
 out to whole pixels, each edge held to ±2,147,483,520. A pixmap wider or taller than 8191 pixels
 is checked one 8191-pixel tile at a time, as tiny-skia draws it, with the box moved onto the
 tile; if any tile fails, the whole fill draws nothing. A box that misses the tile passes.
@@ -283,6 +285,14 @@ tile; if any tile fails, the whole fill draws nothing. A box that misses the til
 - Columns: a box wider than 2,147,483,647 pixels is cut to that width from its left edge. The fill
   draws nothing when the cut box ends left of both the tile's right edge and the box's true right
   edge.
+
+### Paints tiny-skia cannot make
+
+A linear gradient whose two ends are the same point, with `spread` Reflect or Repeat, paints the
+average colour of its stops. tiny-skia 0.12 computes that average in f32 and aborts if rounding
+puts any channel outside 0..1 (an unwrap in `average_gradient_color`); resvg does the same. Pigment
+draws nothing for such a fill or stroke. The average is a weighted mean of colours already in
+0..1, so only float rounding can push it out; no such stop list has been found by the fuzz tests.
 
 ## Worked example
 

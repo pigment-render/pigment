@@ -31,14 +31,14 @@
 //! whose pixel box leaves the pixmap has its edges clipped as `EdgeClipper` does (`crate::clip`:
 //! lines cut or projected onto the side as verticals, curves chopped at the clip), and a pixmap
 //! of 8192 pixels or more a side is filled tile by tile as `DrawTiler` does (the path moved to
-//! each 8191-pixel tile and back, solid colours only: a gradient there goes to tiny-skia, which
-//! moves its shader per tile). A path reaching more than [`FAR`] pixels out is declined, so the
-//! own fill stays within `crate::draw`'s far-path guard. An ellipse ([`Outline::ellipse_within`])
+//! each 8191-pixel tile and back, with a gradient moved along, as tiny-skia moves its shader).
+//! Since round 18 (track S6) it takes every path `crate::draw`'s far-path guard passes, with
+//! tiny-skia's own 32-bit pixel box. An ellipse ([`Outline::ellipse_within`])
 //! still needs its box inside the pixmap, and with a gradient at most [`MAX_RADIAL_SIDE`] pixels
 //! a side. A simple radial (focus on the centre, pad) is [`Radial`]; every other linear or radial
 //! gradient is `crate::gradient`'s (round 16, track S4), which picks tiny-skia's lowp or highp
-//! pipeline per shader. Otherwise [`Outline::ellipse_within`], [`fill_path`], [`Radial::new`] or
-//! `crate::gradient` declines and the caller draws with tiny-skia.
+//! pipeline per shader. Where [`Outline::ellipse_within`] or [`Radial::new`] declines, the
+//! caller takes [`fill_path`] with `crate::gradient`'s paint.
 //!
 //! Adapted from tiny-skia 0.12.0 (`scan/path_aa.rs`, `scan/path.rs`, `edge.rs`,
 //! `edge_builder.rs`, `alpha_runs.rs`, `fixed_point.rs`, `path_geometry.rs`, `pipeline/lowp.rs`,
@@ -164,7 +164,7 @@ impl Outline {
             return None;
         }
         // The outline passes through the ends of both axes: when they already span more than
-        // `max_side`, skip the arcs (a large ellipse goes to tiny-skia).
+        // `max_side`, skip the arcs (a large ellipse takes the general fill).
         let mut ends = [
             Point::from_xy(cx + rx, cy),
             Point::from_xy(cx - rx, cy),
@@ -398,62 +398,71 @@ pub(crate) fn fill(pm: &mut ts::PixmapMut, o: &Outline, paint: &Paint) {
     });
 }
 
-/// The farthest device coordinate (pixels, either way) of a path [`fill_path`] draws. Past it
-/// the path goes to tiny-skia through `draw`'s far-path guard (`draw::in_range`), which holds
-/// for every box within it: tiny-skia's supersampled row numbers wrap only for a box reaching
-/// about 2^29 pixels out (`draw::tests::in_range_holds_within_far`).
-pub(crate) const FAR: f32 = (1 << 26) as f32;
+/// tiny-skia's `is_too_big_for_math`: a path reaching past a quarter of `f32::MAX` either way
+/// draws nothing.
+const TOO_BIG: f32 = f32::MAX * 0.25;
 
 /// Fill the device-space `path` (tiny-skia's, already transformed) with `paint` under the
-/// even-odd rule or (`even_odd` false) non-zero, anti-aliased, source-over onto `pm`: `true`
-/// when done, with the bytes tiny-skia's `fill_path` writes (nothing, when it draws nothing).
-/// A path crossing the pixmap's edge has its edges clipped as tiny-skia clips them
+/// even-odd rule or (`even_odd` false) non-zero, anti-aliased, source-over onto `pm`, with the
+/// bytes tiny-skia's `fill_path` writes with the identity transform (nothing, when it draws
+/// nothing). A path crossing the pixmap's edge has its edges clipped as tiny-skia clips them
 /// ([`crate::clip`]); on a pixmap of 8192 pixels or more a side it is filled tile by tile, as
-/// tiny-skia's `DrawTiler` does. `false`, having drawn nothing, when the path reaches past
-/// [`FAR`], or the pixmap is tiled and the paint is a gradient (tiny-skia moves its shader with
-/// each tile): then draw it with tiny-skia.
+/// tiny-skia's `DrawTiler` does. There tiny-skia moves the shader with the path, so a gradient
+/// is made for each tile by `tile_paint`, given the moves made so far (each tile's, then back);
+/// `None` skips the tile, as tiny-skia skips a tile its shader draws nothing on. `crate::draw`'s
+/// far-path guard (`draw::in_range`) declines first every path whose box tiny-skia's 32-bit
+/// arithmetic would walk wrongly; on the rest, the box here is tiny-skia's own ([`fill_tile`]).
 pub(crate) fn fill_path(
     pm: &mut ts::PixmapMut,
     path: &ts::Path,
     even_odd: bool,
     paint: &Paint,
-) -> bool {
+    tile_paint: &mut dyn FnMut(&[ts::Transform]) -> Option<Paint>,
+) {
     let (w, h) = (pm.width(), pm.height());
-    // The painter's checks: empty paths and horizontal or vertical lines draw nothing.
+    // The painter's checks: empty paths and horizontal or vertical lines draw nothing, nor does
+    // a path too big for its math.
     let b = path.bounds();
     if b.width() <= NEARLY_ZERO || b.height() <= NEARLY_ZERO {
-        return true;
+        return;
     }
-    if !(b.left() >= -FAR && b.top() >= -FAR && b.right() <= FAR && b.bottom() <= FAR) {
-        return false;
+    if !(b.left() >= -TOO_BIG
+        && b.top() >= -TOO_BIG
+        && b.right() <= TOO_BIG
+        && b.bottom() <= TOO_BIG)
+    {
+        return;
     }
     if w <= MAX_PIXMAP && h <= MAX_PIXMAP {
         fill_tile(pm, path, (0, 0, w, h), even_odd, paint);
-        return true;
-    }
-    if !matches!(paint, Paint::Solid(_)) {
-        return false;
+        return;
     }
     // `DrawTiler`: tiles of at most `MAX_PIXMAP` a side, by rows. The path is moved onto each
     // tile and back with tiny-skia's own `transform`, so its points drift as tiny-skia's do; a
     // move that fails ends the fill there, as it does in tiny-skia.
     let mut path = path.clone();
+    let mut moves = Vec::new();
     for y in (0..h).step_by(MAX_PIXMAP as usize) {
         for x in (0..w).step_by(MAX_PIXMAP as usize) {
             let tile = (x, y, (w - x).min(MAX_PIXMAP), (h - y).min(MAX_PIXMAP));
             let to = ts::Transform::from_translate(-(x as f32), -(y as f32));
             let Some(moved) = path.transform(to) else {
-                return true;
+                return;
             };
-            fill_tile(pm, &moved, tile, even_odd, paint);
-            let Some(back) = moved.transform(ts::Transform::from_translate(x as f32, y as f32))
-            else {
-                return true;
+            moves.push(to);
+            if let Paint::Solid(_) = paint {
+                fill_tile(pm, &moved, tile, even_odd, paint);
+            } else if let Some(p) = tile_paint(&moves) {
+                fill_tile(pm, &moved, tile, even_odd, &p);
+            }
+            let back = ts::Transform::from_translate(x as f32, y as f32);
+            let Some(back_path) = moved.transform(back) else {
+                return;
             };
-            path = back;
+            moves.push(back);
+            path = back_path;
         }
     }
-    true
 }
 
 /// path_aa's `fill_path` on one tile `(x, y, width, height)` of `pm` (the whole pixmap when it
@@ -468,20 +477,39 @@ fn fill_tile(
     paint: &Paint,
 ) {
     let (tx, ty, tw, th) = tile;
-    // path_aa's `ir`: rounded out, at least one pixel a side, then its part on the tile. Within
-    // `FAR` (plus a tile offset) every value is a whole f32 that i64 holds exactly.
+    // path_aa's `ir`, as tiny-skia makes it in `i32`: rounded out (saturating), at least one
+    // pixel a side, then its part on the tile. A box it cannot make draws nothing.
     let b = path.bounds();
-    let (l, t) = (b.left().floor() as i64, b.top().floor() as i64);
-    let r = (b.right().ceil() as i64).max(l + 1);
-    let bt = (b.bottom().ceil() as i64).max(t + 1);
-    let (tw64, th64) = (i64::from(tw), i64::from(th));
-    let (sl, st, sr, sb) = (l.max(0), t.max(0), r.min(tw64), bt.min(th64));
-    if sl >= sr || st >= sb {
+    let Some(ir) = ts::Rect::from_ltrb(
+        b.left().floor(),
+        b.top().floor(),
+        b.right().ceil(),
+        b.bottom().ceil(),
+    )
+    .and_then(|r| r.round_out()) else {
+        return;
+    };
+    let Some(clip) = ts::IntRect::from_xywh(0, 0, tw, th) else {
+        return;
+    };
+    let Some(on) = ir.intersect(&clip) else {
         // Off the tile.
         return;
+    };
+    let contained = ir.x() >= 0 && ir.y() >= 0 && clip.contains(&ir);
+    // `fill_path_impl`'s last row, in quarter rows shifted in `i32` (which wraps) and clamped to
+    // the tile: a negative one ends the fill before the walk. Otherwise, where the far-path
+    // guard passes, the rows walked are the box's on the tile (`draw::in_range`).
+    if !contained
+        && ir
+            .bottom()
+            .wrapping_shl(SHIFT as u32)
+            .min((th << SHIFT) as i32)
+            < 0
+    {
+        return;
     }
-    let contained = l >= 0 && t >= 0 && r <= tw64 && bt <= th64;
-    let sect = (sl as u32, st as u32, (sr - sl) as u32, (sb - st) as u32);
+    let sect = (on.x() as u32, on.y() as u32, on.width(), on.height());
     let origin = (ty as usize * pm.width() as usize + tx as usize) * 4;
     SCRATCH.with_borrow_mut(|s| {
         let edges = &mut s.edges;
@@ -3190,12 +3218,10 @@ mod tests {
         }
     }
 
-    /// Counts from [`compare_paths`]: drawn here, declined (and drawn by tiny-skia through
-    /// `draw::fill`), and per kind drawn here.
+    /// Counts from [`compare_paths`]: drawn here, and per kind drawn here.
     #[derive(Default, Debug)]
     struct PathCounts {
         drawn: usize,
-        declined: usize,
         even_odd: usize,
         radial: usize,
         opaque: usize,
@@ -3208,7 +3234,7 @@ mod tests {
     /// (sometimes exactly on its edges, sometimes across one), on a random background, filled
     /// with a random solid colour (translucent or opaque) or simple radial gradient, under a
     /// random fill rule: [`fill_path`] draws tiny-skia's `fill_path` bytes whenever it draws,
-    /// and `draw::fill` (which falls back to tiny-skia) does too.
+    /// and `draw::fill` does too.
     fn compare_paths(seed: f64, count: usize, max_size: f32) -> PathCounts {
         let mut rng = Rng::new(seed);
         let mut n = PathCounts::default();
@@ -3271,7 +3297,8 @@ mod tests {
             want.fill_path(&path, &paint, rule, ts, None);
             let device = path.clone().transform(ts).unwrap();
             let mut got = bg.clone();
-            if fill_path(&mut got.as_mut(), &device, even_odd, &mine) {
+            fill_path(&mut got.as_mut(), &device, even_odd, &mine, &mut |_| None);
+            {
                 if got.data() != want.data() {
                     let diff = got
                         .data()
@@ -3291,9 +3318,6 @@ mod tests {
                 n.radial += usize::from(radial);
                 n.opaque += usize::from(opaque);
                 n.large += usize::from(w.max(h) > 1000);
-            } else {
-                assert!(got.data() == bg.data(), "case {i}: declined, but drew");
-                n.declined += 1;
             }
         }
         n
@@ -3306,7 +3330,7 @@ mod tests {
     fn matches_tiny_skia_on_random_paths() {
         let n = compare_paths(31.0, 6000, 300.0);
         println!("paths to 300 px: {n:?}");
-        assert!(n.drawn > 5900 && n.declined == 0, "{n:?}");
+        assert!(n.drawn > 5900, "{n:?}");
         assert!(n.kinds.iter().all(|&k| k > 400), "{n:?}");
         assert!(
             n.even_odd > 1500 && n.radial > 800 && n.opaque > 800,
@@ -3464,9 +3488,8 @@ mod tests {
                 continue;
             };
             let mut got = bg.clone();
-            let took = fill_path(&mut got.as_mut(), &device, even_odd, &mine);
+            fill_path(&mut got.as_mut(), &device, even_odd, &mine, &mut |_| None);
             let db = device.bounds();
-            assert!(took, "case {i}: declined {db:?} on {w}x{h}");
             if got.data() != want.data() {
                 let diff = (got.data().iter().zip(want.data())).filter(|(a, b)| a != b);
                 panic!(
@@ -3608,12 +3631,13 @@ mod tests {
                 let rule = [ts::FillRule::Winding, ts::FillRule::EvenOdd][usize::from(even_odd)];
                 want.fill_path(path, &paint, rule, ts::Transform::identity(), None);
                 let mut got = bg.clone();
-                assert!(fill_path(
+                fill_path(
                     &mut got.as_mut(),
                     path,
                     even_odd,
-                    &Paint::Solid(c)
-                ));
+                    &Paint::Solid(c),
+                    &mut |_| None,
+                );
                 assert!(got.data() == want.data(), "path {i}, even-odd {even_odd}");
             }
         }
@@ -3624,7 +3648,7 @@ mod tests {
     /// On pixmaps tiny-skia tiles (8192 pixels or more a side), solid fills are drawn tile by
     /// tile with tiny-skia's bytes: paths across the seams between tiles (8191 pixels apart), the
     /// pixmap's edges, inside one tile, and over several, on wide, tall and three-tile pixmaps.
-    /// A gradient there is declined (tiny-skia moves its shader with each tile), drawing nothing.
+    /// Gradients there, moved per tile, are `draw::tests::tiled_gradients_match_tiny_skia`'s.
     #[test]
     fn matches_tiny_skia_on_tiled_pixmaps() {
         let mut rng = Rng::new(73.0);
@@ -3690,61 +3714,57 @@ mod tests {
                 let mut want = bg.clone();
                 want.fill_path(&path, &paint, rule, ts, None);
                 let mut got = bg.clone();
-                assert!(fill_path(
+                fill_path(
                     &mut got.as_mut(),
                     &device,
                     even_odd,
-                    &Paint::Solid(c)
-                ));
+                    &Paint::Solid(c),
+                    &mut |_| None,
+                );
                 assert!(
                     got.data() == want.data(),
                     "{w}x{h} case {i} ({}): {ts:?} {db:?}",
                     KINDS[kind]
                 );
             }
-            // A gradient is declined.
-            let c = Case {
-                cx: 50.0,
-                cy: 6.0,
-                rx: 40.0,
-                ry: 5.0,
-                ts: ts::Transform::identity(),
-                color: ts::Color::BLACK,
-            };
-            let (_, g) = random_radial(&mut rng, &c);
-            let mut got = bg.clone();
-            let path = ts_path(50.0, 6.0, 40.0, 5.0);
-            assert!(!fill_path(
-                &mut got.as_mut(),
-                &path,
-                false,
-                &Paint::Radial(g)
-            ));
-            assert!(got.data() == bg.data());
         }
         assert!(seams > 120, "{seams}");
     }
 
-    /// A path reaching past [`FAR`] is declined and nothing drawn (`draw` then applies its
-    /// far-path guard and tiny-skia); one just within it is drawn.
+    /// A path reaching past [`TOO_BIG`] draws nothing, as in tiny-skia (`is_too_big_for_math`);
+    /// a near one is drawn with tiny-skia's bytes. (Between the two, a path on the pixmap wraps
+    /// tiny-skia's rows, and `draw::in_range` declines it first.)
     #[test]
-    fn declines_past_far() {
-        let mut pm = ts::Pixmap::new(20, 20).unwrap();
-        let c = Paint::Solid(ts::Color::from_rgba8(10, 200, 30, 255));
+    fn too_big_for_math_draws_nothing() {
+        let c = ts::Color::from_rgba8(10, 200, 30, 255);
+        let paint = ts::Paint {
+            shader: ts::Shader::SolidColor(c),
+            anti_alias: true,
+            ..ts::Paint::default()
+        };
         let rect = |r: f32| {
             let mut pb = ts::PathBuilder::new();
-            pb.push_rect(ts::Rect::from_ltrb(2.0, -r, 8.0, 15.0).unwrap());
+            pb.move_to(2.0, -r);
+            pb.line_to(8.0, 15.0);
+            pb.line_to(2.0, 15.0);
+            pb.close();
             pb.finish().unwrap()
         };
-        assert!(!fill_path(
-            &mut pm.as_mut(),
-            &rect(FAR.next_up()),
-            false,
-            &c
-        ));
-        assert!(pm.data().iter().all(|&v| v == 0));
-        assert!(fill_path(&mut pm.as_mut(), &rect(FAR), false, &c));
-        assert!(pm.data().iter().any(|&v| v != 0));
+        for (r, drawn) in [(TOO_BIG.next_up(), false), (1e38, false), (100.0, true)] {
+            let mut got = ts::Pixmap::new(20, 20).unwrap();
+            fill_path(
+                &mut got.as_mut(),
+                &rect(r),
+                false,
+                &Paint::Solid(c),
+                &mut |_| None,
+            );
+            let mut want = ts::Pixmap::new(20, 20).unwrap();
+            let rule = ts::FillRule::Winding;
+            want.fill_path(&rect(r), &paint, rule, ts::Transform::identity(), None);
+            assert!(got.data() == want.data(), "{r}");
+            assert_eq!(got.data().iter().any(|&v| v != 0), drawn, "{r}");
+        }
     }
 
     /// `draw::fill` routes paths, rects and rounded rects here or to tiny-skia, and both give
@@ -3878,12 +3898,13 @@ mod tests {
         let id = ts::Transform::identity();
         want.fill_path(&path, &paint, ts::FillRule::EvenOdd, id, None);
         let mut got = bg;
-        assert!(fill_path(
+        fill_path(
             &mut got.as_mut(),
             &path,
             true,
-            &Paint::Solid(color)
-        ));
+            &Paint::Solid(color),
+            &mut |_| None,
+        );
         assert!(got.data() == want.data());
         SCRATCH.with_borrow(|s| {
             let caps = [s.edges.capacity(), s.order.capacity(), s.tmp.capacity()];

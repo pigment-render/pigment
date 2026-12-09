@@ -132,9 +132,8 @@ fn exact_noise_layers(
     let mut merged = pool.pixmap(b.width(), b.height())?;
     let all: Vec<usize> = (0..opts.layers.len()).collect();
     exact_layers(opts, &all, shape, b, user, ctx, pool, |_, lay| {
-        // tiny-skia's `draw_pixmap` bytes; at offset 0 it always draws.
-        let drawn = layer::draw_over(&mut merged.as_mut(), lay.as_ref(), 0, 0, 1.0);
-        debug_assert!(drawn, "draw_over declines only offsets past OVER_LIMIT");
+        // tiny-skia's `draw_pixmap` bytes.
+        layer::draw_pixmap(&mut merged.as_mut(), lay.as_ref(), 0, 0);
     })?;
     if opts.color_space == ColorSpace::Linear {
         layer::convert(merged.data_mut(), &layer::tables().to_srgb);
@@ -338,26 +337,202 @@ pub(crate) fn grain_rows(
     if blit_tile(&tile, pattern, opacity, tgt, ctx, rows) {
         return Ok(());
     }
-    let paint = ts::Paint {
-        shader: ts::Pattern::new(
-            tile.as_ref().as_ref(),
-            ts::SpreadMode::Repeat,
-            ts::FilterQuality::Bicubic,
-            opacity,
-            pattern,
-        ),
-        anti_alias: true,
-        ..ts::Paint::default()
-    };
-    if let Some(r) = ts::Rect::from_xywh(0.0, 0.0, ctx.width as f32, ctx.height as f32) {
-        tgt.pm.fill_rect(
-            r,
-            &paint,
-            ts::Transform::from_translate(-tgt.ox as f32, -tgt.oy as f32),
-            None,
-        );
-    }
+    let canvas = (ctx.width, ctx.height);
+    pattern_fill(
+        &mut tgt.pm,
+        tile.as_ref().as_ref(),
+        pattern,
+        opacity,
+        canvas,
+        (tgt.ox, tgt.oy),
+    );
     Ok(())
+}
+
+/// tiny-skia's `fill_rect` of the canvas (`canvas` pixels, at `-origin` in `pm`'s pixels) with
+/// `tile` as a Repeat pattern (Bicubic) placed by `pattern`, at `opacity` (in 0..1): what
+/// [`grain_rows`] drew with tiny-skia before round 18, the same steps in the same f32 order.
+/// The rect is moved into `pm`'s pixels (with the shader) and onto each 8191-pixel tile and
+/// back, as `fill_path` and `DrawTiler` move them; its corners are whole pixels, so each pixel is
+/// covered fully or not at all. On each tile the pattern's transform is inverted (a tile where it
+/// cannot be draws nothing); when the inverse is a translate the pattern samples the nearest
+/// pixel, otherwise ([`bicubic`]) 4 x 4 pixels. Both blend in f32, source-over (`highp`).
+fn pattern_fill(
+    pm: &mut ts::PixmapMut,
+    tile: ts::PixmapRef,
+    pattern: ts::Transform,
+    opacity: f32,
+    canvas: (u32, u32),
+    origin: (i32, i32),
+) {
+    const TILE: u32 = 8191;
+    let Some(rect) = ts::Rect::from_xywh(0.0, 0.0, canvas.0 as f32, canvas.1 as f32) else {
+        return;
+    };
+    let (dw, dh) = (pm.width(), pm.height());
+    let tiled = dw > TILE || dh > TILE;
+    let to_pm = ts::Transform::from_translate(-origin.0 as f32, -origin.1 as f32);
+    let mut path = ts::PathBuilder::from_rect(rect);
+    let mut shader = pattern;
+    if !to_pm.is_identity() {
+        // `fill_rect` with a transform is `fill_path`, which moves the path and the shader.
+        let Some(p) = path.transform(to_pm) else {
+            return;
+        };
+        path = p;
+        shader = shader.post_concat(to_pm);
+    }
+    if !crate::draw::in_range(path.bounds(), dw, dh) {
+        return;
+    }
+    let step = if tiled { TILE } else { dw.max(dh) };
+    let (tw, th) = (tile.width(), tile.height());
+    let sampler = Sampler {
+        data: tile.data(),
+        w: tw as f32,
+        h: th as f32,
+        inv_w: 1.0 / tw as f32,
+        inv_h: 1.0 / th as f32,
+        stride: tw as usize,
+        xmax: f32::from_bits((tw as f32).to_bits() - 1),
+        ymax: f32::from_bits((th as f32).to_bits() - 1),
+    };
+    let width = dw as usize;
+    let data = pm.data_mut();
+    for ty in (0..dh).step_by(step as usize) {
+        for tx in (0..dw).step_by(step as usize) {
+            let (pw, ph) = ((dw - tx).min(step), (dh - ty).min(step));
+            if tiled {
+                let m = ts::Transform::from_translate(-(tx as f32), -(ty as f32));
+                let Some(p) = path.transform(m) else {
+                    return;
+                };
+                path = p;
+                shader = shader.post_concat(m);
+            }
+            let b = path.bounds();
+            let span = |lo: f32, hi: f32, n: u32| {
+                let (lo, hi) = (lo.max(0.0), hi.min(n as f32));
+                (lo < hi).then_some((lo as u32, hi as u32))
+            };
+            if let (Some((c0, c1)), Some((r0, r1)), Some(inv)) = (
+                span(b.left(), b.right(), pw),
+                span(b.top(), b.bottom(), ph),
+                shader.invert(),
+            ) {
+                let nearest = inv.is_identity() || inv.is_translate();
+                // `push_transform` skips the identity, and a transform that is not finite.
+                let stage = inv.is_finite() && !inv.is_identity();
+                for r in r0..r1 {
+                    let row = (ty + r) as usize * width;
+                    for c in c0..c1 {
+                        let d = (row + (tx + c) as usize) * 4;
+                        let px = &mut data[d..d + 4];
+                        // `seed_shader`, then `transform`.
+                        let (x, y) = (c as f32 + 0.5, r as f32 + 0.5);
+                        let (x, y) = if stage {
+                            (
+                                x * inv.sx + (y * inv.kx + inv.tx),
+                                x * inv.ky + (y * inv.sy + inv.ty),
+                            )
+                        } else {
+                            (x, y)
+                        };
+                        if nearest {
+                            blend_grain(px, &sampler.repeat_gather(x, y), opacity);
+                        } else {
+                            over_f32(px, sampler.bicubic(x, y), opacity);
+                        }
+                    }
+                }
+            }
+            if tiled {
+                let m = ts::Transform::from_translate(tx as f32, ty as f32);
+                let Some(p) = path.transform(m) else {
+                    return;
+                };
+                path = p;
+                shader = shader.post_concat(m);
+            }
+        }
+    }
+}
+
+/// A Repeat pattern's pixmap as tiny-skia's `highp` stages read it.
+struct Sampler<'a> {
+    data: &'a [u8],
+    w: f32,
+    h: f32,
+    inv_w: f32,
+    inv_h: f32,
+    stride: usize,
+    /// One ulp under the width and height (`gather`'s exclusive to inclusive).
+    xmax: f32,
+    ymax: f32,
+}
+
+impl Sampler<'_> {
+    /// `exclusive_repeat`: `v - floor(v / limit) * limit`, with the reciprocal.
+    fn repeat(v: f32, limit: f32, inv: f32) -> f32 {
+        v - (v * inv).floor() * limit
+    }
+
+    /// `gather`: the pixel at (`x`, `y`), each clamped to the pixmap, then truncated.
+    fn gather(&self, x: f32, y: f32) -> [u8; 4] {
+        let (x, y) = (x.max(0.0).min(self.xmax), y.max(0.0).min(self.ymax));
+        let i = (y as usize * self.stride + x as usize) * 4;
+        self.data[i..i + 4].try_into().unwrap()
+    }
+
+    /// The Nearest pattern's `repeat` stage, then `gather`.
+    fn repeat_gather(&self, x: f32, y: f32) -> [u8; 4] {
+        let x = Self::repeat(x, self.w, self.inv_w);
+        let y = Self::repeat(y, self.h, self.inv_h);
+        self.gather(x, y)
+    }
+
+    /// The `bicubic` stage (`sampler_4x4`, each sample repeated and gathered, weighted with
+    /// `bicubic_near` and `bicubic_far`), then `clamp_0` and `clamp_a`.
+    fn bicubic(&self, cx: f32, cy: f32) -> F4 {
+        let fx = (cx + 0.5) - (cx + 0.5).floor();
+        let fy = (cy + 0.5) - (cy + 0.5).floor();
+        let near = |t: f32| t * (t * ((-21.0 / 18.0) * t + 27.0 / 18.0) + 9.0 / 18.0) + 1.0 / 18.0;
+        let far = |t: f32| (t * t) * ((7.0 / 18.0) * t + -6.0 / 18.0);
+        let wx = [far(1.0 - fx), near(1.0 - fx), near(fx), far(fx)];
+        let wy = [far(1.0 - fy), near(1.0 - fy), near(fy), far(fy)];
+        const FACTOR: f32 = 1.0 / 255.0;
+        let mut sum = F4::splat(0.0);
+        let mut y = cy + -1.5;
+        for wy in wy {
+            let ty = Self::repeat(y, self.h, self.inv_h);
+            let mut x = cx + -1.5;
+            for wx in wx {
+                let tx = Self::repeat(x, self.w, self.inv_w);
+                let p = F4::from_u8(&self.gather(tx, ty)).mul(F4::splat(FACTOR));
+                sum = F4::splat(wx * wy).mul(p).add(sum);
+                x += 1.0;
+            }
+            y += 1.0;
+        }
+        sum.max(F4::splat(0.0)).min(F4::splat(1.0))
+    }
+}
+
+/// `scale_1_float` by `opacity` (below 1), then `source_over_rgba` and `store_8888` of the f32
+/// premultiplied colour `src` onto the pixel `dst`.
+fn over_f32(dst: &mut [u8], src: F4, opacity: f32) {
+    let src = if opacity != 1.0 {
+        src.mul(F4::splat(opacity))
+    } else {
+        src
+    };
+    let ia = F4::splat(1.0 - src.to_array()[3]);
+    let v = F4::from_u8(&[dst[0], dst[1], dst[2], dst[3]])
+        .mul(F4::splat(1.0 / 255.0))
+        .mul(ia)
+        .add(src)
+        .mul(F4::splat(255.0));
+    dst.copy_from_slice(&F4::pack4([v; 4])[..4]);
 }
 
 /// The grain fill without tiny-skia's pipeline when the pattern lands on whole pixels unscaled
@@ -627,5 +802,134 @@ mod tests {
         blend_grain_f32(&mut want, &src, 0.5);
         blend_grain(&mut got, &src, 0.5);
         assert_eq!(want, got);
+    }
+
+    /// The grain's pattern fill as drawn before round 18: tiny-skia's `fill_rect` of the canvas
+    /// with a Bicubic Repeat `Pattern` of the tile.
+    fn ts_pattern_fill(
+        pm: &mut ts::Pixmap,
+        tile: &ts::Pixmap,
+        pattern: ts::Transform,
+        opacity: f32,
+        canvas: (u32, u32),
+        origin: (i32, i32),
+    ) {
+        let paint = ts::Paint {
+            shader: ts::Pattern::new(
+                tile.as_ref(),
+                ts::SpreadMode::Repeat,
+                ts::FilterQuality::Bicubic,
+                opacity,
+                pattern,
+            ),
+            anti_alias: true,
+            ..ts::Paint::default()
+        };
+        if let Some(r) = ts::Rect::from_xywh(0.0, 0.0, canvas.0 as f32, canvas.1 as f32) {
+            let t = ts::Transform::from_translate(-origin.0 as f32, -origin.1 as f32);
+            pm.fill_rect(r, &paint, t, None);
+        }
+    }
+
+    /// [`pattern_fill`] draws tiny-skia's bytes: random tiles (premultiplied, 1 to 40 pixels a
+    /// side), pattern transforms (scales, rotations and skews: Bicubic; fractional and whole
+    /// translates: Nearest), opacities, targets with and without an origin, and targets tiny-skia
+    /// tiles (8191-pixel tiles, with the canvas across the seams).
+    #[test]
+    fn pattern_fill_matches_tiny_skia() {
+        use crate::rng::Rng;
+        let mut rng = Rng::new(17.0);
+        let pixmap = |rng: &mut Rng, w: u32, h: u32| {
+            let mut p = ts::Pixmap::new(w, h).unwrap();
+            for px in p.data_mut().as_chunks_mut::<4>().0 {
+                let a = (rng.next() * 256.0) as u8;
+                let c = |rng: &mut Rng| (rng.next() * (f64::from(a) + 1.0)) as u8;
+                *px = [c(rng), c(rng), c(rng), a];
+            }
+            p
+        };
+        let (mut bicubic, mut nearest) = (0, 0);
+        for case in 0..400 {
+            let (tw, th) = (
+                1 + (rng.next() * 40.0) as u32,
+                1 + (rng.next() * 40.0) as u32,
+            );
+            let tile = pixmap(&mut rng, tw, th);
+            let (dw, dh, canvas, origin) = match case % 8 {
+                7 => (8200, 3, (8200, 3), (0, 0)),
+                6 => (3, 8200, (3, 8200), (0, 0)),
+                5 => (40, 30, (60, 50), (-10, -7)),
+                4 => (30, 20, (25, 30), (12, 4)),
+                _ => (
+                    1 + (case % 37) as u32,
+                    1 + (case % 23) as u32,
+                    (37, 23),
+                    (0, 0),
+                ),
+            };
+            let canvas = if case % 8 >= 6 {
+                canvas
+            } else {
+                (canvas.0.max(dw), canvas.1.max(dh))
+            };
+            let r = |rng: &mut Rng, a: f64, b: f64| rng.range(a, b) as f32;
+            let pattern = match case % 4 {
+                0 => ts::Transform::from_translate(
+                    r(&mut rng, -50.0, 50.0),
+                    r(&mut rng, -50.0, 50.0),
+                ),
+                1 => ts::Transform::from_row(
+                    r(&mut rng, 0.6, 1.6),
+                    0.0,
+                    0.0,
+                    r(&mut rng, 0.6, 1.6),
+                    r(&mut rng, -9.0, 9.0),
+                    r(&mut rng, -9.0, 9.0),
+                ),
+                2 => ts::Transform::from_row(
+                    r(&mut rng, 0.6, 1.6),
+                    r(&mut rng, -0.5, 0.5),
+                    r(&mut rng, -0.5, 0.5),
+                    r(&mut rng, 0.6, 1.6),
+                    r(&mut rng, -9.0, 9.0),
+                    r(&mut rng, -9.0, 9.0),
+                ),
+                _ => ts::Transform::from_translate(
+                    (rng.next() * 20.0).floor() as f32,
+                    (rng.next() * 20.0).floor() as f32,
+                ),
+            };
+            let opacity = if case % 3 == 0 {
+                1.0
+            } else {
+                rng.next() as f32
+            };
+            let bg = pixmap(&mut rng, dw, dh);
+            let mut want = bg.clone();
+            ts_pattern_fill(&mut want, &tile, pattern, opacity, canvas, origin);
+            let mut got = bg.clone();
+            pattern_fill(
+                &mut got.as_mut(),
+                tile.as_ref(),
+                pattern,
+                opacity,
+                canvas,
+                origin,
+            );
+            assert!(
+                got.data() == want.data(),
+                "case {case}: {tw}x{th} on {dw}x{dh} {pattern:?} {opacity} {origin:?}"
+            );
+            let inv = pattern
+                .post_translate(-origin.0 as f32, -origin.1 as f32)
+                .invert()
+                .unwrap();
+            if inv.is_translate() || inv.is_identity() {
+                nearest += 1;
+            } else {
+                bicubic += 1;
+            }
+        }
+        assert!(bicubic > 150 && nearest > 150, "{bicubic} {nearest}");
     }
 }
