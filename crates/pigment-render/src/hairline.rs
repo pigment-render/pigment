@@ -1157,7 +1157,7 @@ mod tests {
         ) {
             // tiny-skia's stroker panics on some huge curves (an unwrap of a NaN in
             // `find_quad_max_curvature`, an index past the pixmap in `lowp`): then only that the
-            // own stroke does not is checked. Its hairlines never do here.
+            // own stroke does not is checked.
             let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut want = want.clone();
                 want.stroke_path(&p, &tp, &stroke, base, None);
@@ -1166,8 +1166,10 @@ mod tests {
             match drawn {
                 Ok(d) => want = d,
                 Err(_) => {
+                    // Its hairlines only fail its debug assertions (`Point::is_finite`, a
+                    // product that overflows, in `compute_nocheck_*_bounds`).
                     assert!(
-                        !hair,
+                        !hair || cfg!(debug_assertions),
                         "tiny-skia's hairline panicked: {width} {base:?} {path:?}"
                     );
                     let mut got = bg.clone();
