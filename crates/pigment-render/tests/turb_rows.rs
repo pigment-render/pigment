@@ -101,7 +101,8 @@ fn row_lanes_match_row_sums_bit_for_bit() {
     for seed in [7, 1749, 8275] {
         let t = Turbulence::new(seed);
         for fractal in [true, false] {
-            for octaves in 1..=4 {
+            // 0 octaves too: both give 0.
+            for octaves in 0..=4 {
                 for freq in [0.003086, 0.0061728, 0.012, 0.04, 0.17, 0.33, 0.6] {
                     for &(step, ox, oy, w, h, scale) in &[
                         (2.0, 0.0, 0.0, 61usize, 9usize, 1.0),
