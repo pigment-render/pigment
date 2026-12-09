@@ -131,8 +131,10 @@ fn fast_and_exact_match_their_pins() {
 /// shape mask evaluated directly) moved 198 channels by one level; against Exact it reads the
 /// same to the third decimal (53.75 dB, 99.788% within 2, max 4). Round 14 TC (the final pass in
 /// fixed point, a one-pass sharpen) moved most pixels' rounding; against resvg every bench scene
-/// reads within 0.05 dB of before (nebula violet 1080p 53.68 to 53.66 dB, max 4).
-const TURBO_NEBULA_1080P: u64 = 0xb9cd67668c79dd92;
+/// reads within 0.05 dB of before (nebula violet 1080p 53.68 to 53.66 dB, max 4). With round 14
+/// TN (a coarse blob mask, filaments on step 3 with held edges, the haze on step 32) it reads
+/// 53.56 dB, 99.736% within 2, max 4 against resvg here (53.63, 99.741%, max 4 at ab0b9a2).
+const TURBO_NEBULA_1080P: u64 = 0xc3a16f51f09b744d;
 
 #[test]
 fn turbo_nebula_matches_its_pin_and_is_deterministic() {

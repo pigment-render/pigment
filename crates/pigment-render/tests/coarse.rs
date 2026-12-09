@@ -726,8 +726,8 @@ fn fnv(b: &[u8]) -> u64 {
 /// along y (a view offset whole in x and fractional in y), so a target row interpolates two
 /// grid rows while its columns copy grid columns. Fast (`Mode::Every`) gives round 7's bytes
 /// (pinned at e160b50), as at whole and doubly fractional offsets and at a fractional x with a
-/// whole y (pinned in round 9, the same at e160b50). Turbo gave the same until round 14 (TC),
-/// whose fixed-point final pass it is pinned to now.
+/// whole y (pinned in round 9, the same at e160b50). Turbo gave the same until round 14, whose
+/// fixed-point final pass (TC) and coarse blob mask (TN) it is pinned to now.
 #[test]
 fn cells_with_rows_off_the_grid_match_round_7() {
     let scene = |b: &mut SceneBuilder| {
@@ -749,10 +749,10 @@ fn cells_with_rows_off_the_grid_match_round_7() {
         });
     };
     let pins: [((f32, f32), u64, u64); 4] = [
-        ((12.0, 7.25), 0x4184f33c4b874d5a, 0xd654ca56e309fbd3),
-        ((12.0, 7.0), 0x127a25e4912f3a88, 0xbc283b8318a9e9c5),
-        ((12.5, 7.25), 0x04ac4ae6a35b42fb, 0xe76cd0999cbeb9b9),
-        ((12.5, 7.0), 0x043c621f3d84a5ff, 0x3364ff6f9db37920),
+        ((12.0, 7.25), 0x4184f33c4b874d5a, 0x1f438d01ffcb7ae7),
+        ((12.0, 7.0), 0x127a25e4912f3a88, 0xc66a27cc709ff921),
+        ((12.5, 7.25), 0x04ac4ae6a35b42fb, 0xfb94b423f84e06c6),
+        ((12.5, 7.0), 0x043c621f3d84a5ff, 0x4ae033a8ea27b05d),
     ];
     let mut bad = Vec::new();
     for (view, fast_pin, turbo_pin) in pins {
