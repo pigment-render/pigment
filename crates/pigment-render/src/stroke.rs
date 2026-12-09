@@ -12,8 +12,10 @@
 //!
 //! What differs is only around the copy: the outline is built in a plain [`Builder`] (tiny-skia's
 //! `PathBuilder` semantics, which [`Builder::finish`] replays into a `tiny_skia::Path`), MiterClip
-//! is left out (Pigment never asks for it), and [`draws_nothing`] can tell, before stroking, that
-//! the outline could not change a pixel (`crate::draw::stroke` then skips the work).
+//! is left out (Pigment never asks for it), and a curve whose maximum curvature is a NaN (an
+//! overflow, where tiny-skia's `unwrap` panics) is offset as a line. [`outline`] also skips a
+//! stroke whose outline could not change a pixel: before stroking ([`Reach`]), or as soon as the
+//! stroker emits a point that shows it ([`Watch`]).
 //!
 //! Adapted from tiny-skia-path 0.12.0 (`stroker.rs`, `path_builder.rs`, `path.rs`,
 //! `path_geometry.rs`, `lib.rs`), https://github.com/linebender/tiny-skia, under this notice:
