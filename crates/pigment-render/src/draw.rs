@@ -56,7 +56,7 @@ pub(crate) fn fill(
             canvas.height(),
             match paint {
                 raster::Paint::Solid(_) => raster::MAX_SOLID_SIDE,
-                raster::Paint::Radial(_) => raster::MAX_RADIAL_SIDE,
+                raster::Paint::Radial(_) | raster::Paint::Gradient(_) => raster::MAX_RADIAL_SIDE,
             },
         )
     {
@@ -79,6 +79,7 @@ pub(crate) fn fill(
         // pixels out.
         match mine {
             raster::Paint::Radial(g) => raster::fill_cover(canvas, &g, None),
+            raster::Paint::Gradient(g) => crate::gradient::fill_cover(canvas, &g),
             raster::Paint::Solid(c) => raster::fill_cover_solid(canvas, c),
         }
         return;
@@ -98,7 +99,8 @@ pub(crate) fn fill(
 /// draws nothing (see [`in_range`]). The steps it takes for a transform are taken here
 /// (the path and the shader moved to device space, then filled with the identity), so the bytes
 /// are its own and nothing is done twice. With `mine` (the same paint for `crate::raster`), a
-/// path inside the pixmap is filled by `crate::raster::fill_path`, with the same bytes.
+/// path within `crate::raster::FAR` pixels is filled by `crate::raster::fill_path`, with the
+/// same bytes (clipped to the pixmap, and tiled for a solid colour, as tiny-skia does).
 fn fill_path(
     canvas: &mut ts::PixmapMut,
     path: &ts::Path,
@@ -121,8 +123,8 @@ fn fill_path(
         &moved
     };
     if let Some(m) = mine {
-        // Before the far-path guard: `raster::fill_path` takes only paths inside a pixmap under
-        // 8192 px, where `in_range` always holds. A wider own filler (S3) must keep that true.
+        // Before the far-path guard: `raster::fill_path` takes only paths within `raster::FAR`
+        // pixels, where `in_range` always holds (`tests::in_range_holds_within_far`).
         if raster::fill_path(canvas, path, rule == ts::FillRule::EvenOdd, m) {
             debug_assert!(in_range(path.bounds(), canvas.width(), canvas.height()));
             return;
@@ -294,45 +296,92 @@ pub(crate) fn fill_pair(
     true
 }
 
-/// `paint` at `opacity` for `crate::raster`, when it is one it copies: a solid colour, or a
-/// radial gradient with its focus on its centre, pad spread and a few stops, drawn with `ts`.
-/// `None` for any other paint, or one that paints nothing (tiny-skia then draws it, or nothing).
+/// `paint` at `opacity` for `crate::raster`, drawn with `ts`: the shader [`ts_paint`] makes,
+/// when `crate::raster` or `crate::gradient` copies it (a solid colour, any linear or radial
+/// gradient of up to `crate::gradient::MAX_STOPS` stops with tiny-skia's dummies, a finite
+/// transform). `None` for any other paint, or one that paints nothing (tiny-skia then draws it,
+/// or nothing).
 fn raster_paint(paint: &Paint, opacity: f32, ts: ts::Transform) -> Option<raster::Paint> {
+    use crate::gradient::{self, MAX_STOPS, Shader};
     let opacity = unit(opacity);
     if opacity == 0.0 {
         return None;
     }
-    match paint {
-        Paint::Solid(c) => Some(raster::Paint::Solid(color(c, opacity)?)),
+    let mut buf = [(0f32, ts::Color::TRANSPARENT); MAX_STOPS];
+    let shader = match paint {
+        Paint::Solid(c) => return Some(raster::Paint::Solid(color(c, opacity)?)),
+        Paint::Linear {
+            x1,
+            y1,
+            x2,
+            y2,
+            spread,
+            transform: t,
+            stops,
+        } => {
+            let (list, last) = own_stops(stops, opacity, &mut buf)?;
+            if x1 == x2 && y1 == y2 {
+                // SVG: a zero length vector paints the last stop's colour.
+                return Some(raster::Paint::Solid(last));
+            }
+            gradient::linear(
+                ts::Point::from_xy(*x1, *y1),
+                ts::Point::from_xy(*x2, *y2),
+                list,
+                spread_mode(*spread),
+                gradient_transform(t)?,
+                ts,
+            )?
+        }
         Paint::Radial {
             cx,
             cy,
             r,
             fx,
             fy,
-            spread: Spread::Pad,
+            spread,
             transform: t,
             stops,
-        } if *r > 0.0 && (2..=raster::MAX_STOPS).contains(&stops.len()) => {
-            // As `ts_stops`: clamped colours with opacity, offsets made non-decreasing.
-            let mut list = [(0f32, ts::Color::TRANSPARENT); raster::MAX_STOPS];
-            let mut prev = 0.0f32;
-            for (slot, s) in list.iter_mut().zip(stops) {
-                prev = unit(s.offset).max(prev);
-                *slot = (prev, color(&s.color, opacity)?);
+        } => {
+            let (list, last) = own_stops(stops, opacity, &mut buf)?;
+            if *r <= 0.0 {
+                // SVG: a zero radius paints the last stop's colour.
+                return Some(raster::Paint::Solid(last));
             }
-            let g = raster::Radial::new(
-                ts::Point::from_xy(*fx, *fy),
-                ts::Point::from_xy(*cx, *cy),
-                *r,
-                gradient_transform(t)?,
-                &list[..stops.len()],
-                ts,
-            )?;
-            Some(raster::Paint::Radial(g))
+            let (focus, centre) = (ts::Point::from_xy(*fx, *fy), ts::Point::from_xy(*cx, *cy));
+            let gt = gradient_transform(t)?;
+            // The simple radial (focus on the centre, pad, a few stops) has its own faster copy.
+            if *spread == Spread::Pad
+                && stops.len() <= raster::MAX_STOPS
+                && let Some(g) = raster::Radial::new(focus, centre, *r, gt, list, ts)
+            {
+                return Some(raster::Paint::Radial(g));
+            }
+            gradient::radial(focus, centre, *r, list, spread_mode(*spread), gt, ts)?
         }
-        _ => None,
+    };
+    Some(match shader {
+        Shader::Solid(c) => raster::Paint::Solid(c),
+        Shader::Gradient(g) => raster::Paint::Gradient(g),
+    })
+}
+
+/// `stops` as [`ts_stops`] makes them (clamped colours with `opacity`, offsets made
+/// non-decreasing), in `buf`, and the last stop's colour. `None` when there are none, or more
+/// than `buf` holds.
+fn own_stops<'a>(
+    stops: &[Stop],
+    opacity: f32,
+    buf: &'a mut [(f32, ts::Color); crate::gradient::MAX_STOPS],
+) -> Option<(&'a [(f32, ts::Color)], ts::Color)> {
+    let list = buf.get_mut(..stops.len())?;
+    let last = color(&stops.last()?.color, opacity)?;
+    let mut prev = 0.0f32;
+    for (slot, s) in list.iter_mut().zip(stops) {
+        prev = unit(s.offset).max(prev);
+        *slot = (prev, color(&s.color, opacity)?);
     }
+    Some((list, last))
 }
 
 /// Stroke `shape` with `paint`. The fill rule of a path is ignored.
@@ -979,6 +1028,91 @@ mod tests {
                 assert_eq!(old.data() == want.data(), same, "extent {m}");
             }
         }
+    }
+
+    /// `in_range` holds for every box within `raster::FAR` pixels of the origin, on small, tall,
+    /// edge-sized and tiled pixmaps (one and many tiles), so `crate::raster::fill_path`, which
+    /// draws only such boxes, never draws a path the far-path guard declines.
+    #[test]
+    fn in_range_holds_within_far() {
+        let f = raster::FAR;
+        let ends = [
+            -f,
+            -f.next_down() / 2.0,
+            -4_194_304.5,
+            -16_382.0,
+            -8191.5,
+            -0.25,
+            0.0,
+            7.75,
+            8190.5,
+            8191.0,
+            16_383.5,
+            1e6,
+            f / 2.0,
+            f,
+        ];
+        for (w, h) in [
+            (1, 1),
+            (40, 30),
+            (8191, 8191),
+            (8200, 3),
+            (3, 8200),
+            (16_400, 16_400),
+            (100_000, 70_000),
+        ] {
+            for (i, &l) in ends.iter().enumerate() {
+                for &r in &ends[i + 1..] {
+                    for (j, &t) in ends.iter().enumerate() {
+                        for &b in &ends[j + 1..] {
+                            let rect = ts::Rect::from_ltrb(l, t, r, b).unwrap();
+                            assert!(in_range(rect, w, h), "{rect:?} on {w}x{h}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The far paths of [`far_path`] at extents within `raster::FAR`, now drawn by
+    /// `crate::raster` (clipped, and tiled on the 8200-wide pixmap): tiny-skia's bytes.
+    #[test]
+    fn far_paths_within_far_match_tiny_skia() {
+        let paint = ts::Paint {
+            shader: ts::Shader::SolidColor(ts::Color::from_rgba8(200, 10, 10, 200)),
+            anti_alias: true,
+            ..ts::Paint::default()
+        };
+        let mine = raster::Paint::Solid(ts::Color::from_rgba8(200, 10, 10, 200));
+        let mut own = 0;
+        for kind in 0..FAR_KINDS {
+            for t in [40.0, 1e4, 4.19e6, 4.2e6, 3e7, raster::FAR / 1.5] {
+                for &(w, h) in &FAR_SIZES {
+                    let (path, ts) = far_path(kind, t);
+                    let dev = path.clone().transform(ts).unwrap();
+                    let b = dev.bounds();
+                    // Kind 8 reaches 2e9 pixels at every extent: `far_paths_match_tiny_skia`'s.
+                    if !in_range(b, w, h) {
+                        continue;
+                    }
+                    let near = [b.left(), b.top(), b.right(), b.bottom()];
+                    own += usize::from(near.iter().all(|v| v.abs() <= raster::FAR));
+                    let mut got = ts::Pixmap::new(w, h).unwrap();
+                    fill_path(
+                        &mut got.as_mut(),
+                        &path,
+                        paint.clone(),
+                        Some(&mine),
+                        ts::FillRule::Winding,
+                        ts,
+                    );
+                    let mut want = ts::Pixmap::new(w, h).unwrap();
+                    want.fill_path(&path, &paint, ts::FillRule::Winding, ts, None);
+                    assert!(got.data() == want.data(), "kind {kind} extent {t} {w}x{h}");
+                }
+            }
+        }
+        assert!(own > 200, "{own}");
     }
 
     /// A device-space path reaching `t` pixels out (`kind` picks which way), and its transform.
