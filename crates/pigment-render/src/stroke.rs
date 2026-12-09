@@ -18,7 +18,7 @@
 //! stroker emits a point that shows it ([`Watch`]).
 //!
 //! Adapted from tiny-skia-path 0.12.0 (`stroker.rs`, `path_builder.rs`, `path.rs`,
-//! `path_geometry.rs`, `lib.rs`), https://github.com/linebender/tiny-skia, under this notice:
+//! `path_geometry.rs`, `lib.rs`), <https://github.com/linebender/tiny-skia>, under this notice:
 //!
 //! Copyright (c) 2011 Google Inc. All rights reserved.
 //! Copyright (c) 2020 Yevhenii Reizner All rights reserved.
@@ -1004,7 +1004,7 @@ impl Iterator for Segs<'_> {
 // ---------------------------------------------------------------------------------------------
 // Culling and the entry point.
 
-/// The largest user-space coordinate and radius [`outside`] reasons about. A fitted quad's
+/// The largest user-space coordinate and radius [`reach`] reasons about. A fitted quad's
 /// control point is at most 2^25 radii from its start (`intersect_ray` needs `numer_a - 1` to
 /// differ from `numer_a`), so with these its distance `L` to either end stays under 5.5e12, and
 /// `sharp_angle`'s products (up to `L^3`, twice) stay finite: every quad the stroker emits then
