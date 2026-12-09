@@ -2049,14 +2049,19 @@ fn noise_planes(
         V4::splat(1.0),
         V4::splat(0.5),
     );
+    let zero = F4::splat(0.0);
     for j in 0..g.gh {
         let row = &alpha[j * g.gw..(j + 1) * g.gw];
-        let (Some(i0), Some(i1)) = (
-            row.iter().position(|&a| a > 0.0),
-            row.iter().rposition(|&a| a > 0.0),
-        ) else {
+        // The first and last cells where the shape shows, four at a time (the padding is 0).
+        sa_row[..g.gw].copy_from_slice(row);
+        let shows = |k: &[f32; 4]| zero.lt(F4::load(k));
+        let sa4 = sa_row.as_chunks::<4>().0;
+        let Some(k0) = sa4.iter().position(|k| shows(k) != 0) else {
             continue;
         };
+        let k1 = sa4.iter().rposition(|k| shows(k) != 0).unwrap_or(k0);
+        let i0 = k0 * 4 + shows(&sa4[k0]).trailing_zeros() as usize;
+        let i1 = k1 * 4 + 31 - shows(&sa4[k1]).leading_zeros() as usize;
         if poly {
             let range = i0..i1 + 1;
             t.row_lanes(&cxa, &cya, j, range, &chans, &mut v, &mut cache, fractal);
@@ -2091,12 +2096,11 @@ fn noise_planes(
                 }
             }
         }
-        sa_row[..g.gw].copy_from_slice(row);
         if q > 1 {
             // The cells where the shape shows (only those of `i0..=i1` do; the padding is 0) and
             // alpha's level is under `a_min`, four at a time, in order.
             let (lv, sa) = (lev3.as_chunks::<4>().0, sa_row.as_chunks::<4>().0);
-            let (amin, zero) = (F4::splat(a_min), F4::splat(0.0));
+            let amin = F4::splat(a_min);
             for k in g0..g1 {
                 let mut m = F4::load(&lv[k]).lt(amin) & zero.lt(F4::load(&sa[k]));
                 while m != 0 {
