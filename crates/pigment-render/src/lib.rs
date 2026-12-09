@@ -15,6 +15,7 @@ mod draw;
 mod effects;
 pub mod encode;
 mod fast;
+mod gradient;
 mod layer;
 pub mod profile;
 mod raster;

@@ -66,6 +66,7 @@
 use tiny_skia as ts;
 use ts::Point;
 
+use crate::gradient::Gradient;
 use crate::simd::F4;
 
 /// The largest pixel box side (width and height) drawn here. Chosen by measurement (round 7,
@@ -296,12 +297,14 @@ impl Outline {
     }
 }
 
-/// What fills an [`Outline`]: a solid colour (straight alpha), or a radial gradient.
+/// What fills an [`Outline`]: a solid colour (straight alpha), a simple radial gradient, or any
+/// other gradient tiny-skia makes (`crate::gradient`).
 // Made once per fill on the stack, never stored in bulk: the size difference costs nothing.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Paint {
     Solid(ts::Color),
     Radial(Radial),
+    Gradient(Gradient),
 }
 
 /// The storage a fill works in, kept for every fill on this thread: clearing or allocating a
@@ -543,6 +546,7 @@ fn fill_edges(
     let src = match paint {
         Paint::Solid(color) => Src::Solid(premultiplied(*color), color.is_opaque()),
         Paint::Radial(g) => Src::Radial(g),
+        Paint::Gradient(g) => Src::Gradient(g),
     };
     let mut blitter = SuperBlitter::new(pm, src, ir, runs, &mut s.rows);
     let right_clip = blitter.pm.width() << SHIFT;
@@ -1722,6 +1726,7 @@ enum Src<'a> {
     /// tiny-skia draws with source instead of source-over).
     Solid([u16; 4], bool),
     Radial(&'a Radial),
+    Gradient(&'a Gradient),
 }
 
 /// The rows a [`SuperBlitter`] works in, kept with the edge list ([`Scratch`]).
@@ -1908,6 +1913,15 @@ fn partial(src: &Src, runs: &mut [u8], left: usize, px: &mut [[u8; 4]], l: usize
                 }
             }
         }
+        Src::Gradient(g) => {
+            let y = row as f32 + 0.5;
+            for (k, (p, a)) in (l..).zip(px.iter_mut().zip(runs)) {
+                if *a != 0 {
+                    g.blend(p, (left + k) as f32 + 0.5, y, *a);
+                    *a = 0;
+                }
+            }
+        }
     }
 }
 
@@ -1929,6 +1943,7 @@ fn bulk(src: &Src, left: usize, px: &mut [[u8; 4]], l: usize, row: usize) {
                 blend(p, g.color(x, y), false, 255);
             }
         }
+        Src::Gradient(g) => g.span(px, left + l, row),
     }
 }
 
@@ -2061,7 +2076,7 @@ fn premultiplied(color: ts::Color) -> [u16; 4] {
 
 /// One pixel of tiny-skia's solid-colour fill of `s` (premultiplied, 0..255) at coverage `a` (1
 /// to 255), source-over, in the lowp pipeline.
-fn blend(p: &mut [u8; 4], s: [u16; 4], opaque: bool, a: u8) {
+pub(crate) fn blend(p: &mut [u8; 4], s: [u16; 4], opaque: bool, a: u8) {
     let d = p.map(u16::from);
     let out: [u16; 4] = if opaque {
         if a == 255 {
@@ -2112,7 +2127,7 @@ fn solid_span(px: &mut [[u8; 4]], s: [u16; 4], opaque: bool) {
 }
 
 /// The lowp pipeline's `div255`, on 16-bit lanes.
-fn div255(v: u16) -> u16 {
+pub(crate) fn div255(v: u16) -> u16 {
     v.wrapping_add(255) >> 8
 }
 
