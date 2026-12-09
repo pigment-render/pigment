@@ -26,8 +26,9 @@
 //!
 //! Per 16 bytes, `s1` gains the byte sum and `s2` gains `16 * s1 + sum((16 - j) * b[j])`. Blocks
 //! stay under 5552 bytes so nothing overflows before the modulo, the shape of Chromium zlib's
-//! `adler32_simd.c`. In simd128 the weighted part is kept as the 16 byte columns' sums, weighed
-//! once per 128 chunks rather than per chunk (as Chromium's NEON version does).
+//! `adler32_simd.c`. In simd128 the same is done per 32 bytes (a pair of chunks), and the
+//! weighted part is kept as the 32 byte columns' sums, weighed once per 128 pairs rather than
+//! per pair (as Chromium's NEON version does).
 
 /// How far ahead (in 16-byte vectors) each vector is XORed: 300 minus the sparse multiple's
 /// lower exponents 155, 117, 89 and 0 (in units of 128 bits), the largest last.
@@ -39,8 +40,9 @@ const SEG: usize = 4096;
 
 /// Adler-32's modulus.
 pub(crate) const ADLER_BASE: u32 = 65521;
-/// Most 16-byte chunks per Adler block (5552 bytes / 16).
-const ADLER_CHUNKS: usize = 347;
+/// 16-byte chunks per Adler block: at most 347 (5552 bytes / 16), and even, so the simd128
+/// block takes them in 32-byte pairs.
+const ADLER_CHUNKS: usize = 346;
 
 /// Folds `data` (more than `FOLD_SPAN + 1` whole vectors; a partial vector at the end is left
 /// alone) with `reg`, the CRC register before it, XORed into its first 4 bytes. Writes the
@@ -148,53 +150,69 @@ mod imp {
         );
     }
 
-    /// Chunks per column-sum run: each byte column's u16 sum stays below 2^15 (128 x 255), so
-    /// the signed i16 x i16 widening multiply weighs it exactly.
+    /// 32-byte pairs of chunks per column-sum run: each byte column's u16 sum stays below 2^15
+    /// (128 x 255), so the signed i16 x i16 widening multiply weighs it exactly.
     const RUN: usize = 128;
 
-    /// One Adler block of at most 347 chunks. Per chunk: the running total `v1` (u32 lanes)
-    /// and the sum of the totals before each chunk (`ps`), and each of the 16 byte columns
-    /// summed in u16 lanes; the columns are weighed (16 - j) once per run of 128 chunks.
+    /// One Adler block of at most 347 chunks, 32 bytes (a pair of chunks) at a time, as
+    /// Chromium's NEON `adler32_simd.c` does. Per pair: the running total `v1` (u32 lanes) and
+    /// the sum of the totals before each pair (`ps`), and each of the 32 byte columns summed in
+    /// u16 lanes; the columns are weighed (32 - j) once per run of 128 pairs. An odd last chunk
+    /// is added byte by byte.
     pub(super) fn adler_block(s1: &mut u32, s2: &mut u32, chunks: &[[u8; 16]]) {
-        let w_lo = i16x8(16, 15, 14, 13, 12, 11, 10, 9);
-        let w_hi = i16x8(8, 7, 6, 5, 4, 3, 2, 1);
+        let w0 = i16x8(32, 31, 30, 29, 28, 27, 26, 25);
+        let w1 = i16x8(24, 23, 22, 21, 20, 19, 18, 17);
+        let w2 = i16x8(16, 15, 14, 13, 12, 11, 10, 9);
+        let w3 = i16x8(8, 7, 6, 5, 4, 3, 2, 1);
         let h = |v: v128| -> u64 {
             u64::from(u32x4_extract_lane::<0>(v))
                 + u64::from(u32x4_extract_lane::<1>(v))
                 + u64::from(u32x4_extract_lane::<2>(v))
                 + u64::from(u32x4_extract_lane::<3>(v))
         };
+        // Widening multiplies, not `i32x4_dot_i16x8`: only the lane total `h` is used, and it
+        // is the same. LLVM 23 crashes (SIGSEGV) constant-folding `llvm.wasm.dot` on poison,
+        // which InstCombine can feed it here (docs/rustc-wasm-crash.md).
+        let weigh = |c: v128, w: v128| {
+            u32x4_add(i32x4_extmul_low_i16x8(c, w), i32x4_extmul_high_i16x8(c, w))
+        };
         let (mut a, mut b) = (u64::from(*s1), u64::from(*s2));
-        for run in chunks.chunks(RUN) {
+        let (pairs, odd) = chunks.as_chunks::<2>();
+        for run in pairs.chunks(RUN) {
             let (mut v1, mut ps) = (u32x4_splat(0), u32x4_splat(0));
-            let (mut c_lo, mut c_hi) = (u16x8_splat(0), u16x8_splat(0));
-            for c in run {
-                // SAFETY: `c` is 16 readable bytes; wasm loads need no alignment.
-                let x = unsafe { v128_load(c.as_ptr() as *const v128) };
+            let (mut c0, mut c1) = (u16x8_splat(0), u16x8_splat(0));
+            let (mut c2, mut c3) = (u16x8_splat(0), u16x8_splat(0));
+            for [x, y] in run {
+                // SAFETY: `x` and `y` are 16 readable bytes each; wasm loads need no alignment.
+                let (x, y) = unsafe {
+                    (
+                        v128_load(x.as_ptr() as *const v128),
+                        v128_load(y.as_ptr() as *const v128),
+                    )
+                };
                 ps = u32x4_add(ps, v1);
-                v1 = u32x4_add(
-                    v1,
-                    u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(x)),
+                // Each u16 lane: four bytes, at most 1020.
+                let pair = u16x8_add(
+                    u16x8_extadd_pairwise_u8x16(x),
+                    u16x8_extadd_pairwise_u8x16(y),
                 );
-                c_lo = u16x8_add(c_lo, u16x8_extend_low_u8x16(x));
-                c_hi = u16x8_add(c_hi, u16x8_extend_high_u8x16(x));
+                v1 = u32x4_add(v1, u32x4_extadd_pairwise_u16x8(pair));
+                c0 = u16x8_add(c0, u16x8_extend_low_u8x16(x));
+                c1 = u16x8_add(c1, u16x8_extend_high_u8x16(x));
+                c2 = u16x8_add(c2, u16x8_extend_low_u8x16(y));
+                c3 = u16x8_add(c3, u16x8_extend_high_u8x16(y));
             }
-            // Widening multiplies, not `i32x4_dot_i16x8`: only the lane total `h(cols)` is used,
-            // and it is the same. LLVM 23 crashes (SIGSEGV) constant-folding `llvm.wasm.dot` on
-            // poison, which InstCombine feeds it here (docs/rustc-wasm-crash.md).
             let cols = u32x4_add(
-                u32x4_add(
-                    i32x4_extmul_low_i16x8(c_lo, w_lo),
-                    i32x4_extmul_high_i16x8(c_lo, w_lo),
-                ),
-                u32x4_add(
-                    i32x4_extmul_low_i16x8(c_hi, w_hi),
-                    i32x4_extmul_high_i16x8(c_hi, w_hi),
-                ),
+                u32x4_add(weigh(c0, w0), weigh(c1, w1)),
+                u32x4_add(weigh(c2, w2), weigh(c3, w3)),
             );
-            let n = (run.len() * 16) as u64;
-            b += n * a + 16 * h(ps) + h(cols);
+            let n = (run.len() * 32) as u64;
+            b += n * a + 32 * h(ps) + h(cols);
             a += h(v1);
+        }
+        for &x in odd.iter().flatten() {
+            a += u64::from(x);
+            b += a;
         }
         let base = u64::from(super::ADLER_BASE);
         *s1 = (a % base) as u32;

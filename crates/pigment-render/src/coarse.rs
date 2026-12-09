@@ -73,6 +73,7 @@ use crate::render::{
     content_bounds, draw_full, draw_ops, layer_limit, region_bounds,
 };
 use crate::simd::F4;
+use crate::simd::fixed::Pack;
 
 /// Device pixels per cell side.
 pub(crate) const STEP: u32 = 2;
@@ -627,12 +628,14 @@ impl<'a> Upsampler<'a> {
         // right neighbour to the centre to the left one; the ends repeat.
         let at = |k: &[f32; 4]| F4::load(k).mul(F4::splat(255.0));
         let (mut l, mut c) = (at(&px[0]), at(&px[0]));
-        let next = px.iter().skip(1).chain(px.last());
-        for (o, r) in slot.1.iter_mut().zip(next) {
+        let (body, last) = slot.1.split_at_mut(self.gw - 1);
+        for (o, r) in body.iter_mut().zip(&px[1..]) {
             let r = at(r);
             *o = c.mul(c0).sub(l.add(r).mul(a));
             (l, c) = (c, r);
         }
+        // The last cell is its own right neighbour.
+        last[0] = c.mul(c0).sub(l.add(c).mul(a));
     }
 
     /// Cell row `j` sharpened along both axes into ring slot `j % 2`.
@@ -679,10 +682,11 @@ impl<'a> Upsampler<'a> {
         let (o16, rest) = out.as_chunks_mut::<16>();
         // Four pixels at a time, two cells further each: the cells they read are `v[k - 1]`
         // to `v[k + 2]` (`d` even) or `v[k]` to `v[k + 2]` (`d` odd), the last two read again
-        // by the next four. Each pixel's colour is kept at most its alpha (`pack4_premul`, and
-        // `clamp_to_alpha` for the last few): the sharpen overshoots at soft edges, and on a
+        // by the next four. Each pixel's colour is kept at most its alpha (`Pack::premul`, and
+        // `pack4_premul` for the last few): the sharpen overshoots at soft edges, and on a
         // transparent canvas that can lift a colour above its alpha, which is not
         // premultiplied RGBA, as the output image promises and the ops drawn after it assume.
+        let pack = Pack::new();
         let (mut p, mut c) = (v(k0 - 1), v(k0));
         // The two new cells of each four pixels, `k + 1` and `k + 2`.
         let n = o16.len() * 2;
@@ -693,7 +697,7 @@ impl<'a> Upsampler<'a> {
             .zip(bn.as_chunks::<2>().0)
         {
             let (n1, n2) = (vab(an[0], bn[0]), vab(an[1], bn[1]));
-            *o = F4::pack4_premul(if d0 & 1 == 0 {
+            *o = pack.premul(if d0 & 1 == 0 {
                 [even(p, c), odd(c, n1), even(c, n1), odd(n1, n2)]
             } else {
                 [odd(c, n1), even(c, n1), odd(n1, n2), even(n1, n2)]
@@ -709,9 +713,8 @@ impl<'a> Upsampler<'a> {
             } else {
                 odd(v(k), v(k + 1))
             };
-            o.copy_from_slice(&F4::pack4([px; 4])[..4]);
+            o.copy_from_slice(&F4::pack4_premul([px; 4])[..4]);
         }
-        crate::simd::fixed::clamp_to_alpha(rest);
     }
 }
 
@@ -1346,6 +1349,53 @@ mod tests {
                 up.row(y, &mut got);
                 row_round7(&fc, &g, w, y, &mut want);
                 assert_eq!(got, want, "{w}x{h} anchor {anchor:?} row {y}");
+            }
+        }
+    }
+
+    /// Round 7's bytes at the edges of f32: subnormal, negative zero and NaN cells, cells far
+    /// out of range either way, and steps between them, at both grid phases on each axis and
+    /// widths with and without a tail of fewer than four pixels.
+    #[test]
+    fn final_pass_matches_round_7_at_extremes() {
+        let vals = [
+            0.0f32,
+            -0.0,
+            1e-40,
+            -1e-40,
+            1e-38,
+            f32::MIN_POSITIVE,
+            0.5 / 255.0,
+            1.5 / 255.0,
+            0.25,
+            1.0,
+            -1.0,
+            3.0,
+            1e30,
+            -1e30,
+            f32::NAN,
+        ];
+        for (w, h, anchor) in [
+            (37usize, 23usize, (0.0, 0.0)),
+            (66, 19, (1.0, 1.0)),
+            (64, 9, (0.0, 1.0)),
+        ] {
+            let ctx = Ctx::new(Quality::Fast, &[], w as u32, h as u32, anchor);
+            let g = Cells::new(&ctx);
+            for seed in 0..4 {
+                let fc: Vec<[f32; 4]> = noise(g.gw * g.gh * 4, 11 + seed + w as u32)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| p.map(|v| vals[usize::from(v) % vals.len()]))
+                    .collect();
+                let mut up = Upsampler::with(&fc, &g, w);
+                let (mut got, mut want) = (vec![0u8; w * 4], vec![0u8; w * 4]);
+                for y in 0..h {
+                    up.row(y, &mut got);
+                    row_round7(&fc, &g, w, y, &mut want);
+                    assert_eq!(got, want, "{w}x{h} anchor {anchor:?} seed {seed} row {y}");
+                }
             }
         }
     }

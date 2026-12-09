@@ -5,6 +5,8 @@ import { CommandWriter, type WPaint } from "../src/writer";
 import { PigmentCanvas } from "../src/pigment-canvas";
 import { parsePath, pathBounds, PathRecorder } from "../src/path";
 import { SvgCanvas } from "../src/svg-canvas";
+import { q, solidOpacity } from "../src/num";
+import type { Matrix } from "../src/canvas";
 
 const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`../../../fixtures/${name}`, import.meta.url)));
 
@@ -215,6 +217,68 @@ describe("PigmentCanvas", () => {
     for (const bad of ["#33669", "336699", "#33669g", "#ABCD", "", "#abc ", 0x336699, undefined]) {
       expect(() => new PigmentCanvas(8, 8).fill({ kind: "rect", x: 0, y: 0, w: 1, h: 1 }, { kind: "solid", color: bad as string })).toThrow(/colour/);
     }
+  });
+
+  it("solid rect and ellipse fills write what the writer's generic fill writes, bad numbers included", () => {
+    // PigmentCanvas writes these without building the shape and paint objects; the reference is
+    // CommandWriter.fill with them, resolved as PigmentCanvas documents (q, solidOpacity, rgb / 255).
+    let s = 12345;
+    const rnd = () => ((s = (s * 1103515245 + 12345) >>> 0) / 2 ** 32);
+    const num = (): number => {
+      const k = rnd();
+      if (k < 0.02) return [NaN, Infinity, -Infinity, 1e39, -1e39][Math.floor(rnd() * 5)]!;
+      if (k < 0.1) return Math.round(rnd() * 8) / 4;
+      return (rnd() - 0.3) * 3000;
+    };
+    const opac = (): number | undefined => {
+      const k = rnd();
+      return k < 0.3 ? undefined : k < 0.35 ? NaN : k < 0.4 ? 1.7 : rnd();
+    };
+    const colors = ["#fff", "#123", "#336699", "#ABCDEF", "#a0B1c2"];
+    const c = new PigmentCanvas(64, 48, { x: 1.25, y: -3 });
+    const w = new CommandWriter(64, 48, 1.25, -3);
+    let threw = 0;
+    const both = (draw: () => void, ref: () => void): void => {
+      let e1: unknown, e2: unknown;
+      try { draw(); } catch (e) { e1 = e; }
+      try { ref(); } catch (e) { e2 = e; }
+      expect(String(e1)).toBe(String(e2));
+      if (e1 !== undefined) threw++;
+    };
+    for (let i = 0; i < 3000; i++) {
+      const color = colors[i % colors.length]!;
+      const h = color.length === 4 ? [...color.slice(1)].map((d) => d + d).join("") : color.slice(1);
+      const rgb = [0, 2, 4].map((k) => parseInt(h.slice(k, k + 2), 16) / 255) as [number, number, number];
+      const po = opac(), dop = opac();
+      const opts = i % 7 === 0 ? undefined : i % 11 === 0 ? { opacity: dop, transform: [1, 0, 0.5, 1, num(), 2] as Matrix } : { opacity: dop };
+      const paint = { kind: "solid" as const, color, ...(po === undefined ? {} : { opacity: po }) };
+      const alpha = solidOpacity(po, opts?.opacity);
+      const tr = opts?.transform ? ([...opts.transform] as Matrix) : undefined;
+      if (i % 2) {
+        const [x, y, ww, hh] = [num(), num(), num(), num()];
+        const rx = i % 3 ? num() : undefined;
+        both(
+          () => c.fill({ kind: "rect", x, y, w: ww, h: hh, ...(rx === undefined ? {} : { rx }) }, paint, opts),
+          () => w.fill({ kind: "rect", x: q(x), y: q(y), w: q(ww), h: q(hh), rx: q(rx ?? 0) }, { kind: "solid", color: [...rgb, alpha] }, 1, tr),
+        );
+      } else {
+        const [cx, cy, rx, ry] = [num(), num(), num(), num()];
+        both(
+          () => c.fill({ kind: "ellipse", cx, cy, rx, ry }, paint, opts),
+          () => w.fill({ kind: "ellipse", cx: q(cx), cy: q(cy), rx: q(rx), ry: q(ry) }, { kind: "solid", color: [...rgb, alpha] }, 1, tr),
+        );
+      }
+      // A bad colour throws before anything is written, in both.
+      if (i % 97 === 0) {
+        both(
+          () => c.fill({ kind: "ellipse", cx: 1, cy: 1, rx: 1, ry: 1 }, { kind: "solid", color: "#12" }),
+          () => { throw new Error('colour must be "#rgb" or "#rrggbb", got "#12"'); },
+        );
+      }
+    }
+    // Bad numbers throw part way through a fill, leaving its first bytes written: both the same.
+    expect(threw).toBeGreaterThan(100);
+    expect(Buffer.from(finish(c)).equals(Buffer.from(w.finish()))).toBe(true);
   });
 
   it("a PathBuilder callback writes the same bytes as the equivalent d string", () => {

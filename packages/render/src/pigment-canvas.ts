@@ -6,7 +6,7 @@
 // both adapters draw the same scene.
 
 import type { Canvas, ColorSpace, DrawOpts, GroupOpts, Matrix, NoiseLayer, NoiseSource, Paint, Region, Shape, Stop, StrokeStyle } from "./canvas.js";
-import { parseColor } from "./color.js";
+import { parseColor, parseRgb } from "./color.js";
 import { q, qf, solidOpacity } from "./num.js";
 import { parsePath, pathBounds, PathRecorder } from "./path.js";
 import { CommandWriter, type WPaint, type WShape, type WSource, type WStop } from "./writer.js";
@@ -61,6 +61,14 @@ export class PigmentCanvas implements Canvas {
   }
 
   fill(shape: Shape, paint: Paint, opts?: DrawOpts): void {
+    // The common case (most of a scene's fills: stars, dots), written without its objects.
+    if (paint.kind === "solid" && !opts?.transform && (shape.kind === "ellipse" || shape.kind === "rect")) {
+      const rgb = parseRgb(paint.color);
+      const alpha = solidOpacity(paint.opacity, opts?.opacity);
+      if (shape.kind === "ellipse") this.out.fillSolid(2, q(shape.cx), q(shape.cy), q(shape.rx), q(shape.ry), 0, rgb[0], rgb[1], rgb[2], alpha);
+      else this.out.fillSolid(1, q(shape.x), q(shape.y), q(shape.w), q(shape.h), q(shape.rx ?? 0), rgb[0], rgb[1], rgb[2], alpha);
+      return;
+    }
     const s = this.shape(shape);
     const [p, opacity] = this.paintAndOpacity(paint, s, opts?.opacity);
     this.out.fill(s, p, opacity, matrix(opts?.transform));
