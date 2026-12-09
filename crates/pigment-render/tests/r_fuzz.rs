@@ -18,7 +18,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use pigment_render::builder::SceneBuilder;
 use pigment_render::cmd::{
     ColorSpace, DrawOpts, FillRule, GrainOpts, GroupOpts, LineCap, LineJoin, NoiseKind, NoiseLayer,
-    NoiseLayersOpts, NoiseSource, Paint, Region, Segment, Shape, Spread, Stop, StrokeStyle, decode,
+    NoiseLayersOpts, NoiseSource, Op, Paint, Region, Segment, Shape, Spread, Stop, StrokeStyle,
+    decode,
 };
 use pigment_render::rng::Rng;
 use pigment_render::{External, Quality, render};
@@ -642,9 +643,24 @@ fn one_case() {
     }
 }
 
+/// Whether `ops` hold a noise source with more than 255 octaves.
+fn huge_octaves(ops: &[Op]) -> bool {
+    ops.iter().any(|op| match op {
+        Op::Group { mask, children, .. } => {
+            mask.as_deref().is_some_and(huge_octaves) || huge_octaves(children)
+        }
+        Op::NoiseLayers { opts, shape } => {
+            opts.sources.iter().any(|s| s.octaves > 255) || huge_octaves(shape)
+        }
+        Op::Grain(g) => g.source.octaves > 255,
+        _ => false,
+    })
+}
+
 /// For the byte-identity check against another build: 11,000 buffers (3,000 scenes from three
 /// seed ranges, two of them with four changed copies each), from case `R_FUZZ_START` on, each
-/// rendered in every quality and printed as a hash of its result (or its error). A render that
+/// rendered in every quality and printed as a hash of its result (or its error; buffers asking
+/// for more than 255 octaves are skipped). A render that
 /// panics prints `panic`; one that aborts the process ends the output, and the driver resumes
 /// after it.
 #[test]
@@ -672,6 +688,11 @@ fn result_hashes() {
     quiet_panics();
     for (k, (cmds, ext)) in cases.iter().enumerate().skip(start) {
         println!("start {k}");
+        // More octaves than the renderer now allows ran for hours or exhausted memory before.
+        if decode(cmds).is_ok_and(|s| huge_octaves(&s.ops)) {
+            println!("case {k}: octaves");
+            continue;
+        }
         let externals: Vec<External> = ext
             .iter()
             .map(|(b, px)| External {
