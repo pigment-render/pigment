@@ -1018,9 +1018,10 @@ const OUTSIDE_RADIUS: f64 = 5e4;
 /// Each segment's outline is held in its points' box grown by the reach of joins and caps (the
 /// miter limit, or 1.5, times the radius) and, for a curve, of the fitted quads (3 radii plus
 /// the box's width and height, at least its diagonal: a quad's control point passes
-/// `sharp_angle`, so it lies within the circle on its offset ends' chord). A contour's box is mapped to the device in f64, with a
-/// relative margin for f32 rounding and 2 pixels. A path whose points or radius pass
-/// [`OUTSIDE_MAX`] or [`OUTSIDE_RADIUS`] is not judged: it reaches everywhere.
+/// `sharp_angle`, so it lies within the circle on its offset ends' chord). A contour's box is
+/// mapped to the device in f64, with a relative margin for f32 rounding and 2 pixels. A path
+/// whose points or radius pass [`OUTSIDE_MAX`] or [`OUTSIDE_RADIUS`], or whose miter limit is
+/// not finite, is not judged: it reaches everywhere.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Reach {
     /// Every contour's box lies wholly to one side of the pixmap. Each contour of the outline
@@ -1126,7 +1127,11 @@ pub(crate) fn reach(path: Verbs, style: &Style, ts: &ts::Transform, w: u32, h: u
     }
     // Where the bound holds (a NaN fails too).
     let ok = |v: f32| f64::from(v).abs() <= OUTSIDE_MAX;
-    if path.points.iter().all(|p| ok(p.x) && ok(p.y)) && r <= OUTSIDE_RADIUS {
+    // A NaN limit would slip past `max` above.
+    if path.points.iter().all(|p| ok(p.x) && ok(p.y))
+        && r <= OUTSIDE_RADIUS
+        && style.miter_limit.is_finite()
+    {
         Reach { outside: all, top }
     } else {
         Reach {
@@ -1149,65 +1154,62 @@ pub(crate) fn outline(
     w: u32,
     h: u32,
 ) -> Option<ts::Path> {
-    {
-        // Fresh, as tiny-skia's `Path::stroke` makes its stroker.
-        let (mut stroker, verbs) = (Stroker::default(), &mut Vec::new());
-        verbs_of(path, verbs);
-        let reach = reach(
-            Verbs {
-                verbs,
-                points: path.points(),
-            },
-            style,
-            &ts,
-            w,
-            h,
-        );
-        #[cfg(test)]
-        let reach = if tests::CULL.get() {
-            reach
-        } else {
-            Reach {
-                outside: false,
-                top: f64::NEG_INFINITY,
-            }
-        };
-        if reach.outside {
-            #[cfg(test)]
-            tests::CULLED.with(|c| c.set([c.get()[0] + 1, c.get()[1]]));
-            return None;
+    // Fresh, as tiny-skia's `Path::stroke` makes its stroker.
+    let (mut stroker, verbs) = (Stroker::default(), &mut Vec::new());
+    verbs_of(path, verbs);
+    let reach = reach(
+        Verbs {
+            verbs,
+            points: path.points(),
+        },
+        style,
+        &ts,
+        w,
+        h,
+    );
+    #[cfg(test)]
+    let reach = if tests::CULL.get() {
+        reach
+    } else {
+        Reach {
+            outside: false,
+            top: f64::NEG_INFINITY,
         }
-        let dashed;
-        let path = match dash {
-            Some(d) => {
-                dashed = path.dash(d, res_scale)?;
-                verbs_of(&dashed, verbs);
-                &dashed
-            }
-            None => path,
-        };
-        let watch = Some(Watch::new(ts, h, reach.top));
+    };
+    if reach.outside {
         #[cfg(test)]
-        let watch = watch.filter(|_| tests::CULL.get());
-        stroker.set_watch(watch);
-        let drawn = stroker.stroke(
-            Verbs {
-                verbs,
-                points: path.points(),
-            },
-            style,
-            res_scale,
-        );
-        #[cfg(test)]
-        if !drawn && stroker.far {
-            tests::CULLED.with(|c| c.set([c.get()[0], c.get()[1] + 1]));
+        tests::CULLED.with(|c| c.set([c.get()[0] + 1, c.get()[1]]));
+        return None;
+    }
+    let dashed;
+    let path = match dash {
+        Some(d) => {
+            dashed = path.dash(d, res_scale)?;
+            verbs_of(&dashed, verbs);
+            &dashed
         }
-        let out = if drawn {
-            stroker.outline().finish()
-        } else {
-            None
-        };
-        out
+        None => path,
+    };
+    let watch = Some(Watch::new(ts, h, reach.top));
+    #[cfg(test)]
+    let watch = watch.filter(|_| tests::CULL.get());
+    stroker.set_watch(watch);
+    let drawn = stroker.stroke(
+        Verbs {
+            verbs,
+            points: path.points(),
+        },
+        style,
+        res_scale,
+    );
+    #[cfg(test)]
+    if !drawn && stroker.far {
+        tests::CULLED.with(|c| c.set([c.get()[0], c.get()[1] + 1]));
+    }
+    if drawn {
+        stroker.outline().finish()
+    } else {
+        None
     }
 }
 
@@ -1317,7 +1319,7 @@ impl From<&ts::Stroke> for Style {
     }
 }
 
-/// tiny-skia's `PathStroker`, with its working builders kept between strokes.
+/// tiny-skia's `PathStroker`.
 pub(crate) struct Stroker {
     radius: f32,
     inv_miter_limit: f32,
@@ -1471,8 +1473,13 @@ impl Stroker {
         self.prev_is_line = false;
         self.cap = style.cap;
         self.join = join;
+        // As tiny-skia sizes them: 1x for the inner (one contour), 3x for the outline.
         self.inner.clear();
+        self.inner.verbs.reserve(path.verbs.len());
+        self.inner.points.reserve(path.points.len());
         self.outer.clear();
+        self.outer.verbs.reserve(path.verbs.len() * 3);
+        self.outer.points.reserve(path.points.len() * 3);
         self.cusper.clear();
         self.outer_stroke = true;
         self.recursion_depth = 0;
@@ -2678,8 +2685,8 @@ pub(crate) mod tests {
 
     /// The stroker's outline equals tiny-skia's `Path::stroke`, verb for verb and bit for bit:
     /// random paths (see [`random_path`]) under every cap and join, miter limits around 1, widths
-    /// from 1e-6 to 1e4 and resolution scales from 0.01 to 100, with one stroker reused across
-    /// strokes as `crate::draw` reuses it.
+    /// from 1e-6 to 1e4 and resolution scales from 0.01 to 100. One stroker strokes them all,
+    /// so [`Stroker::stroke`] must reset every field tiny-skia's fresh stroker starts from.
     #[test]
     fn outlines_match_tiny_skia() {
         let drawn = check_outlines(5.0, 8_000, false);
@@ -2868,5 +2875,31 @@ mod cull_tests {
         }
         let [_, far] = CULLED.get();
         assert!(drawn >= 8 && far > 30, "{drawn} {far}");
+    }
+
+    /// A non-finite miter limit is not judged (`f64::max` would drop a NaN and bound the
+    /// joins by 1.5 radii); the same stroke with a finite limit is culled.
+    #[test]
+    fn non_finite_miter_limit_is_not_culled() {
+        use super::{LineCap, LineJoin, Style, Verb, Verbs, reach};
+        let points = [
+            ts::Point::from_xy(10.0, -500.0),
+            ts::Point::from_xy(30.0, -400.0),
+        ];
+        let path = Verbs {
+            verbs: &[Verb::Move, Verb::Line],
+            points: &points,
+        };
+        let style = |miter_limit| Style {
+            width: 4.0,
+            miter_limit,
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+        };
+        let id = ts::Transform::identity();
+        assert!(reach(path, &style(4.0), &id, 40, 30).outside);
+        for limit in [f32::NAN, f32::INFINITY] {
+            assert!(!reach(path, &style(limit), &id, 40, 30).outside);
+        }
     }
 }
