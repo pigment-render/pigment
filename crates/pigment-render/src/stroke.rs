@@ -1015,8 +1015,8 @@ const OUTSIDE_RADIUS: f64 = 5e4;
 ///
 /// Each segment's outline is held in its points' box grown by the reach of joins and caps (the
 /// miter limit, or 1.5, times the radius) and, for a curve, of the fitted quads (3 radii plus
-/// the box's diagonal: a quad's control point passes `sharp_angle`, so it lies within the
-/// circle on its offset ends' chord). A contour's box is mapped to the device in f64, with a
+/// the box's width and height, at least its diagonal: a quad's control point passes
+/// `sharp_angle`, so it lies within the circle on its offset ends' chord). A contour's box is mapped to the device in f64, with a
 /// relative margin for f32 rounding and 2 pixels. A path whose points or radius pass
 /// [`OUTSIDE_MAX`] or [`OUTSIDE_RADIUS`] is not judged: it reaches everywhere.
 #[derive(Copy, Clone, Debug)]
@@ -1065,7 +1065,8 @@ pub(crate) fn reach(path: Verbs, style: &Style, ts: &ts::Transform, w: u32, h: u
             b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
         }
         let reach = if pts.len() > 2 {
-            reach.max(3.0 * r + (b[2] - b[0]).hypot(b[3] - b[1]))
+            // The diagonal, or more.
+            reach.max(3.0 * r + (b[2] - b[0]) + (b[3] - b[1]))
         } else {
             reach
         };
@@ -1133,14 +1134,6 @@ pub(crate) fn reach(path: Verbs, style: &Style, ts: &ts::Transform, w: u32, h: u
     }
 }
 
-thread_local! {
-    static STROKER: core::cell::RefCell<(Stroker, Vec<Verb>)> =
-        core::cell::RefCell::new((Stroker::default(), Vec::new()));
-}
-
-/// Points a scratch builder keeps between strokes; a larger one is freed after its stroke.
-const KEEP: usize = 1 << 14;
-
 /// The outline tiny-skia's `stroke_path` fills for `path` stroked with `style` and `dash` at
 /// `res_scale` (`Path::dash`, then `Path::stroke`), or `None` when it fills nothing or the fill
 /// could not change a pixel of a `w` x `h` pixmap under `ts` (see [`Reach`] and
@@ -1154,8 +1147,9 @@ pub(crate) fn outline(
     w: u32,
     h: u32,
 ) -> Option<ts::Path> {
-    STROKER.with(|cell| {
-        let (stroker, verbs) = &mut *cell.borrow_mut();
+    {
+        // Fresh, as tiny-skia's `Path::stroke` makes its stroker.
+        let (mut stroker, verbs) = (Stroker::default(), &mut Vec::new());
         verbs_of(path, verbs);
         let reach = reach(
             Verbs {
@@ -1211,16 +1205,8 @@ pub(crate) fn outline(
         } else {
             None
         };
-        for b in [&mut stroker.outer, &mut stroker.inner, &mut stroker.cusper] {
-            if b.points.capacity() > KEEP {
-                *b = Builder::default();
-            }
-        }
-        if verbs.capacity() > KEEP {
-            *verbs = Vec::new();
-        }
         out
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
