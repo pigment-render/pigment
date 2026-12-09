@@ -2405,6 +2405,38 @@ pub(crate) fn too_narrow(opts: &NoiseLayersOpts, b: Bounds) -> bool {
 /// See [`too_narrow`].
 const NARROW_CELLS: usize = 4;
 
+/// Turbo's grid step for a noise layer on `src` that Fast puts on step `s`: the finest grids
+/// (steps 2 to 4, the filaments' layers, about 1.35 blur deviations per cell) half as coarse
+/// again, about 0.9 deviations per cell, so they take under half the turbulence samples and
+/// cells to blur. The filaments are most of the noise work (Task 11 round 14: the nebula's
+/// turbulence at step 2 is 751 x 542 cells against 252 x 182 for the soft layers at step 6).
+///
+/// Only where the noise's finest octave stays at most [`TURBO_CYCLES`] cycles per new cell: a
+/// cell samples the noise at its centre, and an octave near the sampling rate folds onto a slow
+/// wave the blur keeps (the effects tests' gas, whose turbulence makes 0.3 cycles a pixel, read
+/// 46.9 dB at step 3; the nebula's makes 0.05). Coarser still (step 4 for 2) read 12 levels off
+/// at the nebula's canvas edge, where the blur's falloff is extrapolated from the cells, against
+/// 9 at Fast's step.
+fn turbo_step(s: usize, src: &NoiseSource, user: ts::Transform) -> usize {
+    let t = s + s / 2;
+    let (sx, sy) = user.get_scale();
+    let f = (src.base_frequency[0] / sx)
+        .abs()
+        .max((src.base_frequency[1] / sy).abs())
+        * 2f32.powi(src.octaves.clamp(1, 32) as i32 - 1);
+    if (2..=TURBO_COARSEN_MAX).contains(&s) && f * t as f32 <= TURBO_CYCLES {
+        t
+    } else {
+        s
+    }
+}
+
+/// See [`turbo_step`].
+const TURBO_COARSEN_MAX: usize = 4;
+
+/// See [`turbo_step`]: 4 samples or more per cycle of the finest octave.
+const TURBO_CYCLES: f32 = 0.25;
+
 /// The grid step of a noise layer blurred by `blur` (1 when it is not blurred).
 fn layer_step(blur: f32) -> usize {
     if blur >= blur::MIN_SIGMA {
@@ -2433,7 +2465,17 @@ pub(crate) fn noise_layers(
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<(), Error> {
-    let steps: Vec<usize> = opts.layers.iter().map(|l| layer_step(l.blur)).collect();
+    let steps: Vec<usize> = opts
+        .layers
+        .iter()
+        .map(|l| {
+            let s = layer_step(l.blur);
+            match opts.sources.get(l.source as usize) {
+                Some(src) if ctx.turbo => turbo_step(s, src, user),
+                _ => s,
+            }
+        })
+        .collect();
     // One grid, with the shape's alpha on it, per distinct step.
     let mut grids: Vec<(usize, Grid, Vec<f32>)> = Vec::new();
     let mut full = None;
@@ -2510,8 +2552,10 @@ pub(crate) fn noise_layers(
         }
         _ => None,
     };
-    let shared = if turbo_mask.is_none() && distinct.len() > 1 {
-        let f = distinct.iter().fold(0, |a, &b| gcd(a, b));
+    let f = distinct.iter().fold(0, |a, &b| gcd(a, b));
+    // Turbo's steps can share no divisor (3 with Fast's 6 and 10): then each grid takes its own
+    // mask, as one drawn at every pixel cost more than the noise saved.
+    let shared = if turbo_mask.is_none() && distinct.len() > 1 && (f > 1 || !ctx.turbo) {
         let gf = Grid::covering(b, f, ctx.anchor);
         let fine = match &direct {
             Some((blobs, kink)) => {
@@ -3423,6 +3467,42 @@ mod tests {
         }
         assert!(vector > 100, "runs four or more long: {vector}");
         assert!(odd > 20, "odd steps' runs four or more long: {odd}");
+    }
+
+    /// Turbo coarsens only the finest noise grids, and only for noise slow against the new cell
+    /// (`turbo_step`): the nebula's turbulence at 1080p and 4K, not the effects tests' gas.
+    #[test]
+    fn turbo_step_coarsens_only_slow_noise() {
+        let src = |f: f32, octaves: u32| NoiseSource {
+            kind: NoiseKind::Turbulence,
+            base_frequency: [f, f],
+            octaves,
+            seed: 1,
+            stitch: false,
+        };
+        let id = ts::Transform::identity();
+        // The nebula's filaments at 1080p (step 2) and 4K (step 4), and its soft layers.
+        assert_eq!(turbo_step(2, &src(0.006173, 4), id), 3);
+        assert_eq!(turbo_step(4, &src(0.003086, 4), id), 6);
+        assert_eq!(turbo_step(6, &src(0.005051, 2), id), 6);
+        assert_eq!(turbo_step(1, &src(0.005, 1), id), 1);
+        // The effects tests' gas: 0.3 cycles a pixel in its finest octave.
+        assert_eq!(turbo_step(2, &src(0.037, 4), id), 2);
+        // Frequencies are in user units: a scene drawn at twice the size has noise half as fast.
+        assert_eq!(turbo_step(2, &src(0.0125, 4), id), 2);
+        assert_eq!(
+            turbo_step(2, &src(0.0125, 4), ts::Transform::from_scale(2.0, 2.0)),
+            3
+        );
+        // Either axis; no frequency or no scale to speak of.
+        let mut aniso = src(0.001, 4);
+        aniso.base_frequency[1] = 0.04;
+        assert_eq!(turbo_step(2, &aniso, id), 2);
+        assert_eq!(turbo_step(2, &src(f32::NAN, 4), id), 2);
+        assert_eq!(
+            turbo_step(2, &src(0.006, 4), ts::Transform::from_scale(0.0, 1.0)),
+            2
+        );
     }
 
     /// Turbo's mask for the nebula's blobs (made on a grid of `TURBO_MASK_LEVELS` and read at the
