@@ -73,8 +73,13 @@ git clone --depth 1 https://github.com/linebender/resvg /path/to/resvg
 cargo run --release -p pigment-svg --example suite -- /path/to/resvg/crates/resvg/tests/tests out.tsv
 ```
 
-The oracle is built without resvg's `text` feature, so text tests compare two blank drawings;
-read the table without them.
+The oracle is built without resvg's `text` feature, so in files with text neither side draws
+the text. The "Trivial passes" column counts those passes, files both reject, and files resvg
+draws blank; "Non-trivial pass rate" leaves them out.
+
+Reader limits against hostile input: entity references expand to at most 16 times the input
+plus 1 MiB, at most 250,000 element instances are drawn (counting every `use` instance), and
+`numOctaves` is clamped to 24.
 
 `tests/fixtures/` holds 40 of resvg's tests (credited in `THIRD_PARTY.md`) that
 `tests/fixtures.rs` checks on every run, and `tests/nebula.rs` checks a generated nebula-like scene.
