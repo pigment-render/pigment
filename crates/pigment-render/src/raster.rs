@@ -78,10 +78,12 @@ pub(crate) const MAX_SIDE: u32 = 128;
 /// to 260 pixels a side on its grid) is cheaper here than in tiny-skia's pipeline too.
 pub(crate) const MAX_SOLID_SIDE: u32 = MAX_PIXMAP;
 
-/// The largest pixel box side for a simple radial gradient. Full-coverage spans run four pixels
-/// at a time ([`Radial::over4`]), which keeps it ahead of tiny-skia's pipeline up to here
-/// (round 12: the nebula's core, 243 cells across on the coarse grid).
-pub(crate) const MAX_RADIAL_SIDE: u32 = 256;
+/// The largest pixel box side for a simple radial gradient: any box inside the pixmap.
+/// Full-coverage spans run four pixels at a time ([`Radial::over4`]) for any shape since round
+/// 15, which keeps it ahead of tiny-skia's pipeline at every size (native, 24 radial ellipses
+/// 300 to 1,000 pixels across with 2 to 5 stops: 27 to 34 ms against 52 to 56). Round 12 had
+/// it at 256 (the nebula's core on the coarse grid, 243 cells across).
+pub(crate) const MAX_RADIAL_SIDE: u32 = MAX_PIXMAP;
 
 /// Boxes at most this wide accumulate every span as it comes ([`SuperBlitter`]).
 const HOLD_MIN: u32 = 32;
@@ -351,15 +353,13 @@ pub(crate) fn fill(pm: &mut ts::PixmapMut, o: &Outline, paint: &Paint) {
 /// even-odd rule or (`even_odd` false) non-zero, anti-aliased, source-over onto `pm`, when
 /// tiny-skia's fill takes its simple route for it: `true` when done, with the bytes tiny-skia's
 /// `fill_path` writes (nothing, when it draws nothing). `false`, having drawn nothing, when the
-/// path's pixel box is not inside the pixmap (tiny-skia clips its edges), the pixmap is 8192
-/// pixels or more a side (it tiles), or the box is more than `max_side` a side: then draw it
-/// with tiny-skia.
+/// path's pixel box is not inside the pixmap (tiny-skia clips its edges) or the pixmap is 8192
+/// pixels or more a side (it tiles): then draw it with tiny-skia.
 pub(crate) fn fill_path(
     pm: &mut ts::PixmapMut,
     path: &ts::Path,
     even_odd: bool,
     paint: &Paint,
-    max_side: u32,
 ) -> bool {
     let (w, h) = (pm.width(), pm.height());
     if w > MAX_PIXMAP || h > MAX_PIXMAP {
@@ -381,7 +381,7 @@ pub(crate) fn fill_path(
     let (il, it) = (il as u32, it as u32);
     let iw = (ir_ as u32).saturating_sub(il).max(1);
     let ih = (ib as u32).saturating_sub(it).max(1);
-    if iw > max_side || ih > max_side || il + iw > w || it + ih > h {
+    if il + iw > w || it + ih > h {
         return false;
     }
     SCRATCH.with_borrow_mut(|s| {
@@ -2372,9 +2372,14 @@ mod tests {
     /// The same for radial gradients (the nebula's star glows): tiny-skia's bytes.
     #[test]
     fn matches_tiny_skia_on_random_radial_ellipses() {
-        let (drawn, px, ch, max) = compare(13.0, 4000, MAX_RADIAL_SIDE as f32 / 2.0 - 1.0, true);
+        let (drawn, px, ch, max) = compare(13.0, 4000, 127.0, true);
         println!("radial: {drawn} drawn, {px} pixels ({ch} channels) differ, max {max}");
         assert!(drawn > 500, "{drawn}");
+        assert_eq!((px, max), (0, 0));
+        // Large ones, past the old 256-pixel limit (the nebula's core at full resolution).
+        let (drawn, px, ch, max) = compare(43.0, 200, 600.0, true);
+        println!("large radial: {drawn} drawn, {px} pixels ({ch} channels) differ, max {max}");
+        assert!(drawn > 100, "{drawn}");
         assert_eq!((px, max), (0, 0));
     }
 
@@ -2597,11 +2602,11 @@ mod tests {
         assert!(solid(1000.0, 999.0, 2000).is_some());
         assert!(solid(1000.0, 1001.0, 2000).is_none());
         assert!(solid(100.0, 3.0, 9000).is_none());
-        // A simple radial's limit is `MAX_RADIAL_SIDE`.
+        // A simple radial's limit is `MAX_RADIAL_SIDE`, the pixmap too.
         let radial =
             |rx| Outline::ellipse_within(200.0, 200.0, rx, 3.0, id, 400, 400, MAX_RADIAL_SIDE);
-        assert!(radial(127.0).is_some());
-        assert!(radial(129.0).is_none());
+        assert!(radial(199.0).is_some());
+        assert!(radial(201.0).is_none());
     }
 
     /// Fixed large and edge cases against tiny-skia, solid colours at alpha 0.5, 1 and 0.013 on
@@ -3010,7 +3015,7 @@ mod tests {
                 ts::FillRule::Winding
             };
             let bg = background(w, h, &mut rng);
-            let (shader, mine, max_side) = if rng.next() < 0.3 {
+            let (shader, mine) = if rng.next() < 0.3 {
                 let ub = path.bounds();
                 let c = Case {
                     cx: ub.left() + ub.width() / 2.0,
@@ -3021,12 +3026,12 @@ mod tests {
                     color: ts::Color::BLACK,
                 };
                 let (shader, g) = random_radial(&mut rng, &c);
-                (shader, Paint::Radial(g), MAX_RADIAL_SIDE)
+                (shader, Paint::Radial(g))
             } else {
                 let v = |r: &mut Rng| r.next() as f32;
                 let a = if rng.next() < 0.3 { 1.0 } else { v(&mut rng) };
                 let c = ts::Color::from_rgba(v(&mut rng), v(&mut rng), v(&mut rng), a).unwrap();
-                (ts::Shader::SolidColor(c), Paint::Solid(c), MAX_SOLID_SIDE)
+                (ts::Shader::SolidColor(c), Paint::Solid(c))
             };
             let opaque = matches!(&mine, Paint::Solid(c) if c.is_opaque());
             let radial = matches!(mine, Paint::Radial(_));
@@ -3039,7 +3044,7 @@ mod tests {
             want.fill_path(&path, &paint, rule, ts, None);
             let device = path.clone().transform(ts).unwrap();
             let mut got = bg.clone();
-            if fill_path(&mut got.as_mut(), &device, even_odd, &mine, max_side) {
+            if fill_path(&mut got.as_mut(), &device, even_odd, &mine) {
                 if got.data() != want.data() {
                     let diff = got
                         .data()
@@ -3081,7 +3086,7 @@ mod tests {
         );
     }
 
-    /// The same up to 4,000 pixels across (solid, and radial up to its size limit).
+    /// The same up to 4,000 pixels across.
     #[test]
     fn matches_tiny_skia_on_random_large_paths() {
         let n = compare_paths(37.0, 200, 4000.0);

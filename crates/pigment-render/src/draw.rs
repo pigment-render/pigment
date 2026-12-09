@@ -121,12 +121,7 @@ fn fill_path(
         &moved
     };
     if let Some(m) = mine {
-        let max_side = match m {
-            raster::Paint::Solid(_) => raster::MAX_SOLID_SIDE,
-            raster::Paint::Radial(_) => raster::MAX_RADIAL_SIDE,
-        };
-        let even_odd = rule == ts::FillRule::EvenOdd;
-        if raster::fill_path(canvas, path, even_odd, m, max_side) {
+        if raster::fill_path(canvas, path, rule == ts::FillRule::EvenOdd, m) {
             return;
         }
         if !ts.is_identity() {
