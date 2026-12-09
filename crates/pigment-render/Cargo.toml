@@ -13,10 +13,12 @@ profile = []
 measure = []
 
 [dependencies]
-png = "0.18"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 
 [dev-dependencies]
+# Decodes PNGs in the tests (an inflate independent of `crate::deflate`), and is the "small"
+# encode's size reference.
+png = "0.18"
 # The crate's tests see the `measure` modes.
 pigment-render = { path = ".", features = ["measure"] }
 resvg = { version = "0.50", default-features = false }
