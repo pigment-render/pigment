@@ -64,6 +64,25 @@ struct Tally {
     panics: usize,
     /// Files that pass when Pigment draws in Exact instead of Fast.
     exact: usize,
+    /// Passes that prove little: both reject the file, resvg draws nothing at all, or the file
+    /// has text, which neither side draws (this oracle is built without resvg's `text`
+    /// feature), so only what is around the text was compared.
+    trivial: usize,
+}
+
+impl Tally {
+    /// The pass rate without the trivial passes, or "-" when every file is trivial.
+    fn non_trivial_rate(&self) -> String {
+        let n = self.total - self.trivial;
+        if n == 0 {
+            "-".into()
+        } else {
+            format!(
+                "{:.1}%",
+                100.0 * (self.pass - self.trivial) as f64 / n as f64
+            )
+        }
+    }
 }
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -132,6 +151,7 @@ fn main() {
             (Ok(Err(_)), None) => {
                 t.pass += 1;
                 t.exact += 1;
+                t.trivial += 1;
                 ("pass", "both reject".to_string())
             }
             (Ok(Err(e)), Some(_)) => {
@@ -159,6 +179,11 @@ fn main() {
                     t.exact += usize::from(exact_ok);
                     if ok {
                         t.pass += 1;
+                        // Neither side draws the text: only what is around it is compared.
+                        let skipped_text = warnings.iter().any(|w| w.contains("<text>"));
+                        if skipped_text || want.iter().all(|&v| v == 0) {
+                            t.trivial += 1;
+                        }
                     } else {
                         t.fail += 1;
                     }
@@ -185,9 +210,9 @@ fn main() {
     let mut scope = Tally::default();
     let mut all = Tally::default();
     println!(
-        "| Category | In scope | Files | Pass | Fail | Error | Warned | Pass rate | Exact pass |"
+        "| Category | In scope | Files | Pass | Fail | Error | Warned | Pass rate | Exact pass | Trivial passes | Non-trivial pass rate |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|");
     for (cat, t) in &tallies {
         let s = IN_SCOPE.contains(&cat.as_str());
         for acc in [&mut all].into_iter().chain(s.then_some(&mut scope)) {
@@ -198,9 +223,10 @@ fn main() {
             acc.warned += t.warned;
             acc.panics += t.panics;
             acc.exact += t.exact;
+            acc.trivial += t.trivial;
         }
         println!(
-            "| {cat} | {} | {} | {} | {} | {} | {} | {:.0}% | {} |",
+            "| {cat} | {} | {} | {} | {} | {} | {} | {:.0}% | {} | {} | {} |",
             if s { "yes" } else { "" },
             t.total,
             t.pass,
@@ -208,19 +234,23 @@ fn main() {
             t.error,
             t.warned,
             100.0 * t.pass as f64 / t.total.max(1) as f64,
-            t.exact
+            t.exact,
+            t.trivial,
+            t.non_trivial_rate()
         );
     }
     for (name, t) in [("In scope", scope), ("All", all)] {
         println!(
-            "| **{name}** | | {} | {} | {} | {} | {} | {:.1}% | {} |",
+            "| **{name}** | | {} | {} | {} | {} | {} | {:.1}% | {} | {} | {} |",
             t.total,
             t.pass,
             t.fail,
             t.error,
             t.warned,
             100.0 * t.pass as f64 / t.total.max(1) as f64,
-            t.exact
+            t.exact,
+            t.trivial,
+            t.non_trivial_rate()
         );
     }
     println!("panics: {}", all.panics);
