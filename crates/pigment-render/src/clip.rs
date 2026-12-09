@@ -115,8 +115,10 @@ pub(crate) struct Clip {
 }
 
 /// `EdgeClipper`: `edge` clipped to `clip`, each resulting piece passed to `out` in tiny-skia's
-/// order (nothing for an edge wholly above or below).
-pub(crate) fn clip_edge(edge: Piece, clip: &Clip, out: &mut impl FnMut(Piece)) {
+/// order (nothing for an edge wholly above or below). Out of line, with `out` dynamic, so the
+/// clipper is one copy in the WASM.
+#[inline(never)]
+pub(crate) fn clip_edge(edge: Piece, clip: &Clip, out: &mut dyn FnMut(Piece)) {
     match edge {
         Piece::Line(p0, p1) => clip_line(p0, p1, clip, out),
         Piece::Quad(p) => clip_quad(&p, clip, out),
@@ -128,7 +130,7 @@ pub(crate) fn clip_edge(edge: Piece, clip: &Clip, out: &mut impl FnMut(Piece)) {
 
 /// `EdgeClipper::clip_line`: the line chopped in y to the rect, then into up to three lines,
 /// those left or right of it moved onto its side.
-fn clip_line(p0: Point, p1: Point, clip: &Clip, out: &mut impl FnMut(Piece)) {
+fn clip_line(p0: Point, p1: Point, clip: &Clip, out: &mut dyn FnMut(Piece)) {
     let src = [p0, p1];
     let (i0, i1) = if src[0].y < src[1].y { (0, 1) } else { (1, 0) };
     // Wholly above or below.
@@ -199,6 +201,7 @@ fn clip_line(p0: Point, p1: Point, clip: &Clip, out: &mut impl FnMut(Piece)) {
 }
 
 /// The x where the line `src` meets the horizontal at `y`, within its ends.
+#[inline(never)]
 fn sect_with_horizontal(src: &[Point; 2], y: f32) -> f32 {
     let dy = src[1].y - src[0].y;
     if dy.abs() <= NEARLY_ZERO {
@@ -213,6 +216,7 @@ fn sect_with_horizontal(src: &[Point; 2], y: f32) -> f32 {
 }
 
 /// The y where the line `src` meets the vertical at `x`, clamped to its ends.
+#[inline(never)]
 fn sect_clamp_with_vertical(src: &[Point; 2], x: f32) -> f32 {
     let dx = src[1].x - src[0].x;
     let y = if dx.abs() <= NEARLY_ZERO {
@@ -250,7 +254,7 @@ fn pin_unsorted_f64(v: f64, a: f64, b: f64) -> f64 {
 // ---- quads ----
 
 /// `EdgeClipper::clip_quad`: chopped monotonic in y, then in x, each piece clipped.
-fn clip_quad(p: &[Point; 3], clip: &Clip, out: &mut impl FnMut(Piece)) {
+fn clip_quad(p: &[Point; 3], clip: &Clip, out: &mut dyn FnMut(Piece)) {
     let Some((_, top, _, bottom)) = bounds(p) else {
         return;
     };
@@ -274,7 +278,7 @@ fn clip_quad(p: &[Point; 3], clip: &Clip, out: &mut impl FnMut(Piece)) {
 }
 
 /// `clip_mono_quad`: `src` is monotonic in x and y.
-fn clip_mono_quad(src: &[Point; 3], clip: &Clip, out: &mut impl FnMut(Piece)) {
+fn clip_mono_quad(src: &[Point; 3], clip: &Clip, out: &mut dyn FnMut(Piece)) {
     let mut pts = [Point::zero(); 3];
     let mut reverse = sort_increasing_y(src, &mut pts);
     if pts[2].y <= clip.top || pts[0].y >= clip.bottom {
@@ -337,11 +341,13 @@ fn clip_mono_quad(src: &[Point; 3], clip: &Clip, out: &mut impl FnMut(Piece)) {
     }
 }
 
-fn quad(p: &[Point; 3], reverse: bool, out: &mut impl FnMut(Piece)) {
+#[inline(never)]
+fn quad(p: &[Point; 3], reverse: bool, out: &mut dyn FnMut(Piece)) {
     out(Piece::Quad(if reverse { [p[2], p[1], p[0]] } else { *p }));
 }
 
-fn vline(x: f32, y0: f32, y1: f32, reverse: bool, out: &mut impl FnMut(Piece)) {
+#[inline(never)]
+fn vline(x: f32, y0: f32, y1: f32, reverse: bool, out: &mut dyn FnMut(Piece)) {
     let (y0, y1) = if reverse { (y1, y0) } else { (y0, y1) };
     out(Piece::Line(Point::from_xy(x, y0), Point::from_xy(x, y1)));
 }
@@ -387,6 +393,7 @@ fn chop_quad_in_y(clip: &Clip, pts: &mut [Point; 3]) {
 }
 
 /// `chop_mono_quad_at`: the `t` where the monotonic quad `c0, c1, c2` reaches `target`.
+#[inline(never)]
 fn chop_mono_quad_at(c0: f32, c1: f32, c2: f32, target: f32) -> Option<f32> {
     let a = c0 - c1 - c1 + c2;
     let b = 2.0 * (c1 - c0);
@@ -431,7 +438,7 @@ fn chop_quad_at_x_extrema(src: &[Point; 3], dst: &mut [Point; 5]) -> usize {
 
 /// `EdgeClipper::clip_cubic`: chopped monotonic in y, then in x, each piece clipped. A cubic
 /// reaching past 2^22 pixels is clipped as the line between its ends.
-fn clip_cubic(p: &[Point; 4], clip: &Clip, out: &mut impl FnMut(Piece)) {
+fn clip_cubic(p: &[Point; 4], clip: &Clip, out: &mut dyn FnMut(Piece)) {
     let Some((l, t, r, b)) = bounds(p) else {
         return;
     };
@@ -469,7 +476,7 @@ fn clip_cubic(p: &[Point; 4], clip: &Clip, out: &mut impl FnMut(Piece)) {
 }
 
 /// `clip_mono_cubic`: `src` is monotonic in x and y.
-fn clip_mono_cubic(src: &[Point; 4], clip: &Clip, out: &mut impl FnMut(Piece)) {
+fn clip_mono_cubic(src: &[Point; 4], clip: &Clip, out: &mut dyn FnMut(Piece)) {
     let mut pts = [Point::zero(); 4];
     let mut reverse = sort_increasing_y(src, &mut pts);
     if pts[3].y <= clip.top || pts[0].y >= clip.bottom {
@@ -516,7 +523,8 @@ fn clip_mono_cubic(src: &[Point; 4], clip: &Clip, out: &mut impl FnMut(Piece)) {
     }
 }
 
-fn cubic(p: &[Point; 4], reverse: bool, out: &mut impl FnMut(Piece)) {
+#[inline(never)]
+fn cubic(p: &[Point; 4], reverse: bool, out: &mut dyn FnMut(Piece)) {
     out(Piece::Cubic(if reverse {
         [p[3], p[2], p[1], p[0]]
     } else {
@@ -557,6 +565,7 @@ fn chop_cubic_in_y(clip: &Clip, pts: &mut [Point; 4]) {
 
 /// `chop_mono_cubic_at_x` (`vertical`) or `_y`: chopped where it meets the line at `v`, found
 /// in f64, or failing that at the `t` [`mono_cubic_closest_t`] finds.
+#[inline(never)]
 fn chop_mono_cubic_at(src: &[Point; 4], v: f32, vertical: bool, dst: &mut [Point; 7]) {
     if dchop_at_intercept(src, v, vertical, dst) {
         return;
@@ -948,6 +957,7 @@ impl Cubic64 {
         n
     }
 
+    #[inline(never)]
     fn point_at_t(&self, t: f64) -> [f64; 2] {
         let p = &self.0;
         if t == 0.0 {

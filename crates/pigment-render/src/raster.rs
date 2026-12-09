@@ -497,18 +497,9 @@ fn fill_tile(
             };
             let mut finite = true;
             path_edges(path, |e| {
-                if !finite {
-                    return;
+                if finite {
+                    clip_edge(e, &clip, &mut |piece| finite &= push_clipped(edges, piece));
                 }
-                clip_edge(e, &clip, &mut |piece| {
-                    let ok = |p: &[Point]| p.iter().all(|q| q.x.is_finite() && q.y.is_finite());
-                    match piece {
-                        Piece::Line(p0, p1) if ok(&[p0, p1]) => push_line(edges, p0, p1),
-                        Piece::Quad(p) if ok(&p) => edges.extend(quad_edge(&p)),
-                        Piece::Cubic(p) if ok(&p) => edges.extend(cubic_edge(&p)),
-                        _ => finite = false,
-                    }
-                });
             });
             finite
         };
@@ -517,6 +508,20 @@ fn fill_tile(
         }
         s.trim();
     });
+}
+
+/// `BasicEdgeBuilder`'s push of one clipped piece (monotonic already, so not chopped again):
+/// `false`, pushing nothing, when a point is not finite.
+#[inline(never)]
+fn push_clipped(edges: &mut Vec<Edge>, piece: Piece) -> bool {
+    let ok = |p: &[Point]| p.iter().all(|q| q.x.is_finite() && q.y.is_finite());
+    match piece {
+        Piece::Line(p0, p1) if ok(&[p0, p1]) => push_line(edges, p0, p1),
+        Piece::Quad(p) if ok(&p) => edges.extend(quad_edge(&p)),
+        Piece::Cubic(p) if ok(&p) => edges.extend(cubic_edge(&p)),
+        _ => return false,
+    }
+    true
 }
 
 /// `PathEdgeIter`: each line, quad and cubic of `path` from the point before it, every contour
@@ -1163,6 +1168,7 @@ fn cubic_update(e: &mut Edge) -> bool {
 }
 
 /// `QuadraticEdge::new` at the supersampled shift.
+#[inline(never)]
 fn quad_edge(points: &[Point]) -> Option<Edge> {
     let scale = (1 << (SHIFT + 6)) as f32;
     let mut x0 = (points[0].x * scale) as i32;
@@ -1270,6 +1276,7 @@ fn cubic_delta_from_line(a: i32, b: i32, c: i32, d: i32) -> i32 {
 // ---- cubic chopping (tiny-skia `path_geometry.rs`, tiny-skia-path `path_geometry.rs`) ----
 
 /// `chop_cubic_at_y_extrema`: how many chops (0 to 2); the cubics are `dst[3i..3i + 4]`.
+#[inline(never)]
 pub(crate) fn chop_cubic_at_y_extrema(src: &[Point; 4], dst: &mut [Point; 10]) -> usize {
     let mut roots = [0f32; 3];
     let n = find_cubic_extrema(src[0].y, src[1].y, src[2].y, src[3].y, &mut roots);
@@ -1321,6 +1328,7 @@ pub(crate) fn find_cubic_extrema(a: f32, b: f32, c: f32, d: f32, roots: &mut [f3
     find_unit_quad_roots(na, nb, nc, roots)
 }
 
+#[inline(never)]
 pub(crate) fn find_unit_quad_roots(a: f32, b: f32, c: f32, roots: &mut [f32; 3]) -> usize {
     if a == 0.0 {
         return match valid_unit_divide(-c, b) {
@@ -1377,6 +1385,7 @@ pub(crate) fn valid_unit_divide(mut numer: f32, mut denom: f32) -> Option<f32> {
     (r > 0.0 && r < 1.0 && r.is_finite()).then_some(r)
 }
 
+#[inline(never)]
 pub(crate) fn chop_cubic_at(src: &[Point; 4], t_values: &[f32], dst: &mut [Point; 10]) {
     if t_values.is_empty() {
         dst[..4].copy_from_slice(src);
@@ -1410,6 +1419,7 @@ pub(crate) fn interp(a: Point, b: Point, t: f32) -> Point {
     Point::from_xy(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
 }
 
+#[inline(never)]
 pub(crate) fn chop_cubic_at2(src: &[Point; 4], t: f32, dst: &mut [Point]) {
     let [p0, p1, p2, p3] = *src;
     let ab = interp(p0, p1, t);
