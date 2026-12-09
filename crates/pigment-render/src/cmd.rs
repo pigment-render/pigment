@@ -16,6 +16,12 @@ pub const MAGIC: [u8; 4] = *b"PGM1";
 pub const MAX_SIZE: u32 = 8192;
 /// Most containers (group body, mask body, noise shape body) open at once.
 pub const MAX_DEPTH: usize = 256;
+/// Most octaves a noise source may ask for; the renderer refuses a scene with more
+/// (`Error::Invalid`). Skia's limit: past it Chrome draws no noise.
+pub const MAX_OCTAVES: u32 = 255;
+/// Most noise layers nested in each other's shape bodies; the renderer refuses a scene with more
+/// (`Error::Invalid`). Each level takes about 20 KB of WASM's 1 MiB stack in Fast.
+pub const MAX_NOISE_DEPTH: usize = 16;
 
 /// Op codes. `END` closes the buffer and must be its last byte.
 pub mod op {
@@ -850,7 +856,13 @@ impl Reader<'_> {
         };
         let base_frequency = [self.f32()?, self.f32()?];
         let octaves = self.u32()?;
-        let seed = self.i32()?;
+        // The noise lattice negates a non-positive seed, which overflows for `i32::MIN` (resvg
+        // panics on it). Skia's order, `-(seed % (RAND_M - 1)) + 1`, and the spec's `long`
+        // arithmetic make it lattice seed 3, as they do -2: it decodes as -2.
+        let seed = match self.i32()? {
+            i32::MIN => -2,
+            s => s,
+        };
         let stitch = self.flag()?;
         Ok(NoiseSource {
             kind,
