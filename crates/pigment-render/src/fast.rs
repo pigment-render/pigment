@@ -4081,8 +4081,8 @@ mod tests {
                         for k in [4, 9, 14] {
                             m[k] = r(-0.5, 1.5) as f32;
                         }
-                        for k in 15..20 {
-                            m[k] = z(&mut r);
+                        for v in &mut m[15..20] {
+                            *v = z(&mut r);
                         }
                     }
                     // A general matrix.
