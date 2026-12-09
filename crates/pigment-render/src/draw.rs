@@ -297,19 +297,56 @@ pub(crate) fn fill_pair(
 }
 
 /// `paint` at `opacity` for `crate::raster`, drawn with `ts`: the shader [`ts_paint`] makes,
-/// when `crate::raster` or `crate::gradient` copies it (a solid colour, any linear or radial
-/// gradient of up to `crate::gradient::MAX_STOPS` stops with tiny-skia's dummies, a finite
-/// transform). `None` for any other paint, or one that paints nothing (tiny-skia then draws it,
-/// or nothing).
+/// as `crate::raster` or `crate::gradient` copies it (a solid colour, any linear or radial
+/// gradient). `None` exactly when [`ts_paint`] is `None` or tiny-skia's shader draws nothing.
 fn raster_paint(paint: &Paint, opacity: f32, ts: ts::Transform) -> Option<raster::Paint> {
-    use crate::gradient::{self, MAX_STOPS, Shader};
+    own_paint(paint, opacity, ts, None)
+}
+
+/// How [`own_paint`] makes a hairline's paint: as tiny-skia's `stroke_path` changes it.
+#[derive(Copy, Clone)]
+struct Hair<'a> {
+    /// `Shader::apply_opacity` of the thin-stroke coverage, after the shader is made: each
+    /// colour's alpha (a gradient's stops, or the solid colour) times it.
+    opacity: Option<f32>,
+    /// `Shader::transform`s of a tiled pixmap (the fill's transform, then the tile's moves),
+    /// each `post_concat`ed onto the gradient's transform in turn; the shader is then drawn
+    /// with the identity. Empty: drawn with the fill's transform, as a fill is.
+    moves: &'a [ts::Transform],
+}
+
+/// [`raster_paint`], or (`hair`) a hairline's paint, which is never `crate::raster::Radial`.
+fn own_paint(
+    paint: &Paint,
+    opacity: f32,
+    ts: ts::Transform,
+    hair: Option<Hair>,
+) -> Option<raster::Paint> {
+    use crate::gradient::{self, INLINE_STOPS, Shader};
     let opacity = unit(opacity);
     if opacity == 0.0 {
         return None;
     }
-    let mut buf = [(0f32, ts::Color::TRANSPARENT); MAX_STOPS];
-    let shader = match paint {
-        Paint::Solid(c) => return Some(raster::Paint::Solid(color(c, opacity)?)),
+    let hair_opacity = hair.and_then(|h| h.opacity);
+    let finish = |mut c: ts::Color| {
+        if let Some(o) = hair_opacity {
+            c.apply_opacity(o);
+        }
+        raster::Paint::Solid(c)
+    };
+    // The gradient transform and the transform it is drawn with.
+    let place = |gt: ts::Transform| match hair {
+        Some(h) if !h.moves.is_empty() => (
+            h.moves.iter().fold(gt, |a, m| a.post_concat(*m)),
+            ts::Transform::identity(),
+        ),
+        _ => (gt, ts),
+    };
+    // The stops on the stack, or past `INLINE_STOPS` on the heap.
+    let (mut small, mut big) = ([(0f32, ts::Color::TRANSPARENT); INLINE_STOPS], Vec::new());
+    // The gradient's geometry: a linear one's ends, or a radial one's focus, centre and radius.
+    let (list, geometry, spread, gt, device) = match paint {
+        Paint::Solid(c) => return Some(finish(color(c, opacity)?)),
         Paint::Linear {
             x1,
             y1,
@@ -319,19 +356,18 @@ fn raster_paint(paint: &Paint, opacity: f32, ts: ts::Transform) -> Option<raster
             transform: t,
             stops,
         } => {
-            let (list, last) = own_stops(stops, opacity, &mut buf)?;
+            let (list, last) = own_stops(stops, opacity, &mut small, &mut big)?;
             if x1 == x2 && y1 == y2 {
                 // SVG: a zero length vector paints the last stop's colour.
-                return Some(raster::Paint::Solid(last));
+                return Some(finish(last));
             }
-            gradient::linear(
+            let (gt, device) = place(gradient_transform(t)?);
+            let ends = (
                 ts::Point::from_xy(*x1, *y1),
                 ts::Point::from_xy(*x2, *y2),
-                list,
-                spread_mode(*spread),
-                gradient_transform(t)?,
-                ts,
-            )?
+                None,
+            );
+            (list, ends, *spread, gt, device)
         }
         Paint::Radial {
             cx,
@@ -343,38 +379,76 @@ fn raster_paint(paint: &Paint, opacity: f32, ts: ts::Transform) -> Option<raster
             transform: t,
             stops,
         } => {
-            let (list, last) = own_stops(stops, opacity, &mut buf)?;
+            let (list, last) = own_stops(stops, opacity, &mut small, &mut big)?;
             if *r <= 0.0 {
                 // SVG: a zero radius paints the last stop's colour.
-                return Some(raster::Paint::Solid(last));
+                return Some(finish(last));
             }
             let (focus, centre) = (ts::Point::from_xy(*fx, *fy), ts::Point::from_xy(*cx, *cy));
-            let gt = gradient_transform(t)?;
+            let (gt, device) = place(gradient_transform(t)?);
             // The simple radial (focus on the centre, pad, a few stops) has its own faster copy.
-            if *spread == Spread::Pad
+            if hair.is_none()
+                && *spread == Spread::Pad
                 && stops.len() <= raster::MAX_STOPS
-                && let Some(g) = raster::Radial::new(focus, centre, *r, gt, list, ts)
+                && let Some(g) = raster::Radial::new(focus, centre, *r, gt, list, device)
             {
                 return Some(raster::Paint::Radial(g));
             }
-            gradient::radial(focus, centre, *r, list, spread_mode(*spread), gt, ts)?
+            (list, (focus, centre, Some(*r)), *spread, gt, device)
         }
     };
-    Some(match shader {
-        Shader::Solid(c) => raster::Paint::Solid(c),
+    let mode = spread_mode(spread);
+    let make = |l: &[(f32, ts::Color)]| match geometry {
+        (p1, p2, None) => gradient::linear(p1, p2, l, mode, gt, device),
+        (focus, centre, Some(r)) => gradient::radial(focus, centre, r, l, mode, gt, device),
+    };
+    let Some(o) = hair_opacity else {
+        return Some(match make(list)? {
+            Shader::Solid(c) => raster::Paint::Solid(c),
+            Shader::Gradient(g) => raster::Paint::Gradient(g),
+        });
+    };
+    // `apply_opacity` scales a gradient's stops. For a solid the factory makes, scaling first
+    // is the same, except for the average a degenerate reflected or repeated linear gradient
+    // paints: tiny-skia scales that after averaging, so it is made again from the stops as
+    // they were.
+    for s in list.iter_mut() {
+        s.1.apply_opacity(o);
+    }
+    Some(match make(list)? {
         Shader::Gradient(g) => raster::Paint::Gradient(g),
+        Shader::Solid(_) if matches!(paint, Paint::Linear { .. }) && spread != Spread::Pad => {
+            let (mut small, mut big) = ([(0f32, ts::Color::TRANSPARENT); INLINE_STOPS], Vec::new());
+            let stops = match paint {
+                Paint::Linear { stops, .. } => stops,
+                _ => return None,
+            };
+            let (list, _) = own_stops(stops, opacity, &mut small, &mut big)?;
+            match make(list)? {
+                Shader::Solid(c) => finish(c),
+                Shader::Gradient(g) => raster::Paint::Gradient(g),
+            }
+        }
+        Shader::Solid(c) => raster::Paint::Solid(c),
     })
 }
 
 /// `stops` as [`ts_stops`] makes them (clamped colours with `opacity`, offsets made
-/// non-decreasing), in `buf`, and the last stop's colour. `None` when there are none, or more
-/// than `buf` holds.
+/// non-decreasing), in `small` (or `big`, when there are more), and the last stop's colour.
+/// `None` when there are none, or a colour is not valid (as [`ts_stops`]).
 fn own_stops<'a>(
     stops: &[Stop],
     opacity: f32,
-    buf: &'a mut [(f32, ts::Color); crate::gradient::MAX_STOPS],
-) -> Option<(&'a [(f32, ts::Color)], ts::Color)> {
-    let list = buf.get_mut(..stops.len())?;
+    small: &'a mut [(f32, ts::Color); crate::gradient::INLINE_STOPS],
+    big: &'a mut Vec<(f32, ts::Color)>,
+) -> Option<(&'a mut [(f32, ts::Color)], ts::Color)> {
+    let list = match small.get_mut(..stops.len()) {
+        Some(l) => l,
+        None => {
+            big.resize(stops.len(), (0.0, ts::Color::TRANSPARENT));
+            &mut big[..]
+        }
+    };
     let last = color(&stops.last()?.color, opacity)?;
     let mut prev = 0.0f32;
     for (slot, s) in list.iter_mut().zip(stops) {
@@ -403,22 +477,32 @@ pub(crate) fn stroke(
     let Some(path) = path(shape) else {
         return;
     };
-    let mine = raster_paint(paint, opts.opacity, ts);
-    let Some(paint) = ts_paint(paint, opts.opacity) else {
+    let Some(ts_paint) = ts_paint(paint, opts.opacity) else {
         return;
     };
     profile::retag(&p, || path_stage(&path, ts));
-    if hairline(&stroke, ts) {
-        canvas.stroke_path(&path, &paint, &stroke, ts, None);
+    // tiny-skia's `stroke_path`: dash, then a hairline, or an outline filled.
+    let res_scale = ts::PathStroker::compute_resolution_scale(&ts);
+    let dash = dash(&style.dash, style.dash_offset);
+    if let Some(coverage) = hairline(&stroke, ts) {
+        hair(
+            canvas,
+            &path,
+            dash.as_ref(),
+            res_scale,
+            coverage,
+            paint,
+            style.cap,
+            opts,
+            ts,
+        );
         return;
     }
-    // tiny-skia's `stroke_path` for a stroke wider than a pixel: dash, outline, fill. The
-    // outline is `crate::stroke`'s (tiny-skia's points), which skips one the fill would draw
-    // nothing of.
-    let res_scale = ts::PathStroker::compute_resolution_scale(&ts);
+    // The outline is `crate::stroke`'s (tiny-skia's points), which skips one the fill would
+    // draw nothing of.
     let Some(outline) = crate::stroke::outline(
         &path,
-        stroke.dash.as_ref(),
+        dash.as_ref(),
         &(&stroke).into(),
         ts,
         res_scale,
@@ -427,20 +511,111 @@ pub(crate) fn stroke(
     ) else {
         return;
     };
+    let mine = raster_paint(paint, opts.opacity, ts);
     fill_path(
         canvas,
         &outline,
-        paint,
+        ts_paint,
         mine.as_ref(),
         ts::FillRule::Winding,
         ts,
     );
 }
 
-/// Whether tiny-skia draws an anti-aliased stroke of positive width as a hairline (its
-/// `treat_as_hairline`): the width, mapped by `ts` without its translation, at most a pixel
-/// both ways.
-fn hairline(stroke: &ts::Stroke, mut ts: ts::Transform) -> bool {
+/// The hairline branch of tiny-skia's `stroke_path` for `path` (user space) with `paint`, its
+/// coverage `coverage` (the stroke's mapped width, at most a pixel): `path` dashed, its paint's
+/// colours scaled as tiny-skia scales them for a coverage under 1, the path and the shader moved
+/// to device space (and onto each 8191-pixel tile of a larger pixmap, as `DrawTiler` moves
+/// them), then drawn by `crate::hairline`. A paint is `None` only where tiny-skia's shader
+/// draws nothing.
+#[allow(clippy::too_many_arguments)]
+fn hair(
+    canvas: &mut ts::PixmapMut,
+    path: &ts::Path,
+    dash: Option<&crate::dash::Dash>,
+    res_scale: f32,
+    coverage: f32,
+    paint: &Paint,
+    cap: LineCap,
+    opts: &DrawOpts,
+    ts: ts::Transform,
+) -> Option<()> {
+    use crate::hairline::{self, Shade};
+    let dashed;
+    let path = match dash {
+        Some(d) => {
+            let verbs = &mut Vec::new();
+            crate::stroke::verbs_of(path, verbs);
+            let points = path.points();
+            dashed = crate::dash::dash(crate::stroke::Verbs { verbs, points }, d, res_scale)?
+                .finish()?;
+            &dashed
+        }
+        None => path,
+    };
+    // tiny-skia's pre-scaled coverage (`(coverage * 256) as i32`, then `(255 * scale) >> 8`).
+    let opacity =
+        (coverage != 1.0).then(|| ((255 * (coverage * 256.0) as i32) >> 8) as f32 / 255.0);
+    let moved;
+    let path = if ts.is_identity() {
+        path
+    } else {
+        moved = path.clone().transform(ts)?;
+        &moved
+    };
+    let (w, h) = (canvas.width(), canvas.height());
+    let px = canvas.data_mut().as_chunks_mut::<4>().0;
+    let draw = |px: &mut [[u8; 4]], path: &ts::Path, tile, mine: Option<raster::Paint>| {
+        let shade = match &mine {
+            Some(raster::Paint::Solid(c)) => Shade::solid(*c),
+            Some(raster::Paint::Gradient(g)) => Shade::Gradient(g),
+            _ => return,
+        };
+        hairline::stroke(px, w, tile, path, cap, &shade);
+    };
+    if w <= TILE && h <= TILE {
+        let mine = own_paint(
+            paint,
+            opts.opacity,
+            ts,
+            Some(Hair {
+                opacity,
+                moves: &[],
+            }),
+        );
+        draw(px, path, (0, 0, w, h), mine);
+        return Some(());
+    }
+    // `DrawTiler`: the path and the shader moved onto each tile and back, by rows.
+    let mut moves = Vec::new();
+    if !ts.is_identity() {
+        moves.push(ts);
+    }
+    let mut owned = path.clone();
+    for y in (0..h).step_by(TILE as usize) {
+        for x in (0..w).step_by(TILE as usize) {
+            let to = ts::Transform::from_translate(-(x as f32), -(y as f32));
+            owned = owned.transform(to)?;
+            moves.push(to);
+            let hair = Hair {
+                opacity,
+                moves: &moves,
+            };
+            let mine = own_paint(paint, opts.opacity, ts, Some(hair));
+            let tile = (x, y, (w - x).min(TILE), (h - y).min(TILE));
+            draw(px, &owned, tile, mine);
+            let back = ts::Transform::from_translate(x as f32, y as f32);
+            owned = owned.transform(back)?;
+            moves.push(back);
+        }
+    }
+    Some(())
+}
+
+/// tiny-skia's `treat_as_hairline` for an anti-aliased stroke of positive width: the stroke's
+/// coverage (the average of the width mapped by `ts` without its translation, both ways) when
+/// both are at most a pixel, else `None`.
+fn hairline(stroke: &ts::Stroke, mut ts: ts::Transform) -> Option<f32> {
     let fast_len = |p: ts::Point| {
         let (x, y) = (p.x.abs(), p.y.abs());
         let (x, y) = if x < y { (y, x) } else { (x, y) };
@@ -453,7 +628,8 @@ fn hairline(stroke: &ts::Stroke, mut ts: ts::Transform) -> bool {
         ts::Point::from_xy(0.0, stroke.width),
     ];
     ts.map_points(&mut points);
-    fast_len(points[0]) <= 1.0 && fast_len(points[1]) <= 1.0
+    let (len0, len1) = (fast_len(points[0]), fast_len(points[1]));
+    (len0 <= 1.0 && len1 <= 1.0).then_some((len0 + len1) * 0.5)
 }
 
 /// The profile stage of a top-level path: `Stars` when its device box is small.
@@ -634,13 +810,15 @@ fn ts_stroke(style: &StrokeStyle) -> Option<ts::Stroke> {
             LineJoin::Round => ts::LineJoin::Round,
             LineJoin::Bevel => ts::LineJoin::Bevel,
         },
-        dash: dash(&style.dash, style.dash_offset),
+        // Dashed by `crate::dash`.
+        dash: None,
     })
 }
 
 /// SVG `stroke-dasharray`: an odd list repeats once to make it even; an empty list, a negative
-/// entry or a zero total means a solid stroke.
-fn dash(array: &[f32], offset: f32) -> Option<ts::StrokeDash> {
+/// entry or a zero total means a solid stroke (tiny-skia's `StrokeDash::new`, as
+/// `crate::dash::Dash::new`).
+fn dash(array: &[f32], offset: f32) -> Option<crate::dash::Dash> {
     if array.is_empty() || array.iter().any(|&d| d < 0.0) {
         return None;
     }
@@ -648,7 +826,7 @@ fn dash(array: &[f32], offset: f32) -> Option<ts::StrokeDash> {
     if list.len() % 2 == 1 {
         list.extend_from_slice(array);
     }
-    ts::StrokeDash::new(list, offset)
+    crate::dash::Dash::new(list, offset)
 }
 
 /// tiny-skia's paint for `paint` at `opacity`, or `None` when it paints nothing.
@@ -1266,6 +1444,109 @@ mod tests {
         assert!(
             drawn > 700 && declined > 300 && panics == declined,
             "{drawn} {declined} {panics}"
+        );
+    }
+
+    /// No paint is declined where tiny-skia draws: for random paints (solids, linear and radial
+    /// gradients with 1 to 64 stops, every spread, gradient transforms from ordinary to so small
+    /// that the device-to-gradient transform is not finite), opacities and drawing transforms,
+    /// [`own_paint`] (a fill's, and a hairline's, tiled or not) is `None` only when [`ts_paint`]
+    /// is, or when tiny-skia's fill with that paint leaves the pixmap as it was. Fills of the
+    /// same paints through [`fill`] draw tiny-skia's bytes.
+    #[test]
+    fn paints_decline_only_where_tiny_skia_draws_nothing() {
+        let mut rng = Rng::new(57.0);
+        let (mut many, mut skipped, mut empty) = (0, 0, 0);
+        crate::gradient::tests::SKIPPED.set(0);
+        for i in 0..4_000 {
+            let paint = crate::hairline::tests::random_paint(&mut rng, 40.0);
+            let opacity = if i % 3 == 0 { rng.next() as f32 } else { 1.0 };
+            let s = rng.range(0.3, 2.0) as f32;
+            let base = ts::Transform::from_row(
+                s,
+                0.0,
+                // A skew half the time (a scale and translate inverts without a determinant
+                // test, so only then can the gradient's inverse overflow).
+                if i % 2 == 0 {
+                    0.0
+                } else {
+                    rng.range(-0.3, 0.3) as f32
+                },
+                s,
+                rng.range(-20.0, 20.0) as f32,
+                rng.range(-20.0, 20.0) as f32,
+            );
+            let tsp = ts_paint(&paint, opacity);
+            let moves = [base, ts::Transform::from_translate(-8191.0, 0.0)];
+            let mine = [
+                own_paint(&paint, opacity, base, None),
+                own_paint(
+                    &paint,
+                    opacity,
+                    base,
+                    Some(Hair {
+                        opacity: Some(0.5),
+                        moves: &[],
+                    }),
+                ),
+                own_paint(
+                    &paint,
+                    opacity,
+                    base,
+                    Some(Hair {
+                        opacity: None,
+                        moves: &moves,
+                    }),
+                ),
+            ];
+            if let Paint::Linear { stops, .. } | Paint::Radial { stops, .. } = &paint {
+                many += usize::from(stops.len() > crate::gradient::INLINE_STOPS);
+                let t = match &paint {
+                    Paint::Linear { transform, .. } | Paint::Radial { transform, .. } => transform,
+                    Paint::Solid(_) => &None,
+                };
+                skipped += usize::from(t.is_some_and(|m| m[0] < 1e-30));
+            }
+            let shape = Shape::Rect {
+                x: 2.0,
+                y: 3.0,
+                w: 30.0,
+                h: 25.0,
+                rx: 0.0,
+            };
+            let mut bg = ts::Pixmap::new(40, 36).unwrap();
+            bg.fill(ts::Color::from_rgba8(20, 90, 160, 200));
+            let mut want = bg.clone();
+            if let Some(p) = &tsp {
+                want.fill_path(&path(&shape).unwrap(), p, ts::FillRule::Winding, base, None);
+            }
+            for m in &mine {
+                if m.is_none() {
+                    assert!(
+                        tsp.is_none() || want.data() == bg.data(),
+                        "case {i}: declined where tiny-skia draws: {paint:?} {base:?}"
+                    );
+                    empty += 1;
+                }
+            }
+            let mut got = bg.clone();
+            let opts = DrawOpts {
+                opacity,
+                transform: None,
+            };
+            fill(&mut got.as_mut(), &shape, &paint, &opts, base);
+            assert!(
+                got.data() == want.data(),
+                "case {i}: fill {paint:?} {base:?}"
+            );
+        }
+        let no_stage = crate::gradient::tests::SKIPPED.get();
+        println!(
+            "{many} many stops, {skipped} tiny transforms, {no_stage} without a transform stage, {empty} empty"
+        );
+        assert!(
+            many > 300 && skipped > 50 && no_stage > 50,
+            "{many} {skipped} {no_stage}"
         );
     }
 }
