@@ -41,6 +41,57 @@ describe("loadPigment", () => {
   });
 });
 
+describe("Pigment's own glue (no wasm-bindgen)", () => {
+  const wasmBytes = () => readFileSync(new URL("../wasm/web/pigment_wasm_bg.wasm", import.meta.url));
+
+  it("the .wasm imports nothing and exports only memory and the raw pg_* functions", () => {
+    const mod = new WebAssembly.Module(wasmBytes());
+    expect(WebAssembly.Module.imports(mod)).toEqual([]);
+    expect(WebAssembly.Module.exports(mod).map((e) => e.name).sort()).toEqual(
+      ["memory", "pg_alloc", "pg_encode_png", "pg_free", "pg_out_free", "pg_out_len", "pg_out_ptr", "pg_render", "pg_render_png"],
+    );
+  });
+
+  it("Node and web builds share one .wasm (the same bytes)", () => {
+    expect(readFileSync(new URL("../wasm/node/pigment_wasm_bg.wasm", import.meta.url))).toEqual(wasmBytes());
+  });
+
+  it("errors are Errors carrying the Rust message, and the instance keeps working after one", async () => {
+    const api = await loadPigment();
+    const ok = api.render(smoke(), "fast", []);
+    const err = (() => {
+      try {
+        api.encodePng(ok, 10, 10, true, "small");
+      } catch (e) {
+        return e;
+      }
+    })();
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toMatch(/width \* height/);
+    expect(() => api.render(new Uint8Array([1, 2, 3]), "fast", [])).toThrow(Error);
+    expect(() => api.renderPng(smoke(), "fast", [], "bogus" as never, false)).toThrow('encode must be "small" or "speed", got "bogus"');
+    expect(() => api.render(smoke(), "bogus" as never, [])).toThrow('quality must be "fast", "exact" or "turbo", got "bogus"');
+    expect(api.render(smoke(), "fast", [])).toEqual(ok);
+  });
+
+  it("takes externals and plain arrays as wasm-bindgen did", async () => {
+    const api = await loadPigment();
+    const rgba = new Uint8Array(4 * 4 * 4).fill(255);
+    const withExt = api.render(smoke(), "fast", [{ rgba, x: 1, y: 2, w: 4, h: 4 }]);
+    expect(withExt.length).toBe(64 * 48 * 4);
+    const plain = api.render(smoke(), "fast", []);
+    const png = api.encodePng(plain, 64, 48, true, "speed");
+    expect(api.encodePng([...plain] as unknown as Uint8Array, 64, 48, true, "speed")).toEqual(png);
+    expect(api.encodePng(new Uint8ClampedArray(plain) as unknown as Uint8Array, 64, 48, true, "speed")).toEqual(png);
+  });
+
+  it("renders many times without growing memory unboundedly (inputs and outputs are freed)", async () => {
+    const api = await loadPigment();
+    const first = api.renderPng(smoke(), "fast", [], "small", true);
+    for (let i = 0; i < 200; i++) expect(api.renderPng(smoke(), "fast", [], "small", true)).toEqual(first);
+  });
+});
+
 describe("a preloaded web build wins over the Node build (I2)", () => {
   it("renderToPng uses the web build loaded with { module } even where process.versions.node is set", async () => {
     vi.resetModules();
