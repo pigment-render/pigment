@@ -24,7 +24,8 @@ pub fn box_radii(sigma: f32) -> [usize; STEPS] {
     if wl % 2 == 0 {
         wl -= 1;
     }
-    let wu = wl + 2;
+    // `wl` is a saturated cast for a huge sigma; release wraps, so say so.
+    let wu = wl.wrapping_add(2);
     let wlf = wl as f32;
     let m_ideal =
         (12.0 * sigma * sigma - n * wlf * wlf - 4.0 * n * wlf - 3.0 * n) / (-4.0 * wlf - 4.0);
@@ -32,13 +33,26 @@ pub fn box_radii(sigma: f32) -> [usize; STEPS] {
     let mut out = [0; STEPS];
     for (i, o) in out.iter_mut().enumerate() {
         let size = if i < m { wl } else { wu };
-        *o = ((size - 1) / 2) as usize;
+        *o = (size.wrapping_sub(1) / 2) as usize;
     }
     out
 }
 
+/// The box width `2 r + 1`. A huge sigma gives a radius that wraps (to near `usize::MAX`), and
+/// the width wraps with it; release always did, so this says so.
+fn box_width(r: usize) -> usize {
+    r.wrapping_mul(2).wrapping_add(1)
+}
+
+/// The radii's sum, wrapping as it always has for a huge sigma.
+pub fn box_reach(sigma: f32) -> usize {
+    box_radii(sigma)
+        .iter()
+        .fold(0usize, |a, &r| a.wrapping_add(r))
+}
+
 fn horz(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
-    let inv = 1.0 / (2 * r + 1) as f32;
+    let inv = 1.0 / box_width(r) as f32;
     for y in 0..h {
         let row = &src[y * w..(y + 1) * w];
         let out = &mut dst[y * w..(y + 1) * w];
@@ -47,8 +61,8 @@ fn horz(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
             acc += v;
         }
         for x in 0..w {
-            if x + r < w {
-                acc += row[x + r];
+            if x.wrapping_add(r) < w {
+                acc += row[x.wrapping_add(r)];
             }
             out[x] = acc * inv;
             if x >= r {
@@ -59,7 +73,7 @@ fn horz(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
 }
 
 fn vert(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, acc: &mut [f32]) {
-    let inv = 1.0 / (2 * r + 1) as f32;
+    let inv = 1.0 / box_width(r) as f32;
     acc.fill(0.0);
     for y in 0..r.min(h) {
         for (a, v) in acc.iter_mut().zip(&src[y * w..(y + 1) * w]) {
@@ -67,8 +81,9 @@ fn vert(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, acc: &mut [f
         }
     }
     for y in 0..h {
-        if y + r < h {
-            let add = &src[(y + r) * w..(y + r + 1) * w];
+        if y.wrapping_add(r) < h {
+            let at = y.wrapping_add(r);
+            let add = &src[at * w..(at + 1) * w];
             for (a, v) in acc.iter_mut().zip(add) {
                 *a += v;
             }

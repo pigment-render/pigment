@@ -409,9 +409,9 @@ fn leaves<'a>(ops: &'a [Op], user: ts::Transform, ctx: &Ctx) -> Option<Vec<Leaf<
                         continue; // draws nothing
                     };
                     // Antialiasing reaches a pixel past the path; two more for safety.
-                    let r0 = (r.top().floor() as i64) - 2;
-                    let r1 = (r.bottom().ceil() as i64) + 2;
-                    if r1 - r0 > MAX_LEAF_ROWS + 4 {
+                    let r0 = (r.top().floor() as i64).wrapping_sub(2);
+                    let r1 = (r.bottom().ceil() as i64).wrapping_add(2);
+                    if r1.wrapping_sub(r0) > MAX_LEAF_ROWS + 4 {
                         return false;
                     }
                     if r1 <= 0 || r0 >= h {

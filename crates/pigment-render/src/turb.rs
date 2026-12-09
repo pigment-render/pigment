@@ -306,7 +306,7 @@ impl Turbulence {
                     let t = c * f + PERLIN_N;
                     let b0 = t as i32;
                     let r = (t - b0 as f64) as f32;
-                    let (b0, b1) = ((b0 & BM) as usize, ((b0 + 1) & BM) as usize);
+                    let (b0, b1) = ((b0 & BM) as usize, (b0.wrapping_add(1) & BM) as usize);
                     if is_x {
                         a.lo.push(self.sel[b0]);
                         a.hi.push(self.sel[b1]);
