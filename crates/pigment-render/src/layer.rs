@@ -107,7 +107,7 @@ pub(crate) fn effect_margin(opts: &GroupOpts) -> u32 {
     if opts.blur <= 0.0 {
         return 0;
     }
-    let boxes: usize = blur::box_radii(opts.blur).iter().sum();
+    let boxes = blur::box_reach(opts.blur);
     let three_sigma = (3.0 * opts.blur).ceil().min(1e6) as usize;
     (boxes.max(three_sigma) + 2).min(1 << 20) as u32
 }
