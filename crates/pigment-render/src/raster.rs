@@ -66,6 +66,7 @@
 use tiny_skia as ts;
 use ts::Point;
 
+use crate::clip::{Clip, Piece, clip_edge};
 use crate::simd::F4;
 
 /// The largest pixel box side (width and height) drawn here. Chosen by measurement (round 7,
@@ -100,7 +101,7 @@ const MAX_SEGS: usize = 8;
 /// tiny-skia's `MAX_COEFF_SHIFT`.
 const MAX_COEFF_SHIFT: i32 = 6;
 /// tiny-skia's `SCALAR_NEARLY_ZERO`.
-const NEARLY_ZERO: f32 = 1.0 / (1 << 12) as f32;
+pub(crate) const NEARLY_ZERO: f32 = 1.0 / (1 << 12) as f32;
 
 /// An ellipse outline as usvg makes it, ready to fill: the start point and its segments (a cubic
 /// or, for a degenerate arc, a line), in device pixels.
@@ -382,16 +383,25 @@ pub(crate) fn fill(pm: &mut ts::PixmapMut, o: &Outline, paint: &Paint) {
         }
         // The edge iterator closes the contour with a line back to the start.
         push_line(edges, last, o.start);
-        fill_edges(pm, s, o.ir, false, paint);
+        let right_clip = pm.width() << SHIFT;
+        fill_edges(pm, s, o.ir, 0, right_clip, false, paint);
     });
 }
 
+/// The farthest device coordinate (pixels, either way) of a path [`fill_path`] draws. Past it
+/// the path goes to tiny-skia through `draw`'s far-path guard (`draw::in_range`), which holds
+/// for every box within it: tiny-skia's supersampled row numbers wrap only for a box reaching
+/// about 2^29 pixels out (`draw::tests::in_range_holds_within_far`).
+pub(crate) const FAR: f32 = (1 << 26) as f32;
+
 /// Fill the device-space `path` (tiny-skia's, already transformed) with `paint` under the
-/// even-odd rule or (`even_odd` false) non-zero, anti-aliased, source-over onto `pm`, when
-/// tiny-skia's fill takes its simple route for it: `true` when done, with the bytes tiny-skia's
-/// `fill_path` writes (nothing, when it draws nothing). `false`, having drawn nothing, when the
-/// path's pixel box is not inside the pixmap (tiny-skia clips its edges) or the pixmap is 8192
-/// pixels or more a side (it tiles): then draw it with tiny-skia.
+/// even-odd rule or (`even_odd` false) non-zero, anti-aliased, source-over onto `pm`: `true`
+/// when done, with the bytes tiny-skia's `fill_path` writes (nothing, when it draws nothing).
+/// A path crossing the pixmap's edge has its edges clipped as tiny-skia clips them
+/// ([`crate::clip`]); on a pixmap of 8192 pixels or more a side it is filled tile by tile, as
+/// tiny-skia's `DrawTiler` does. `false`, having drawn nothing, when the path reaches past
+/// [`FAR`], or the pixmap is tiled and the paint is a gradient (tiny-skia moves its shader with
+/// each tile): then draw it with tiny-skia.
 pub(crate) fn fill_path(
     pm: &mut ts::PixmapMut,
     path: &ts::Path,
@@ -399,83 +409,168 @@ pub(crate) fn fill_path(
     paint: &Paint,
 ) -> bool {
     let (w, h) = (pm.width(), pm.height());
-    if w > MAX_PIXMAP || h > MAX_PIXMAP {
-        return false;
-    }
-    // The painter's checks: empty paths and horizontal or vertical lines draw nothing. A
-    // `Path`'s bounds are finite, so a box inside the pixmap is never too big for its math.
+    // The painter's checks: empty paths and horizontal or vertical lines draw nothing.
     let b = path.bounds();
     if b.width() <= NEARLY_ZERO || b.height() <= NEARLY_ZERO {
         return true;
     }
-    // path_aa's `ir`: rounded out, at least one pixel a side. Inside the pixmap tiny-skia skips
-    // edge clipping (`path_contained_in_clip`); only that case is drawn here.
-    let (il, it) = (b.left().floor(), b.top().floor());
-    let (ir_, ib) = (b.right().ceil(), b.bottom().ceil());
-    if !(il >= 0.0 && it >= 0.0 && ir_ <= w as f32 && ib <= h as f32) {
+    if !(b.left() >= -FAR && b.top() >= -FAR && b.right() <= FAR && b.bottom() <= FAR) {
         return false;
     }
-    let (il, it) = (il as u32, it as u32);
-    let iw = (ir_ as u32).saturating_sub(il).max(1);
-    let ih = (ib as u32).saturating_sub(it).max(1);
-    if il + iw > w || it + ih > h {
+    if w <= MAX_PIXMAP && h <= MAX_PIXMAP {
+        fill_tile(pm, path, (0, 0, w, h), even_odd, paint);
+        return true;
+    }
+    if !matches!(paint, Paint::Solid(_)) {
         return false;
     }
-    SCRATCH.with_borrow_mut(|s| {
-        let edges = &mut s.edges;
-        edges.clear();
-        edges.push(Edge::NONE);
-        // `PathEdgeIter`: every contour closed with a line back to its start. A segment starts
-        // at the point before it (a close has none).
-        let (mut last, mut start, mut open) = (Point::zero(), Point::zero(), false);
-        for seg in path.segments() {
-            match seg {
-                ts::PathSegment::MoveTo(p) => {
-                    if open {
-                        push_line(edges, last, start);
-                        open = false;
-                    }
-                    (start, last) = (p, p);
-                }
-                ts::PathSegment::Close => {
-                    if open {
-                        push_line(edges, last, start);
-                        open = false;
-                    }
-                }
-                ts::PathSegment::LineTo(p) => {
-                    open = true;
-                    push_line(edges, last, p);
-                    last = p;
-                }
-                ts::PathSegment::QuadTo(p1, p) => {
-                    open = true;
-                    push_quad(edges, &[last, p1, p]);
-                    last = p;
-                }
-                ts::PathSegment::CubicTo(p1, p2, p) => {
-                    open = true;
-                    push_cubic(edges, &[last, p1, p2, p]);
-                    last = p;
-                }
-            }
+    // `DrawTiler`: tiles of at most `MAX_PIXMAP` a side, by rows. The path is moved onto each
+    // tile and back with tiny-skia's own `transform`, so its points drift as tiny-skia's do; a
+    // move that fails ends the fill there, as it does in tiny-skia.
+    let mut path = path.clone();
+    for y in (0..h).step_by(MAX_PIXMAP as usize) {
+        for x in (0..w).step_by(MAX_PIXMAP as usize) {
+            let tile = (x, y, (w - x).min(MAX_PIXMAP), (h - y).min(MAX_PIXMAP));
+            let to = ts::Transform::from_translate(-(x as f32), -(y as f32));
+            let Some(moved) = path.transform(to) else {
+                return true;
+            };
+            fill_tile(pm, &moved, tile, even_odd, paint);
+            let Some(back) = moved.transform(ts::Transform::from_translate(x as f32, y as f32))
+            else {
+                return true;
+            };
+            path = back;
         }
-        if open {
-            push_line(edges, last, start);
-        }
-        fill_edges(pm, s, (il, it, iw, ih), even_odd, paint);
-        s.trim();
-    });
+    }
     true
 }
 
+/// path_aa's `fill_path` on one tile `(x, y, width, height)` of `pm` (the whole pixmap when it
+/// is not tiled), `path` already moved so the tile's top left is its origin. Inside the tile
+/// (`path_contained_in_clip`) the edges are built as they are; otherwise each is clipped to the
+/// tile first, and only the box's part on the tile is walked.
+fn fill_tile(
+    pm: &mut ts::PixmapMut,
+    path: &ts::Path,
+    tile: (u32, u32, u32, u32),
+    even_odd: bool,
+    paint: &Paint,
+) {
+    let (tx, ty, tw, th) = tile;
+    // path_aa's `ir`: rounded out, at least one pixel a side, then its part on the tile. Within
+    // `FAR` (plus a tile offset) every value is a whole f32 that i64 holds exactly.
+    let b = path.bounds();
+    let (l, t) = (b.left().floor() as i64, b.top().floor() as i64);
+    let r = (b.right().ceil() as i64).max(l + 1);
+    let bt = (b.bottom().ceil() as i64).max(t + 1);
+    let (tw64, th64) = (i64::from(tw), i64::from(th));
+    let (sl, st, sr, sb) = (l.max(0), t.max(0), r.min(tw64), bt.min(th64));
+    if sl >= sr || st >= sb {
+        // Off the tile.
+        return;
+    }
+    let contained = l >= 0 && t >= 0 && r <= tw64 && bt <= th64;
+    let sect = (sl as u32, st as u32, (sr - sl) as u32, (sb - st) as u32);
+    let origin = (ty as usize * pm.width() as usize + tx as usize) * 4;
+    SCRATCH.with_borrow_mut(|s| {
+        let edges = &mut s.edges;
+        edges.clear();
+        // Index 0 is the list's head, filled in by `fill_edges`.
+        edges.push(Edge::NONE);
+        let built = if contained {
+            path_edges(path, |e| match e {
+                Piece::Line(p0, p1) => push_line(edges, p0, p1),
+                Piece::Quad(p) => push_quad(edges, &p),
+                Piece::Cubic(p) => push_cubic(edges, &p),
+            });
+            true
+        } else {
+            // `BasicEdgeBuilder::build` with a clip: each clipped piece is already monotonic, so
+            // quads and cubics are not chopped again. A piece with a point that is not finite
+            // ends the build, and nothing is drawn.
+            let clip = Clip {
+                left: 0.0,
+                top: 0.0,
+                right: tw as f32,
+                bottom: th as f32,
+            };
+            let mut finite = true;
+            path_edges(path, |e| {
+                if !finite {
+                    return;
+                }
+                clip_edge(e, &clip, &mut |piece| {
+                    let ok = |p: &[Point]| p.iter().all(|q| q.x.is_finite() && q.y.is_finite());
+                    match piece {
+                        Piece::Line(p0, p1) if ok(&[p0, p1]) => push_line(edges, p0, p1),
+                        Piece::Quad(p) if ok(&p) => edges.extend(quad_edge(&p)),
+                        Piece::Cubic(p) if ok(&p) => edges.extend(cubic_edge(&p)),
+                        _ => finite = false,
+                    }
+                });
+            });
+            finite
+        };
+        if built {
+            fill_edges(pm, s, sect, origin, tw << SHIFT, even_odd, paint);
+        }
+        s.trim();
+    });
+}
+
+/// `PathEdgeIter`: each line, quad and cubic of `path` from the point before it, every contour
+/// closed with a line back to its start.
+#[inline(always)]
+fn path_edges(path: &ts::Path, mut f: impl FnMut(Piece)) {
+    let (mut last, mut start, mut open) = (Point::zero(), Point::zero(), false);
+    for seg in path.segments() {
+        match seg {
+            ts::PathSegment::MoveTo(p) => {
+                if open {
+                    f(Piece::Line(last, start));
+                    open = false;
+                }
+                (start, last) = (p, p);
+            }
+            ts::PathSegment::Close => {
+                if open {
+                    f(Piece::Line(last, start));
+                    open = false;
+                }
+            }
+            ts::PathSegment::LineTo(p) => {
+                open = true;
+                f(Piece::Line(last, p));
+                last = p;
+            }
+            ts::PathSegment::QuadTo(p1, p) => {
+                open = true;
+                f(Piece::Quad([last, p1, p]));
+                last = p;
+            }
+            ts::PathSegment::CubicTo(p1, p2, p) => {
+                open = true;
+                f(Piece::Cubic([last, p1, p2, p]));
+                last = p;
+            }
+        }
+    }
+    if open {
+        f(Piece::Line(last, start));
+    }
+}
+
 /// Sort and link `s.edges` (after its head at 0), add the tail, and walk them over the pixel box
-/// `ir` (`left`, `top`, `width`, `height`), blending `paint`.
+/// `ir` (`left`, `top`, `width`, `height`, on the tile whose top left pixel starts at byte
+/// `origin` of `pm`), blending `paint`. `right_clip` is the tile's width in quarter pixels.
 #[inline(always)]
 fn fill_edges(
     pm: &mut ts::PixmapMut,
     s: &mut Scratch,
     ir: (u32, u32, u32, u32),
+    origin: usize,
+    right_clip: u32,
     even_odd: bool,
     paint: &Paint,
 ) {
@@ -544,8 +639,7 @@ fn fill_edges(
         Paint::Solid(color) => Src::Solid(premultiplied(*color), color.is_opaque()),
         Paint::Radial(g) => Src::Radial(g),
     };
-    let mut blitter = SuperBlitter::new(pm, src, ir, runs, &mut s.rows);
-    let right_clip = blitter.pm.width() << SHIFT;
+    let mut blitter = SuperBlitter::new(pm, src, ir, origin, runs, &mut s.rows);
     walk_edges(
         if even_odd { 1 } else { -1 },
         top << SHIFT,
@@ -1176,7 +1270,7 @@ fn cubic_delta_from_line(a: i32, b: i32, c: i32, d: i32) -> i32 {
 // ---- cubic chopping (tiny-skia `path_geometry.rs`, tiny-skia-path `path_geometry.rs`) ----
 
 /// `chop_cubic_at_y_extrema`: how many chops (0 to 2); the cubics are `dst[3i..3i + 4]`.
-fn chop_cubic_at_y_extrema(src: &[Point; 4], dst: &mut [Point; 10]) -> usize {
+pub(crate) fn chop_cubic_at_y_extrema(src: &[Point; 4], dst: &mut [Point; 10]) -> usize {
     let mut roots = [0f32; 3];
     let n = find_cubic_extrema(src[0].y, src[1].y, src[2].y, src[3].y, &mut roots);
     let t = &roots[..n];
@@ -1193,7 +1287,7 @@ fn chop_cubic_at_y_extrema(src: &[Point; 4], dst: &mut [Point; 10]) -> usize {
 }
 
 /// `chop_quad_at_y_extrema`: 0 or 1 chop; the quads are `dst[2i..2i + 3]`.
-fn chop_quad_at_y_extrema(src: &[Point; 3], dst: &mut [Point; 5]) -> usize {
+pub(crate) fn chop_quad_at_y_extrema(src: &[Point; 3], dst: &mut [Point; 5]) -> usize {
     let a = src[0].y;
     let mut b = src[1].y;
     let c = src[2].y;
@@ -1220,14 +1314,14 @@ fn chop_quad_at_y_extrema(src: &[Point; 3], dst: &mut [Point; 5]) -> usize {
     0
 }
 
-fn find_cubic_extrema(a: f32, b: f32, c: f32, d: f32, roots: &mut [f32; 3]) -> usize {
+pub(crate) fn find_cubic_extrema(a: f32, b: f32, c: f32, d: f32, roots: &mut [f32; 3]) -> usize {
     let na = d - a + 3.0 * (b - c);
     let nb = 2.0 * (a - b - b + c);
     let nc = b - a;
     find_unit_quad_roots(na, nb, nc, roots)
 }
 
-fn find_unit_quad_roots(a: f32, b: f32, c: f32, roots: &mut [f32; 3]) -> usize {
+pub(crate) fn find_unit_quad_roots(a: f32, b: f32, c: f32, roots: &mut [f32; 3]) -> usize {
     if a == 0.0 {
         return match valid_unit_divide(-c, b) {
             Some(r) => {
@@ -1271,7 +1365,7 @@ fn find_unit_quad_roots(a: f32, b: f32, c: f32, roots: &mut [f32; 3]) -> usize {
 }
 
 /// A ratio strictly between 0 and 1 (`NormalizedF32Exclusive`), or `None`.
-fn valid_unit_divide(mut numer: f32, mut denom: f32) -> Option<f32> {
+pub(crate) fn valid_unit_divide(mut numer: f32, mut denom: f32) -> Option<f32> {
     if numer < 0.0 {
         numer = -numer;
         denom = -denom;
@@ -1283,7 +1377,7 @@ fn valid_unit_divide(mut numer: f32, mut denom: f32) -> Option<f32> {
     (r > 0.0 && r < 1.0 && r.is_finite()).then_some(r)
 }
 
-fn chop_cubic_at(src: &[Point; 4], t_values: &[f32], dst: &mut [Point; 10]) {
+pub(crate) fn chop_cubic_at(src: &[Point; 4], t_values: &[f32], dst: &mut [Point; 10]) {
     if t_values.is_empty() {
         dst[..4].copy_from_slice(src);
         return;
@@ -1312,11 +1406,11 @@ fn chop_cubic_at(src: &[Point; 4], t_values: &[f32], dst: &mut [Point; 10]) {
     }
 }
 
-fn interp(a: Point, b: Point, t: f32) -> Point {
+pub(crate) fn interp(a: Point, b: Point, t: f32) -> Point {
     Point::from_xy(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
 }
 
-fn chop_cubic_at2(src: &[Point; 4], t: f32, dst: &mut [Point]) {
+pub(crate) fn chop_cubic_at2(src: &[Point; 4], t: f32, dst: &mut [Point]) {
     let [p0, p1, p2, p3] = *src;
     let ab = interp(p0, p1, t);
     let bc = interp(p1, p2, t);
@@ -1739,6 +1833,8 @@ struct Rows {
 struct SuperBlitter<'a, 'p> {
     pm: &'a mut ts::PixmapMut<'p>,
     src: Src<'a>,
+    /// The byte of `pm` where the tile's top left pixel starts (0 unless tiled).
+    origin: usize,
     /// Current pixel row, `top - 1` when none.
     curr_iy: i32,
     width: u32,
@@ -1755,12 +1851,13 @@ struct SuperBlitter<'a, 'p> {
 }
 
 impl<'a, 'p> SuperBlitter<'a, 'p> {
-    /// path_aa's `SuperBlitter` over the pixel box `ir` (`left`, `top`, `width`, `height`), with
-    /// `runs` all 0 and at least `width + 1` long.
+    /// path_aa's `SuperBlitter` over the pixel box `ir` (`left`, `top`, `width`, `height`) of
+    /// the tile at byte `origin` of `pm`, with `runs` all 0 and at least `width + 1` long.
     fn new(
         pm: &'a mut ts::PixmapMut<'p>,
         src: Src<'a>,
         ir: (u32, u32, u32, u32),
+        origin: usize,
         runs: &'a mut [u8],
         rows: &'a mut Rows,
     ) -> Self {
@@ -1769,6 +1866,7 @@ impl<'a, 'p> SuperBlitter<'a, 'p> {
         SuperBlitter {
             pm,
             src,
+            origin,
             curr_iy: top as i32 - 1,
             width,
             left,
@@ -1863,7 +1961,7 @@ impl<'a, 'p> SuperBlitter<'a, 'p> {
         }
         let row = self.curr_iy as usize;
         let stride = self.pm.width() as usize * 4;
-        let start = row * stride + self.left as usize * 4;
+        let start = self.origin + row * stride + self.left as usize * 4;
         let data = self.pm.data_mut();
         debug_assert!(start + w * 4 <= data.len(), "row {row} past the pixmap");
         if let Some(px) = data.get_mut(start..start + w * 4) {
@@ -2136,6 +2234,7 @@ const COVERAGE: [u16; 256] = {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clip::Hit;
     use crate::rng::Rng;
 
     /// A random premultiplied background, so blending reads real destinations.
@@ -2898,7 +2997,8 @@ mod tests {
             let mut pm = bg.as_mut();
             let (mut runs, mut rows) = ([0; MAX_SIDE as usize + 1], Rows::default());
             let ir = (0, 0, w, h);
-            let mut b = SuperBlitter::new(&mut pm, Src::Solid(s, opaque), ir, &mut runs, &mut rows);
+            let mut b =
+                SuperBlitter::new(&mut pm, Src::Solid(s, opaque), ir, 0, &mut runs, &mut rows);
             assert!(!b.narrow);
             for &(x, y, width) in &spans {
                 b.blit_h(x, y, width);
@@ -3165,12 +3265,13 @@ mod tests {
     }
 
     /// The general fill draws tiny-skia's bytes on thousands of random small and medium paths
-    /// (up to 300 pixels across): every kind, both fill rules, solid and radial paints.
+    /// (up to 300 pixels across): every kind, both fill rules, solid and radial paints. Since
+    /// round 16 (track S3) it declines none of them: those across the edge are clipped.
     #[test]
     fn matches_tiny_skia_on_random_paths() {
         let n = compare_paths(31.0, 6000, 300.0);
         println!("paths to 300 px: {n:?}");
-        assert!(n.drawn > 4000 && n.declined > 300, "{n:?}");
+        assert!(n.drawn > 5900 && n.declined == 0, "{n:?}");
         assert!(n.kinds.iter().all(|&k| k > 400), "{n:?}");
         assert!(
             n.even_odd > 1500 && n.radial > 800 && n.opaque > 800,
@@ -3184,6 +3285,431 @@ mod tests {
         let n = compare_paths(37.0, 200, 4000.0);
         println!("paths to 4000 px: {n:?}");
         assert!(n.drawn > 120 && n.large > 15, "{n:?}");
+    }
+
+    /// Where a box goes on one axis, against a pixmap side, in [`compare_clipped`].
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Side {
+        /// Inside (when it fits).
+        In,
+        /// Across the low edge (left or top).
+        Low,
+        /// Across the high edge (right or bottom).
+        High,
+        /// Across both: the path is scaled up to be longer than the side.
+        Both,
+        /// Wholly before the low edge, sometimes touching it.
+        OutLow,
+        /// Wholly past the high edge, sometimes touching it.
+        OutHigh,
+    }
+
+    const SIDES: [Side; 6] = [
+        Side::In,
+        Side::Low,
+        Side::High,
+        Side::Both,
+        Side::OutLow,
+        Side::OutHigh,
+    ];
+
+    /// The box's low end for a box `len` long on a side `side` long, placed `how`; a quarter of
+    /// the time on a whole or half pixel.
+    fn place(rng: &mut Rng, how: Side, len: f32, side: f32) -> f32 {
+        let r = |rng: &mut Rng, a: f32, b: f32| rng.range(f64::from(a), f64::from(b)) as f32;
+        let o = match how {
+            Side::In => r(rng, 0.0, (side - len).max(0.0)),
+            Side::Low => -r(rng, 0.02, 0.98) * len,
+            Side::High => side - r(rng, 0.02, 0.98) * len,
+            Side::Both => -r(rng, 0.0, (len - side).max(0.0)),
+            Side::OutLow if rng.next() < 0.3 => -len,
+            Side::OutLow => -len - r(rng, 0.0, 6.0),
+            Side::OutHigh if rng.next() < 0.3 => side,
+            Side::OutHigh => side + r(rng, 0.0, 6.0),
+        };
+        if rng.next() < 0.25 {
+            (o * 2.0).round() / 2.0
+        } else {
+            o
+        }
+    }
+
+    /// Counts from [`compare_clipped`]: cases per placement (`[x side][y side]`), per kind, and
+    /// the clipper's rarer steps reached ([`crate::clip::Hit`]).
+    #[derive(Default, Debug)]
+    struct ClipCounts {
+        drawn: usize,
+        places: [[usize; 6]; 6],
+        kinds: [usize; KINDS.len()],
+        radial: usize,
+        even_odd: usize,
+        /// Cases that drew on the pixmap (not just its background back).
+        changed: usize,
+        hits: [u32; crate::clip::Hit::COUNT],
+    }
+
+    /// `count` random paths ([`random_path`], log-uniform from 1 to `max_size` device pixels,
+    /// under a random transform) on random pixmaps 1 to 200 pixels a side, each placed against
+    /// both axes by a random [`Side`] (so across every edge and corner, over the whole pixmap, or
+    /// wholly off one side), filled with a random solid or simple radial paint under a random
+    /// rule: [`fill_path`] takes every one and draws tiny-skia's `fill_path` bytes.
+    fn compare_clipped(seed: f64, count: usize, max_size: f32) -> ClipCounts {
+        let mut rng = Rng::new(seed);
+        let mut n = ClipCounts::default();
+        crate::clip::hits::take();
+        for i in 0..count {
+            let kind = i % KINDS.len();
+            let size = (rng.next() as f32 * max_size.ln()).exp();
+            let Some(path) = random_path(&mut rng, kind, size) else {
+                continue;
+            };
+            let side = |rng: &mut Rng| (rng.next() * 200f64.ln()).exp().round() as u32;
+            let (w, h) = (side(&mut rng), side(&mut rng));
+            let (sx, sy) = (
+                SIDES[(rng.next() * 6.0) as usize],
+                SIDES[(rng.next() * 6.0) as usize],
+            );
+            let mut ts = random_transform(&mut rng);
+            let Some(mut b) = path.clone().transform(ts).map(|p| p.bounds()) else {
+                continue;
+            };
+            // Across both edges of a side: scaled up past the pixmap.
+            let need = |len: f32, s: u32, how| {
+                if how == Side::Both {
+                    (s as f32 + 2.0) / len.max(1e-3)
+                } else {
+                    1.0
+                }
+            };
+            let k = need(b.width(), w, sx).max(need(b.height(), h, sy));
+            if k > 1.0 {
+                ts = ts.post_scale(k, k);
+                let Some(nb) = path.clone().transform(ts).map(|p| p.bounds()) else {
+                    continue;
+                };
+                b = nb;
+            }
+            let ox = place(&mut rng, sx, b.width(), w as f32);
+            let oy = place(&mut rng, sy, b.height(), h as f32);
+            ts.tx += ox - b.left();
+            ts.ty += oy - b.top();
+            let even_odd = rng.next() < 0.5;
+            let rule = if even_odd {
+                ts::FillRule::EvenOdd
+            } else {
+                ts::FillRule::Winding
+            };
+            let bg = background(w, h, &mut rng);
+            let (shader, mine) = if rng.next() < 0.3 {
+                let ub = path.bounds();
+                let c = Case {
+                    cx: ub.left() + ub.width() / 2.0,
+                    cy: ub.top() + ub.height() / 2.0,
+                    rx: ub.width() / 2.0,
+                    ry: ub.height() / 2.0,
+                    ts,
+                    color: ts::Color::BLACK,
+                };
+                let (shader, g) = random_radial(&mut rng, &c);
+                (shader, Paint::Radial(g))
+            } else {
+                let v = |r: &mut Rng| r.next() as f32;
+                let a = if rng.next() < 0.3 { 1.0 } else { v(&mut rng) };
+                let c = ts::Color::from_rgba(v(&mut rng), v(&mut rng), v(&mut rng), a).unwrap();
+                (ts::Shader::SolidColor(c), Paint::Solid(c))
+            };
+            let paint = ts::Paint {
+                shader,
+                anti_alias: true,
+                ..ts::Paint::default()
+            };
+            let mut want = bg.clone();
+            want.fill_path(&path, &paint, rule, ts, None);
+            let Some(device) = path.clone().transform(ts) else {
+                continue;
+            };
+            let mut got = bg.clone();
+            let took = fill_path(&mut got.as_mut(), &device, even_odd, &mine);
+            let db = device.bounds();
+            assert!(took, "case {i}: declined {db:?} on {w}x{h}");
+            if got.data() != want.data() {
+                let diff = (got.data().iter().zip(want.data())).filter(|(a, b)| a != b);
+                panic!(
+                    "case {i} ({}, {w}x{h}, {sx:?} {sy:?}, even-odd {even_odd}, radial {}): \
+                     {} bytes differ; {ts:?} {db:?}",
+                    KINDS[kind],
+                    matches!(mine, Paint::Radial(_)),
+                    diff.count()
+                );
+            }
+            n.drawn += 1;
+            n.places[sx as usize][sy as usize] += 1;
+            n.kinds[kind] += 1;
+            n.radial += usize::from(matches!(mine, Paint::Radial(_)));
+            n.even_odd += usize::from(even_odd);
+            n.changed += usize::from(got.data() != bg.data());
+        }
+        n.hits = crate::clip::hits::take();
+        n
+    }
+
+    /// Paths across every edge and corner of the pixmap, over all of it and wholly off each
+    /// side, up to 600 pixels across: the clipped fill draws tiny-skia's bytes on every one, and
+    /// the clipper's rarer steps all occur.
+    #[test]
+    fn matches_tiny_skia_on_paths_across_every_edge() {
+        let n = compare_clipped(61.0, 12_000, 600.0);
+        println!("clipped paths to 600 px: {n:?}");
+        assert!(n.drawn > 11_900 && n.changed > 3000, "{n:?}");
+        // Every placement pair (each edge, each corner, over, off) with cases.
+        assert!(n.places.iter().flatten().all(|&k| k > 150), "{n:?}");
+        assert!(n.kinds.iter().all(|&k| k > 1500), "{n:?}");
+        assert!(n.radial > 3000 && n.even_odd > 5000, "{n:?}");
+        // Every counted step but the cubic past 2^22 (the next test's).
+        let rare = [
+            Hit::CubicRechop,
+            Hit::ClosestT,
+            Hit::SearchRoots,
+            Hit::QuadNoRoot,
+        ];
+        for (k, &v) in n.hits.iter().enumerate() {
+            if k != Hit::TooBig as usize && !rare.iter().any(|&r| r as usize == k) {
+                assert!(v > 500, "step {k}: {n:?}");
+            }
+        }
+    }
+
+    /// The same for huge paths, up to 1.5e7 pixels across (within [`FAR`]): curves chopped at the
+    /// pixmap far from their ends, cubics reaching past 2^22 pixels (clipped as the line between
+    /// their ends), and the clipper's numeric fallbacks.
+    #[test]
+    fn matches_tiny_skia_on_huge_clipped_paths() {
+        let n = compare_clipped(67.0, 4000, 1.5e7);
+        println!("clipped paths to 1.5e7 px: {n:?}");
+        assert!(n.drawn > 3950, "{n:?}");
+        assert!(n.hits[Hit::TooBig as usize] > 100, "{n:?}");
+        assert!(n.hits[Hit::SearchRoots as usize] > 0, "{n:?}");
+    }
+
+    /// A few fixed cases at the clip's limits against tiny-skia: lines and curves ending
+    /// exactly on each edge, vertical and horizontal edges on the sides, a sliver one hair
+    /// inside and outside each edge, and a path whose clipped part is all on one side (its
+    /// edges cancel there).
+    #[test]
+    fn matches_tiny_skia_at_the_clip_edges() {
+        let mut rng = Rng::new(71.0);
+        crate::clip::hits::take();
+        let (w, h) = (50u32, 40u32);
+        let (wf, hf) = (w as f32, h as f32);
+        let e = f32::EPSILON * 64.0;
+        let mut paths: Vec<ts::Path> = Vec::new();
+        let mut poly = |pts: &[(f32, f32)]| {
+            let mut pb = ts::PathBuilder::new();
+            pb.move_to(pts[0].0, pts[0].1);
+            for &(x, y) in &pts[1..] {
+                pb.line_to(x, y);
+            }
+            pb.close();
+            paths.extend(pb.finish());
+        };
+        for d in [0.0, e, -e, 0.5, -0.5] {
+            poly(&[(d, 5.0), (20.0, 10.0), (d, 30.0)]);
+            poly(&[(wf - d, 5.0), (30.0, 10.0), (wf - d, 30.0)]);
+            poly(&[(5.0, d), (20.0, 20.0), (40.0, d)]);
+            poly(&[(5.0, hf - d), (20.0, 20.0), (40.0, hf - d)]);
+            poly(&[
+                (-10.0 + d, -10.0),
+                (wf + 10.0, -10.0 + d),
+                (wf + 10.0, hf + 10.0),
+            ]);
+            // Vertical edges on the sides.
+            poly(&[(d, -5.0), (10.0, -5.0), (10.0, hf + 5.0), (d, hf + 5.0)]);
+            poly(&[
+                (wf + d, -5.0),
+                (wf - 10.0, -5.0),
+                (wf - 10.0, hf + 5.0),
+                (wf + d, hf),
+            ]);
+        }
+        // Wholly left of the pixmap, across its rows: the side lines cancel.
+        poly(&[(-30.0, -5.0), (-2.0, 20.0), (-30.0, 50.0)]);
+        // Wholly right, the same.
+        poly(&[(80.0, -5.0), (52.0, 20.0), (80.0, 50.0)]);
+        // Quads ending a denormal or an ulp outside a side, where the chop at it finds no root
+        // in 0..1 and the quad is clamped to the side (or dropped past the side line) instead.
+        let tiny = f32::from_bits(1);
+        for (a, b, c) in [
+            ((-tiny, 3.0), (50.0, 10.0), (60.0, 30.0)),
+            ((wf.next_up(), 3.0), (0.0, 10.0), (-10.0, 30.0)),
+            ((3.0, -tiny), (10.0, 50.0), (30.0, 60.0)),
+            ((3.0, hf.next_up()), (10.0, 0.0), (30.0, -10.0)),
+            ((-tiny, -tiny), (30.0, 5.0), (wf.next_up(), hf.next_up())),
+        ] {
+            let mut pb = ts::PathBuilder::new();
+            pb.move_to(a.0, a.1);
+            pb.quad_to(b.0, b.1, c.0, c.1);
+            pb.line_to(25.0, 35.0);
+            pb.close();
+            paths.extend(pb.finish());
+        }
+        for (x0, y0, x1, y1) in [(-20.0, 20.0, 70.0, 20.0), (25.0, -30.0, 25.0, 70.0)] {
+            let mut pb = ts::PathBuilder::new();
+            pb.move_to(x0, y0);
+            pb.cubic_to(x0 + 80.0, y0 + 90.0, x1 - 90.0, y1 - 80.0, x1, y1);
+            pb.quad_to(x1 + 40.0, y1 - 40.0, x0, y0 + 11.0);
+            pb.close();
+            paths.extend(pb.finish());
+        }
+        for (i, path) in paths.iter().enumerate() {
+            for (even_odd, a) in [(false, 0.6), (true, 1.0)] {
+                let c = ts::Color::from_rgba(0.1, 0.7, 0.4, a).unwrap();
+                let bg = background(w, h, &mut rng);
+                let mut want = bg.clone();
+                let paint = ts::Paint {
+                    shader: ts::Shader::SolidColor(c),
+                    anti_alias: true,
+                    ..ts::Paint::default()
+                };
+                let rule = [ts::FillRule::Winding, ts::FillRule::EvenOdd][usize::from(even_odd)];
+                want.fill_path(path, &paint, rule, ts::Transform::identity(), None);
+                let mut got = bg.clone();
+                assert!(fill_path(
+                    &mut got.as_mut(),
+                    path,
+                    even_odd,
+                    &Paint::Solid(c)
+                ));
+                assert!(got.data() == want.data(), "path {i}, even-odd {even_odd}");
+            }
+        }
+        let hits = crate::clip::hits::take();
+        assert!(hits[Hit::QuadNoRoot as usize] > 0, "{hits:?}");
+    }
+
+    /// On pixmaps tiny-skia tiles (8192 pixels or more a side), solid fills are drawn tile by
+    /// tile with tiny-skia's bytes: paths across the seams between tiles (8191 pixels apart), the
+    /// pixmap's edges, inside one tile, and over several, on wide, tall and three-tile pixmaps.
+    /// A gradient there is declined (tiny-skia moves its shader with each tile), drawing nothing.
+    #[test]
+    fn matches_tiny_skia_on_tiled_pixmaps() {
+        let mut rng = Rng::new(73.0);
+        let mut seams = 0;
+        for (w, h, count) in [
+            (8200u32, 24u32, 120),
+            (24, 8200, 120),
+            (16_400, 12, 60),
+            (12, 16_390, 60),
+        ] {
+            let bg = background(w, h, &mut rng);
+            let long = w.max(h) as f32;
+            for i in 0..count {
+                let kind = i % KINDS.len();
+                let size = (rng.next() as f32 * 9000f32.ln()).exp();
+                let Some(path) = random_path(&mut rng, kind, size) else {
+                    continue;
+                };
+                let mut ts = random_transform(&mut rng);
+                let b = path.clone().transform(ts).unwrap().bounds();
+                // Along the long side: across a seam (or a pixmap end), or anywhere on it.
+                let (len, cross) = if w > h {
+                    (b.width(), b.height())
+                } else {
+                    (b.height(), b.width())
+                };
+                let seam = (1 + (rng.next() * f64::from(w.max(h) / MAX_PIXMAP)) as u32)
+                    .min(w.max(h) / MAX_PIXMAP)
+                    * MAX_PIXMAP;
+                let at = match i % 4 {
+                    0 | 1 => seam as f32 - rng.range(0.02, 0.98) as f32 * len,
+                    2 => long - rng.range(0.0, 1.0) as f32 * len,
+                    _ => rng.range(-0.5, 1.0) as f32 * long,
+                };
+                let across = rng.range(-1.0, 1.0) as f32 * cross;
+                let (ox, oy) = if w > h { (at, across) } else { (across, at) };
+                ts.tx = ox - b.left();
+                ts.ty = oy - b.top();
+                let device = path.clone().transform(ts).unwrap();
+                let db = device.bounds();
+                let (lo, hi) = if w > h {
+                    (db.left(), db.right())
+                } else {
+                    (db.top(), db.bottom())
+                };
+                seams += usize::from((1..=2).any(|k| {
+                    let s = (k * MAX_PIXMAP) as f32;
+                    lo < s && hi > s
+                }));
+                let even_odd = rng.next() < 0.5;
+                let rule = [ts::FillRule::Winding, ts::FillRule::EvenOdd][usize::from(even_odd)];
+                let a = if rng.next() < 0.3 {
+                    1.0
+                } else {
+                    rng.next() as f32
+                };
+                let c = ts::Color::from_rgba(0.9, rng.next() as f32, 0.3, a).unwrap();
+                let paint = ts::Paint {
+                    shader: ts::Shader::SolidColor(c),
+                    anti_alias: true,
+                    ..ts::Paint::default()
+                };
+                let mut want = bg.clone();
+                want.fill_path(&path, &paint, rule, ts, None);
+                let mut got = bg.clone();
+                assert!(fill_path(
+                    &mut got.as_mut(),
+                    &device,
+                    even_odd,
+                    &Paint::Solid(c)
+                ));
+                assert!(
+                    got.data() == want.data(),
+                    "{w}x{h} case {i} ({}): {ts:?} {db:?}",
+                    KINDS[kind]
+                );
+            }
+            // A gradient is declined.
+            let c = Case {
+                cx: 50.0,
+                cy: 6.0,
+                rx: 40.0,
+                ry: 5.0,
+                ts: ts::Transform::identity(),
+                color: ts::Color::BLACK,
+            };
+            let (_, g) = random_radial(&mut rng, &c);
+            let mut got = bg.clone();
+            let path = ts_path(50.0, 6.0, 40.0, 5.0);
+            assert!(!fill_path(
+                &mut got.as_mut(),
+                &path,
+                false,
+                &Paint::Radial(g)
+            ));
+            assert!(got.data() == bg.data());
+        }
+        assert!(seams > 120, "{seams}");
+    }
+
+    /// A path reaching past [`FAR`] is declined and nothing drawn (`draw` then applies its
+    /// far-path guard and tiny-skia); one just within it is drawn.
+    #[test]
+    fn declines_past_far() {
+        let mut pm = ts::Pixmap::new(20, 20).unwrap();
+        let c = Paint::Solid(ts::Color::from_rgba8(10, 200, 30, 255));
+        let rect = |r: f32| {
+            let mut pb = ts::PathBuilder::new();
+            pb.push_rect(ts::Rect::from_ltrb(2.0, -r, 8.0, 15.0).unwrap());
+            pb.finish().unwrap()
+        };
+        assert!(!fill_path(
+            &mut pm.as_mut(),
+            &rect(FAR.next_up()),
+            false,
+            &c
+        ));
+        assert!(pm.data().iter().all(|&v| v == 0));
+        assert!(fill_path(&mut pm.as_mut(), &rect(FAR), false, &c));
+        assert!(pm.data().iter().any(|&v| v != 0));
     }
 
     /// `draw::fill` routes paths, rects and rounded rects here or to tiny-skia, and both give
@@ -3467,7 +3993,7 @@ mod exact_circle {
         let (_, top, _, height) = o.ir;
         let src = Src::Solid(premultiplied(color), color.is_opaque());
         let (mut runs, mut rows) = ([0; MAX_SIDE as usize + 1], Rows::default());
-        let mut b = SuperBlitter::new(pm, src, o.ir, &mut runs, &mut rows);
+        let mut b = SuperBlitter::new(pm, src, o.ir, 0, &mut runs, &mut rows);
         for y in (top << SHIFT)..((top + height) << SHIFT) {
             let dy = (y as f32 + 0.5) / SCALE as f32 - cy;
             if dy.abs() >= r {
