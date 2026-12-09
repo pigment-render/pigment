@@ -1147,7 +1147,7 @@ pub(crate) fn reach(path: Verbs, style: &Style, ts: &ts::Transform, w: u32, h: u
 /// [`Stroker::check`]).
 pub(crate) fn outline(
     path: &ts::Path,
-    dash: Option<&ts::StrokeDash>,
+    dash: Option<&crate::dash::Dash>,
     style: &Style,
     ts: ts::Transform,
     res_scale: f32,
@@ -1181,12 +1181,15 @@ pub(crate) fn outline(
         tests::CULLED.with(|c| c.set([c.get()[0] + 1, c.get()[1]]));
         return None;
     }
+    let path = Verbs {
+        verbs,
+        points: path.points(),
+    };
     let dashed;
     let path = match dash {
         Some(d) => {
-            dashed = path.dash(d, res_scale)?;
-            verbs_of(&dashed, verbs);
-            &dashed
+            dashed = crate::dash::dash(path, d, res_scale)?;
+            Verbs::from(&dashed)
         }
         None => path,
     };
@@ -1194,14 +1197,7 @@ pub(crate) fn outline(
     #[cfg(test)]
     let watch = watch.filter(|_| tests::CULL.get());
     stroker.set_watch(watch);
-    let drawn = stroker.stroke(
-        Verbs {
-            verbs,
-            points: path.points(),
-        },
-        style,
-        res_scale,
-    );
+    let drawn = stroker.stroke(path, style, res_scale);
     #[cfg(test)]
     if !drawn && stroker.far {
         tests::CULLED.with(|c| c.set([c.get()[0], c.get()[1] + 1]));

@@ -418,7 +418,7 @@ pub(crate) fn stroke(
     let res_scale = ts::PathStroker::compute_resolution_scale(&ts);
     let Some(outline) = crate::stroke::outline(
         &path,
-        stroke.dash.as_ref(),
+        own_dash(&style.dash, style.dash_offset).as_ref(),
         &(&stroke).into(),
         ts,
         res_scale,
@@ -649,6 +649,18 @@ fn dash(array: &[f32], offset: f32) -> Option<ts::StrokeDash> {
         list.extend_from_slice(array);
     }
     ts::StrokeDash::new(list, offset)
+}
+
+/// [`dash`] as `crate::dash` takes it.
+fn own_dash(array: &[f32], offset: f32) -> Option<crate::dash::Dash> {
+    if array.is_empty() || array.iter().any(|&d| d < 0.0) {
+        return None;
+    }
+    let mut list = array.to_vec();
+    if list.len() % 2 == 1 {
+        list.extend_from_slice(array);
+    }
+    crate::dash::Dash::new(list, offset)
 }
 
 /// tiny-skia's paint for `paint` at `opacity`, or `None` when it paints nothing.

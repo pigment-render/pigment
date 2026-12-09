@@ -11,6 +11,7 @@ mod clip;
 pub mod cmd;
 #[doc(hidden)]
 pub mod coarse;
+mod dash;
 mod deflate;
 mod draw;
 mod effects;
