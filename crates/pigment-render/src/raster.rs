@@ -484,32 +484,28 @@ fn fill_tile(
         edges.clear();
         // Index 0 is the list's head, filled in by `fill_edges`.
         edges.push(Edge::NONE);
-        let built = if contained {
-            path_edges(path, |e| match e {
-                Piece::Line(p0, p1) => push_line(edges, p0, p1),
-                Piece::Quad(p) => push_quad(edges, &p),
-                Piece::Cubic(p) => push_cubic(edges, &p),
-            });
-            true
-        } else {
-            // `BasicEdgeBuilder::build` with a clip: each clipped piece is already monotonic, so
-            // quads and cubics are not chopped again. A piece with a point that is not finite
-            // ends the build, and nothing is drawn.
-            let clip = Clip {
-                left: 0.0,
-                top: 0.0,
-                right: tw as f32,
-                bottom: th as f32,
-            };
-            let mut finite = true;
-            path_edges(path, |e| {
+        // `BasicEdgeBuilder::build`, with a clip unless the path is contained. Each clipped
+        // piece is already monotonic, so quads and cubics are not chopped again; a piece with a
+        // point that is not finite ends the build, and nothing is drawn. One walk for both, so
+        // the WASM holds one copy of it.
+        let clip = (!contained).then_some(Clip {
+            left: 0.0,
+            top: 0.0,
+            right: tw as f32,
+            bottom: th as f32,
+        });
+        let mut finite = true;
+        path_edges(path, |e| match (&clip, e) {
+            (None, Piece::Line(p0, p1)) => push_line(edges, p0, p1),
+            (None, Piece::Quad(p)) => push_quad(edges, &p),
+            (None, Piece::Cubic(p)) => push_cubic(edges, &p),
+            (Some(clip), e) => {
                 if finite {
-                    clip_edge(e, &clip, &mut |piece| finite &= push_clipped(edges, piece));
+                    clip_edge(e, clip, &mut |piece| finite &= push_clipped(edges, piece));
                 }
-            });
-            finite
-        };
-        if built {
+            }
+        });
+        if finite {
             fill_edges(pm, s, sect, origin, tw << SHIFT, even_odd, paint);
         }
         s.trim();
