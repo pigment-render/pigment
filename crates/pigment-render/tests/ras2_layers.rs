@@ -17,12 +17,15 @@ use pigment_render::{External, Quality, render};
 
 const CASES: u32 = 48;
 
+/// An external image: its bounds and its pixels.
+type Ext = ((u32, u32, u32, u32), Vec<u8>);
+
 struct Gen {
     rng: Rng,
     w: f32,
     h: f32,
     /// Externals written so far: bounds and their pixels.
-    ext: Vec<((u32, u32, u32, u32), Vec<u8>)>,
+    ext: Vec<Ext>,
 }
 
 impl Gen {
@@ -235,7 +238,7 @@ impl Gen {
     }
 }
 
-fn scene(seed: u32) -> (Vec<u8>, Vec<((u32, u32, u32, u32), Vec<u8>)>) {
+fn scene(seed: u32) -> (Vec<u8>, Vec<Ext>) {
     let mut g = Gen {
         rng: Rng::new(f64::from(seed) + 0.5),
         w: 0.0,
