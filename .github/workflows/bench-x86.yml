@@ -28,7 +28,7 @@ jobs:
           repository: Suryansh-Codes2209/Seedwall
           path: seedwall-src
       - name: Put Seedwall beside the checkout
-        run: ln -s "$GITHUB_WORKSPACE/seedwall-src" "$GITHUB_WORKSPACE/../Seedwall"
+        run: mv "$GITHUB_WORKSPACE/seedwall-src" "$GITHUB_WORKSPACE/../Seedwall" && ls "$GITHUB_WORKSPACE/../Seedwall/src/generators/shared"
 
       - name: Rust toolchain (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
