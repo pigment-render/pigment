@@ -32,5 +32,6 @@ pub mod scenes;
 #[allow(unsafe_code)]
 mod simd;
 pub mod turb;
+mod turbo_raster;
 
 pub use render::{Error, External, Image, Quality, render, render_png};
