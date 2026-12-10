@@ -230,7 +230,8 @@ pub(crate) fn linear(
 }
 
 /// `average_gradient_color`: the colour a degenerate reflected or repeated linear gradient
-/// paints. `None` when it falls outside 0..1, where tiny-skia panics unwrapping it: the fill
+/// paints (distinct ends closer than [`DEGENERATE`]; exactly equal ends never get here, they
+/// are SVG's zero-length vector, painted as the last stop's solid colour). `None` when it falls outside 0..1, where tiny-skia panics unwrapping it: the fill
 /// then draws nothing, a deliberate deviation (docs/command-buffer.md, "Paints tiny-skia cannot
 /// make"). The average is a weighted mean of clamped colours, so only rounding could push it out.
 fn average(stops: &[(f32, Color)]) -> Option<Color> {

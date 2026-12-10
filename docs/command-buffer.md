@@ -288,8 +288,10 @@ tile; if any tile fails, the whole fill draws nothing. A box that misses the til
 
 ### Paints tiny-skia cannot make
 
-A linear gradient whose two ends are the same point, with `spread` Reflect or Repeat, paints the
-average colour of its stops. tiny-skia 0.12 computes that average in f32 and aborts if rounding
+A linear gradient whose two ends are distinct but closer than tiny-skia's `DEGENERATE_THRESHOLD`
+(1/32768 of a unit, after the paint's transform), with `spread` Reflect or Repeat, paints the
+average colour of its stops. (Ends exactly equal are SVG's zero-length vector: the last stop's
+colour, as a solid paint.) tiny-skia 0.12 computes that average in f32 and aborts if rounding
 puts any channel outside 0..1 (an unwrap in `average_gradient_color`); resvg does the same. Pigment
 draws nothing for such a fill or stroke. The average is a weighted mean of colours already in
 0..1, so only float rounding can push it out; no such stop list has been found by the fuzz tests.

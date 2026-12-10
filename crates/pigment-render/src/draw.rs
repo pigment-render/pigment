@@ -92,6 +92,8 @@ pub(crate) fn fill(
         return;
     };
     profile::retag(&p, || path_stage(&path, ts));
+    // `mine` paints an untiled pixmap (and every tile of a solid); on a pixmap tiny-skia tiles,
+    // `tiled` builds each tile's gradient moved to it, and a tile whose paint is `None` is skipped.
     fill_path(
         canvas,
         &path,
@@ -528,6 +530,7 @@ pub(crate) fn stroke(
     let Some(mine) = raster_paint(paint, opts.opacity, ts) else {
         return;
     };
+    // As in `fill`: `mine` for an untiled pixmap or a solid, `tiled` for each tile's gradient.
     let tile_paint = &mut tiled(paint, opts.opacity, ts);
     fill_path(canvas, &outline, &mine, tile_paint, false, ts);
 }
