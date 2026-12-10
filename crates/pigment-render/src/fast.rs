@@ -1685,15 +1685,11 @@ fn merge_onto(
         if !linear && let Some(f) = float.as_deref_mut() {
             // The same source-over, unrounded, straight from the blocks (pixels before `x_min`
             // in the first block hold no alpha).
-            let line = &mut f[start + b_lo * 4..start + x_max];
-            for (px4, b) in line.chunks_mut(4).zip(&blocks[b_lo..b_hi]) {
-                for (i, px) in px4.iter_mut().enumerate() {
-                    let m = [b[0][i], b[1][i], b[2][i], b[3][i]];
-                    if m[3] > 0.0 {
-                        cell_over(px, &m, opacity);
-                    }
-                }
-            }
+            blocks_over(
+                &mut f[start + b_lo * 4..start + x_max],
+                &blocks[b_lo..b_hi],
+                opacity,
+            );
             continue;
         }
         unblock(&blocks[b_lo..b_hi], &mut acc[b_lo * 4..b_hi * 4]);
@@ -1886,14 +1882,19 @@ struct RowLayer<'r> {
 /// Merge `l` source-over onto `blocks` over its span. Block `b` holds pixels `4b..4b + 4`, one
 /// `[f32; 4]` per channel (R, G, B, A), so four pixels share each step. Lane by lane these are
 /// the products, sums, clamps and maxima of a pixel at a time with its channels in the lanes
-/// (`merge_layer_matches_the_pixel_merge`); lanes outside the span keep what they hold.
+/// (`merge_layer_matches_the_pixel_merge`); lanes outside the span keep what they hold. Alpha's
+/// clamp to 0..1 and the flat noise colour's maxima with 0 are the integer forms ([`F4::unit`],
+/// [`F4::max0`]): the same values for anything but NaN, except that a -0 alpha comes out +0,
+/// which gives the same sums (`a + o (1 - a)` with `o` at least +0, and `c a` taken to at least
+/// +0 or added to such an `o`). On x86, V8's NaN-propagating `f32x4.max` is about eight
+/// instructions where the integer form is one.
 fn merge_layer(blocks: &mut [[[f32; 4]; 4]], l: &RowLayer) {
     let (s0, s1) = (l.s0, l.s1);
     let (zero, one) = (F4::splat(0.0), F4::splat(1.0));
     let k = [l.color[0], l.color[1], l.color[2], 1.0].map(F4::splat);
     match (l.rgb, l.loss, l.edge) {
         (Some([ur, ug, ub]), _, _) => each_block(blocks, s0, s1, [l.ua, ur, ug, ub], |o, v| {
-            let a = v[0].clamp(zero, one);
+            let a = v[0].unit();
             let ia = one.sub(a);
             let c = |i: usize| v[i + 1].clamp(zero, a).add(o[i].mul(ia));
             [c(0), c(1), c(2), a.add(o[3].mul(ia))]
@@ -1915,13 +1916,12 @@ fn merge_layer(blocks: &mut [[[f32; 4]; 4]], l: &RowLayer) {
             debug_assert_eq!(loss[3], 0.0);
             let loss = loss.map(F4::splat);
             let over = |o: [F4; 4], a: F4, cut: [F4; 3]| {
-                let a = a.clamp(zero, one);
+                let a = a.unit();
                 let ia = one.sub(a);
                 let c = |i: usize| {
                     k[i].mul(a)
                         .sub(cut[i])
-                        .max(low[i].mul(a))
-                        .max(zero)
+                        .max0(low[i].mul(a))
                         .add(o[i].mul(ia))
                 };
                 [c(0), c(1), c(2), a.add(o[3].mul(ia))]
@@ -1941,7 +1941,7 @@ fn merge_layer(blocks: &mut [[[f32; 4]; 4]], l: &RowLayer) {
         (None, None, edge) => {
             // Alpha's colour is 1: `1 a` is `a`.
             let over = |o: [F4; 4], a: F4| {
-                let a = a.clamp(zero, one);
+                let a = a.unit();
                 let ia = one.sub(a);
                 let c = |i: usize| k[i].mul(a).add(o[i].mul(ia));
                 [c(0), c(1), c(2), a.add(o[3].mul(ia))]
@@ -2014,6 +2014,42 @@ fn unblock(blocks: &[[[f32; 4]; 4]], acc: &mut [[f32; 4]]) {
     for (b, a) in blocks.iter().zip(acc.as_chunks_mut::<4>().0) {
         for (i, a) in a.iter_mut().enumerate() {
             *a = [b[0][i], b[1][i], b[2][i], b[3][i]];
+        }
+    }
+}
+
+/// Merged blocks (see [`merge_layer`]) written onto float cells `line` (pixel `4b + i` from lane
+/// `i` of block `b`), each pixel whose alpha is above 0 as [`cell_over`] writes it. A block whose
+/// four pixels all have alpha (and all four cells in `line`) runs as four lanes of pixels, with
+/// the cells turned into channel rows and back ([`F4::transpose`]): the same products and sums,
+/// lane by lane (`blocks_over_matches_cell_over`), alpha's lane taking `a` for `min(a, a)`.
+fn blocks_over(line: &mut [[f32; 4]], blocks: &[[[f32; 4]; 4]], opacity: f32) {
+    let (zero, one, op) = (F4::splat(0.0), F4::splat(1.0), F4::splat(opacity));
+    let (cells, rest) = line.as_chunks_mut::<4>();
+    let split = cells.len();
+    for (px4, b) in cells.iter_mut().zip(blocks) {
+        let a = F4::load(&b[3]);
+        if zero.lt(a) == 0b1111 {
+            let px = F4::transpose(px4.map(|p| F4::load(&p)));
+            let ia = one.sub(a.mul(op));
+            let c = |i: usize| F4::load(&b[i]).min_num(a).mul(op).add(px[i].mul(ia));
+            let out = F4::transpose([c(0), c(1), c(2), a.mul(op).add(px[3].mul(ia))]);
+            *px4 = out.map(F4::to_array);
+            continue;
+        }
+        for (i, px) in px4.iter_mut().enumerate() {
+            let m = [b[0][i], b[1][i], b[2][i], b[3][i]];
+            if m[3] > 0.0 {
+                cell_over(px, &m, opacity);
+            }
+        }
+    }
+    if let Some(b) = blocks.get(split) {
+        for (i, px) in rest.iter_mut().enumerate() {
+            let m = [b[0][i], b[1][i], b[2][i], b[3][i]];
+            if m[3] > 0.0 {
+                cell_over(px, &m, opacity);
+            }
         }
     }
 }
@@ -4274,6 +4310,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The write of merged blocks onto float cells four pixels at a time (`blocks_over`) gives
+    /// `cell_over` per pixel with alpha above 0, bit for bit: blocks whose four pixels all have
+    /// alpha, blocks with some or none, alpha of 0 and -0, colour over alpha and NaN colour, rows
+    /// that end inside a block, opacity under 1.
+    #[test]
+    fn blocks_over_matches_cell_over() {
+        let mut rng = crate::rng::Rng::new(3.0);
+        let mut v = |lo: f32, hi: f32| -> f32 {
+            match (rng.next() * 24.0) as u32 {
+                0 => 0.0,
+                1 => -0.0,
+                2 => 1.0,
+                3 => f32::NAN,
+                _ => lo + rng.next() as f32 * (hi - lo),
+            }
+        };
+        let mut full = 0;
+        for case in 0..200 {
+            let n = [1usize, 3, 4, 7, 8, 13, 32, 61][case % 8];
+            let opacity = [1.0, 0.245, 0.7][case % 3];
+            let blocks: Vec<[[f32; 4]; 4]> = (0..n.div_ceil(4))
+                .map(|_| {
+                    let sparse = v(0.0, 1.0) < 0.3;
+                    let a: [f32; 4] = std::array::from_fn(|_| {
+                        let a = v(0.0, 1.0);
+                        if sparse || a.is_nan() {
+                            [0.0, a][usize::from(a > 0.5)]
+                        } else {
+                            a
+                        }
+                    });
+                    full += usize::from(a.iter().all(|&a| a > 0.0));
+                    let mut c = |_| std::array::from_fn(|i| v(0.0, 1.2) * a[i]);
+                    [c(0), c(1), c(2), a]
+                })
+                .collect();
+            let cells: Vec<[f32; 4]> = (0..n)
+                .map(|_| {
+                    let a = v(0.0, 1.0);
+                    [v(0.0, a), v(0.0, a), v(0.0, a), a]
+                })
+                .collect();
+            let mut want = cells.clone();
+            for (px4, b) in want.chunks_mut(4).zip(&blocks) {
+                for (i, px) in px4.iter_mut().enumerate() {
+                    let m = [b[0][i], b[1][i], b[2][i], b[3][i]];
+                    if m[3] > 0.0 {
+                        cell_over(px, &m, opacity);
+                    }
+                }
+            }
+            let mut got = cells.clone();
+            blocks_over(&mut got, &blocks, opacity);
+            for (x, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.map(f32::to_bits),
+                    w.map(f32::to_bits),
+                    "case {case}, pixel {x} of {n}"
+                );
+            }
+        }
+        assert!(full > 200, "{full}");
     }
 
     /// The write of a merged pixel onto a float cell (four channels at once) gives the scalar
