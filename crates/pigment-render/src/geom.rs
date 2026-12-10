@@ -1294,3 +1294,328 @@ pub(crate) mod oracle {
         }
     }
 }
+
+/// Randomised checks against tiny-skia-path (through `tiny_skia`'s re-exports): every result
+/// bit for bit, NaN, infinities, signed zeros, huge and tiny values and near-singular matrices
+/// included.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::Rng;
+    use tiny_skia as ts;
+
+    const CASES: usize = 20_000;
+
+    /// A float from a mix of the ordinary and the awkward.
+    fn f(rng: &mut Rng) -> f32 {
+        match (rng.next() * 12.0) as u32 {
+            0 => rng.pick(&[
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                0.0,
+                -0.0,
+                f32::MAX,
+                f32::MIN,
+                f32::MIN_POSITIVE,
+                1.0,
+                -1.0,
+                NEARLY_ZERO,
+                2_147_483_520.0,
+                2_147_483_648.0,
+            ]),
+            1 => rng.range(-1e38, 1e38) as f32,
+            2 => rng.range(-1e-6, 1e-6) as f32,
+            3 => rng.range(-3e9, 3e9) as f32,
+            4 => (rng.range(-100.0, 100.0) as f32).round(),
+            5 => rng.range(-1e-30, 1e-30) as f32,
+            _ => rng.range(-1000.0, 1000.0) as f32,
+        }
+    }
+
+    /// A transform: identity, translate, scale-translate, general or near-singular.
+    fn transform(rng: &mut Rng) -> Transform {
+        match (rng.next() * 6.0) as u32 {
+            0 => Transform::identity(),
+            1 => Transform::from_translate(f(rng), f(rng)),
+            2 => Transform::from_row(f(rng), 0.0, 0.0, f(rng), f(rng), f(rng)),
+            3 => {
+                // Rows nearly parallel: a determinant near the tolerance.
+                let (a, b) = (f(rng), f(rng));
+                let k = rng.range(0.5, 2.0) as f32;
+                let e = rng.pick(&[0.0, 1e-7, 1e-4, 1e-2, NEARLY_ZERO * NEARLY_ZERO]);
+                Transform::from_row(a, k * a + e, b, k * b, f(rng), f(rng))
+            }
+            _ => Transform::from_row(f(rng), f(rng), f(rng), f(rng), f(rng), f(rng)),
+        }
+    }
+
+    fn bits(t: Transform) -> [u32; 6] {
+        [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].map(f32::to_bits)
+    }
+
+    fn ts_bits(t: ts::Transform) -> [u32; 6] {
+        [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].map(f32::to_bits)
+    }
+
+    fn to_ts(t: Transform) -> ts::Transform {
+        ts::Transform::from_row(t.sx, t.ky, t.kx, t.sy, t.tx, t.ty)
+    }
+
+    fn rect_bits(r: Option<Rect>) -> Option<[u32; 4]> {
+        r.map(|r| [r.left, r.top, r.right, r.bottom].map(f32::to_bits))
+    }
+
+    fn ts_rect_bits(r: Option<ts::Rect>) -> Option<[u32; 4]> {
+        r.map(|r| [r.left(), r.top(), r.right(), r.bottom()].map(f32::to_bits))
+    }
+
+    #[test]
+    fn transforms_match_tiny_skia() {
+        // `invert`'s tolerance at its boundary: determinants of exactly `NEARLY_ZERO^3` and its
+        // neighbours (a skew of 1 against a zero takes the general branch).
+        let tol = NEARLY_ZERO * NEARLY_ZERO * NEARLY_ZERO;
+        for det in [
+            tol,
+            tol.next_up(),
+            tol.next_down(),
+            -tol,
+            -tol.next_up(),
+            0.0,
+            -0.0,
+        ] {
+            for t in [
+                Transform::from_row(det, 0.0, 1.0, 1.0, 3.0, -2.0),
+                Transform::from_row(1.0, 1.0, 0.0, det, 0.5, 7.0),
+            ] {
+                assert_eq!(
+                    t.invert().map(bits),
+                    to_ts(t).invert().map(ts_bits),
+                    "{t:?}"
+                );
+            }
+        }
+        let mut rng = Rng::new(0.61);
+        let mut inverted = 0;
+        for i in 0..CASES {
+            let (a, b) = (transform(&mut rng), transform(&mut rng));
+            let (ta, tb) = (to_ts(a), to_ts(b));
+            let inv = a.invert();
+            inverted += usize::from(inv.is_some());
+            assert_eq!(inv.map(bits), ta.invert().map(ts_bits), "invert {i}: {a:?}");
+            assert_eq!(
+                bits(a.pre_concat(b)),
+                ts_bits(ta.pre_concat(tb)),
+                "pre_concat {i}"
+            );
+            assert_eq!(
+                bits(a.post_concat(b)),
+                ts_bits(ta.post_concat(tb)),
+                "post_concat {i}"
+            );
+            let (x, y) = (f(&mut rng), f(&mut rng));
+            assert_eq!(
+                bits(a.pre_scale(x, y)),
+                ts_bits(ta.pre_scale(x, y)),
+                "pre_scale {i}"
+            );
+            assert_eq!(
+                bits(a.post_translate(x, y)),
+                ts_bits(ta.post_translate(x, y)),
+                "post_translate {i}"
+            );
+            let mut pts: Vec<Point> = (0..5)
+                .map(|_| Point::from_xy(f(&mut rng), f(&mut rng)))
+                .collect();
+            let mut want: Vec<ts::Point> =
+                pts.iter().map(|p| ts::Point::from_xy(p.x, p.y)).collect();
+            a.map_points(&mut pts);
+            ta.map_points(&mut want);
+            let got: Vec<_> = pts.iter().map(|p| (p.x.to_bits(), p.y.to_bits())).collect();
+            let want: Vec<_> = want
+                .iter()
+                .map(|p| (p.x.to_bits(), p.y.to_bits()))
+                .collect();
+            assert_eq!(got, want, "map_points {i}");
+            let s = (a.sx, a.kx, a.ky, a.sy);
+            let res = a.resolution_scale();
+            let want = ts::PathStroker::compute_resolution_scale(&ta);
+            assert_eq!(res.to_bits(), want.to_bits(), "resolution scale {i}: {s:?}");
+        }
+        // Both outcomes are exercised.
+        assert!(inverted > CASES / 4 && inverted < CASES, "{inverted}");
+    }
+
+    #[test]
+    fn rects_match_tiny_skia() {
+        let mut rng = Rng::new(0.29);
+        let mut valid = 0;
+        for i in 0..CASES {
+            let (l, t, r, b) = (f(&mut rng), f(&mut rng), f(&mut rng), f(&mut rng));
+            // Ordered edges half the time, so most cases get past the order check.
+            let (l, r, t, b) = if rng.next() < 0.5 {
+                (l.min(r), l.max(r), t.min(b), t.max(b))
+            } else {
+                (l, r, t, b)
+            };
+            let got = Rect::from_ltrb(l, t, r, b);
+            let want = ts::Rect::from_ltrb(l, t, r, b);
+            assert_eq!(rect_bits(got), ts_rect_bits(want), "from_ltrb {i}");
+            assert_eq!(
+                rect_bits(Rect::from_xywh(l, t, r, b)),
+                ts_rect_bits(ts::Rect::from_xywh(l, t, r, b)),
+                "from_xywh {i}"
+            );
+            let n = (rng.next() * 8.0) as usize;
+            let pts: Vec<Point> = (0..n)
+                .map(|_| Point::from_xy(f(&mut rng), f(&mut rng)))
+                .collect();
+            let ts_pts: Vec<ts::Point> = pts.iter().map(|p| ts::Point::from_xy(p.x, p.y)).collect();
+            assert_eq!(
+                rect_bits(Rect::from_points(&pts)),
+                ts_rect_bits(ts::Rect::from_points(&ts_pts)),
+                "from_points {i}: {pts:?}"
+            );
+            let (Some(got), Some(want)) = (got, want) else {
+                continue;
+            };
+            valid += 1;
+            let ir = |r: Option<IntRect>| r.map(|r| (r.x(), r.y(), r.width(), r.height()));
+            let ts_ir = |r: Option<ts::IntRect>| r.map(|r| (r.x(), r.y(), r.width(), r.height()));
+            assert_eq!(
+                ir(got.round_out()),
+                ts_ir(want.round_out()),
+                "round_out {i}"
+            );
+            let ts = transform(&mut rng);
+            assert_eq!(
+                rect_bits(got.transform(ts)),
+                ts_rect_bits(want.transform(to_ts(ts))),
+                "transform {i}"
+            );
+            let (dx, dy) = (f(&mut rng), f(&mut rng));
+            assert_eq!(
+                rect_bits(got.outset(dx, dy)),
+                ts_rect_bits(want.outset(dx, dy)),
+                "outset {i}"
+            );
+            let o = (f(&mut rng), f(&mut rng), f(&mut rng), f(&mut rng));
+            let (l2, r2, t2, b2) = (o.0.min(o.1), o.0.max(o.1), o.2.min(o.3), o.2.max(o.3));
+            if let (Some(a), Some(b)) = (
+                Rect::from_ltrb(l2, t2, r2, b2),
+                ts::Rect::from_ltrb(l2, t2, r2, b2),
+            ) {
+                assert_eq!(
+                    rect_bits(got.join(&a)),
+                    ts_rect_bits(want.join(&b)),
+                    "join {i}"
+                );
+            }
+        }
+        assert!(valid > CASES / 4, "{valid}");
+    }
+
+    #[test]
+    fn path_builders_match_tiny_skia() {
+        let mut rng = Rng::new(0.83);
+        let mut paths = 0;
+        for i in 0..CASES {
+            let mut pb = PathBuilder::new();
+            let mut want = ts::PathBuilder::new();
+            for _ in 0..(rng.next() * 9.0) as usize {
+                let p: [f32; 6] = std::array::from_fn(|_| f(&mut rng));
+                match (rng.next() * 7.0) as u32 {
+                    0 => {
+                        pb.move_to(p[0], p[1]);
+                        want.move_to(p[0], p[1]);
+                    }
+                    1 | 2 => {
+                        pb.line_to(p[0], p[1]);
+                        want.line_to(p[0], p[1]);
+                    }
+                    3 => {
+                        pb.quad_to(p[0], p[1], p[2], p[3]);
+                        want.quad_to(p[0], p[1], p[2], p[3]);
+                    }
+                    4 => {
+                        pb.cubic_to(p[0], p[1], p[2], p[3], p[4], p[5]);
+                        want.cubic_to(p[0], p[1], p[2], p[3], p[4], p[5]);
+                    }
+                    5 => {
+                        pb.close();
+                        want.close();
+                    }
+                    _ => {
+                        if let Some(r) = Rect::from_xywh(p[0], p[1], p[2].abs(), p[3].abs()) {
+                            pb.push_rect(r);
+                            want.push_rect(
+                                ts::Rect::from_ltrb(r.left, r.top, r.right, r.bottom).unwrap(),
+                            );
+                        }
+                    }
+                }
+                let lp = |p: Option<Point>| p.map(|p| (p.x.to_bits(), p.y.to_bits()));
+                let ts_lp = |p: Option<ts::Point>| p.map(|p| (p.x.to_bits(), p.y.to_bits()));
+                assert_eq!(
+                    lp(pb.last_point()),
+                    ts_lp(want.last_point()),
+                    "last_point {i}"
+                );
+            }
+            let (got, want) = (pb.finish(), want.finish());
+            assert_eq!(got.is_some(), want.is_some(), "finish {i}");
+            let (Some(got), Some(want)) = (got, want) else {
+                continue;
+            };
+            paths += 1;
+            same_path(&got, &want, i);
+            let t = transform(&mut rng);
+            let (got, want) = (got.transform(t), want.transform(to_ts(t)));
+            assert_eq!(got.is_some(), want.is_some(), "transform {i}");
+            if let (Some(got), Some(want)) = (got, want) {
+                same_path(&got, &want, i);
+            }
+        }
+        assert!(paths > CASES / 4, "{paths}");
+    }
+
+    /// The same segments, point bits and bounds bits.
+    fn same_path(got: &Path, want: &ts::Path, i: usize) {
+        let segs: Vec<String> = got.segments().map(|s| format!("{s:?}")).collect();
+        let ts_segs: Vec<String> = want
+            .segments()
+            .map(|s| {
+                let p = |p: ts::Point| Point::from_xy(p.x, p.y);
+                format!(
+                    "{:?}",
+                    match s {
+                        ts::PathSegment::MoveTo(a) => PathSegment::MoveTo(p(a)),
+                        ts::PathSegment::LineTo(a) => PathSegment::LineTo(p(a)),
+                        ts::PathSegment::QuadTo(a, b) => PathSegment::QuadTo(p(a), p(b)),
+                        ts::PathSegment::CubicTo(a, b, c) => {
+                            PathSegment::CubicTo(p(a), p(b), p(c))
+                        }
+                        ts::PathSegment::Close => PathSegment::Close,
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(segs, ts_segs, "segments {i}");
+        let pts: Vec<_> = got
+            .points()
+            .iter()
+            .map(|p| (p.x.to_bits(), p.y.to_bits()))
+            .collect();
+        let ts_pts: Vec<_> = want
+            .points()
+            .iter()
+            .map(|p| (p.x.to_bits(), p.y.to_bits()))
+            .collect();
+        assert_eq!(pts, ts_pts, "points {i}");
+        assert_eq!(
+            rect_bits(Some(got.bounds())),
+            ts_rect_bits(Some(want.bounds())),
+            "bounds {i}"
+        );
+    }
+}
