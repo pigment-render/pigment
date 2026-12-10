@@ -13,7 +13,7 @@
 //! exponent: vector `i` (counting from the start) is XORed into vectors `i + 145`, `i + 183`,
 //! `i + 211` and `i + 300`. No tables, no shifts, no multiply, one XOR per term. Done in order,
 //! every vector but the last 300 cancels; those 300, with what was XORed into them, have the
-//! same CRC as the whole message (`fold`). (Check: the sum of `x^(128 e) mod g(x)` over the
+//! same CRC as the whole message (`Fold`). (Check: the sum of `x^(128 e) mod g(x)` over the
 //! exponents 300, 155, 117, 89 and 0 is 0.)
 //!
 //! The method follows Sam Russell's Chorba ("Chorba: A novel CRC32 implementation",
@@ -44,17 +44,93 @@ pub(crate) const ADLER_BASE: u32 = 65521;
 /// block takes them in 32-byte pairs.
 const ADLER_CHUNKS: usize = 346;
 
-/// Folds `data` (more than `FOLD_SPAN + 1` whole vectors; a partial vector at the end is left
-/// alone) with `reg`, the CRC register before it, XORed into its first 4 bytes. Writes the
-/// last `FOLD_SPAN` whole vectors, with every folded vector that lands on them, into `tail`.
-/// The CRC of `data` is then the CRC from register 0 of `tail` followed by the partial vector.
-pub(crate) fn fold(data: &[u8], reg: u32, tail: &mut [[u8; 16]; FOLD_SPAN]) {
-    let vectors = data.as_chunks::<16>().0;
-    assert!(
-        vectors.len() > FOLD_SPAN + 1,
-        "fold needs more than {FOLD_SPAN} vectors"
-    );
-    imp::fold(vectors, reg, tail);
+/// A CRC-32 fold in progress (see the module notes): whole 16-byte vectors of one message, fed
+/// in order, any number at a time, so a writer can fold its output while it is still in cache.
+/// Every vector is folded forward as it comes; `finish` then takes back, from the last
+/// `FOLD_SPAN`, what they folded into each other, which leaves them as the one-shot fold would.
+pub(crate) struct Fold {
+    /// `buf[at - FOLD_SPAN..at]`: the last `FOLD_SPAN` folded vectors (zero before the start).
+    /// Each vector reads its four earlier ones at fixed distances behind it, with no wrapping;
+    /// when the buffer is full the last `FOLD_SPAN` move to the front.
+    buf: Vec<[u8; 16]>,
+    at: usize,
+    /// Vectors fed so far.
+    fed: usize,
+    /// The CRC register before the message, XORed into its first 4 bytes.
+    reg: u32,
+}
+
+impl Fold {
+    /// A fold of a message whose CRC register before it is `reg`.
+    pub(crate) fn new(reg: u32) -> Fold {
+        Fold {
+            buf: vec![[0; 16]; FOLD_SPAN + SEG],
+            at: FOLD_SPAN,
+            fed: 0,
+            reg,
+        }
+    }
+
+    /// Vectors fed so far.
+    pub(crate) fn fed(&self) -> usize {
+        self.fed
+    }
+
+    /// Feeds the message's next whole vectors.
+    pub(crate) fn add(&mut self, mut data: &[[u8; 16]]) {
+        if self.fed == 0
+            && let Some((v, rest)) = data.split_first()
+        {
+            let mut v = *v;
+            for (b, r) in v.iter_mut().zip(self.reg.to_le_bytes()) {
+                *b ^= r;
+            }
+            self.run(&[v]);
+            data = rest;
+        }
+        while !data.is_empty() {
+            if self.at == FOLD_SPAN + SEG {
+                self.buf.copy_within(SEG.., 0);
+                self.at = FOLD_SPAN;
+            }
+            let n = data.len().min(FOLD_SPAN + SEG - self.at);
+            self.run(&data[..n]);
+            data = &data[n..];
+        }
+    }
+
+    /// Folds `data` (it fits in the buffer) into `buf[at..]`.
+    fn run(&mut self, data: &[[u8; 16]]) {
+        let n = data.len();
+        imp::fold_run(&mut self.buf[self.at - FOLD_SPAN..self.at + n], data);
+        self.at += n;
+        self.fed += n;
+    }
+
+    /// Writes the last `FOLD_SPAN` vectors fed, with every vector before them folded in, into
+    /// `tail`: the CRC of the message so far is the CRC from register 0 of `tail`. At least
+    /// `FOLD_SPAN` vectors must have been fed.
+    pub(crate) fn finish(&self, tail: &mut [[u8; 16]; FOLD_SPAN]) {
+        assert!(
+            self.fed >= FOLD_SPAN,
+            "a fold needs at least {FOLD_SPAN} vectors"
+        );
+        // `last[k]` is folded vector `lim + k` (`lim` the first of the last `FOLD_SPAN`). It
+        // took in folded vector `lim + k - o` for each offset; those at or past `lim` must not
+        // count, so they are XORed out again (with their folded values, as they went in).
+        let last = &self.buf[self.at - FOLD_SPAN..self.at];
+        for (k, out) in tail.iter_mut().enumerate() {
+            let mut w = last[k];
+            for o in FOLD {
+                if k >= o {
+                    for (b, x) in w.iter_mut().zip(last[k - o]) {
+                        *b ^= x;
+                    }
+                }
+            }
+            *out = w;
+        }
+    }
 }
 
 /// Adds `data` to the Adler-32 sums `(s1, s2)` (each below the modulus, and left below it).
@@ -71,82 +147,46 @@ pub(crate) fn adler(s1: &mut u32, s2: &mut u32, data: &[u8]) {
     *s2 %= ADLER_BASE;
 }
 
-/// The folded-vector loop with whole-vector values, shared by both implementations: `ld`
-/// loads a vector, `xor` combines two, `store` writes one out. `data` holds whole vectors only.
+/// The folding loop with whole-vector values, shared by both implementations: `ld` loads a
+/// vector, `xor` combines two, `store` writes one out. `buf` holds the `FOLD_SPAN` folded
+/// vectors before `data`, then room for `data`'s.
 #[inline(always)]
 fn fold_with<V: Copy>(
+    buf: &mut [[u8; 16]],
     data: &[[u8; 16]],
-    reg: V,
-    zero: V,
     ld: impl Fn(&[u8; 16]) -> V,
     xor: impl Fn(V, V) -> V,
-    tail: &mut [[u8; 16]; FOLD_SPAN],
-    store: impl Fn(V) -> [u8; 16],
+    store: impl Fn(&mut [u8; 16], V),
 ) {
-    let lim = data.len() - FOLD_SPAN;
-    let (head, last) = data.split_at(lim);
-    // `buf[FOLD_SPAN + k]` holds folded vector `base + k` of the current segment, and
-    // `buf[..FOLD_SPAN]` the `FOLD_SPAN` folded vectors before `base` (zero before the start).
-    // Each vector reads its four earlier ones at fixed distances behind it, with no wrapping.
-    let mut buf = [zero; FOLD_SPAN + SEG];
-    let mut first = true;
-    for seg in head.chunks(SEG) {
-        let n = seg.len().min(SEG);
-        for (k, v) in seg[..n].iter().enumerate() {
-            let p = FOLD_SPAN + k;
+    assert_eq!(buf.len(), FOLD_SPAN + data.len());
+    for (k, v) in data.iter().enumerate() {
+        let p = FOLD_SPAN + k;
+        // SAFETY: `FOLD_SPAN <= p < buf.len()` and every offset is at most `FOLD_SPAN`.
+        unsafe {
             let mut w = ld(v);
-            if first {
-                w = xor(w, reg);
-                first = false;
-            }
-            // SAFETY: `FOLD_SPAN <= p < FOLD_SPAN + SEG` and every offset is at most `FOLD_SPAN`.
-            unsafe {
-                w = xor(w, *buf.get_unchecked(p - FOLD[0]));
-                w = xor(w, *buf.get_unchecked(p - FOLD[1]));
-                w = xor(w, *buf.get_unchecked(p - FOLD[2]));
-                w = xor(w, *buf.get_unchecked(p - FOLD[3]));
-                *buf.get_unchecked_mut(p) = w;
-            }
+            w = xor(w, ld(buf.get_unchecked(p - FOLD[0])));
+            w = xor(w, ld(buf.get_unchecked(p - FOLD[1])));
+            w = xor(w, ld(buf.get_unchecked(p - FOLD[2])));
+            w = xor(w, ld(buf.get_unchecked(p - FOLD[3])));
+            store(buf.get_unchecked_mut(p), w);
         }
-        // The last `FOLD_SPAN` folded vectors to the front, for the next segment.
-        buf.copy_within(n..n + FOLD_SPAN, 0);
-    }
-    // Now `buf[t]` is folded vector `lim - FOLD_SPAN + t` (zero before the start).
-    for (k, (out, v)) in tail.iter_mut().zip(last).enumerate() {
-        let mut w = ld(v);
-        for o in FOLD {
-            // Tail vector `lim + k` takes folded vector `lim + k - o` when that is below `lim`:
-            // `buf[k + FOLD_SPAN - o]`.
-            if k < o {
-                w = xor(w, buf[k + FOLD_SPAN - o]);
-            }
-        }
-        *out = store(w);
     }
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod imp {
-    use super::{FOLD_SPAN, fold_with};
+    use super::fold_with;
     use core::arch::wasm32::*;
 
-    pub(super) fn fold(data: &[[u8; 16]], reg: u32, tail: &mut [[u8; 16]; FOLD_SPAN]) {
-        // SAFETY: `v` is 16 readable bytes; wasm loads need no alignment.
-        let ld = |v: &[u8; 16]| unsafe { v128_load(v.as_ptr() as *const v128) };
-        let store = |w: v128| {
-            let mut o = [0u8; 16];
-            // SAFETY: `o` is 16 writable bytes; wasm stores need no alignment.
-            unsafe { v128_store(o.as_mut_ptr() as *mut v128, w) };
-            o
-        };
+    pub(super) fn fold_run(buf: &mut [[u8; 16]], data: &[[u8; 16]]) {
         fold_with(
+            buf,
             data,
-            u32x4(reg, 0, 0, 0),
-            u64x2_splat(0),
-            ld,
+            // SAFETY: `v` is 16 readable bytes; wasm loads need no alignment.
+            |v| unsafe { v128_load(v.as_ptr() as *const v128) },
             |a, b| v128_xor(a, b),
-            tail,
-            store,
+            // SAFETY: `o` is 16 writable bytes; wasm stores need no alignment.
+            |o, w| unsafe { v128_store(o.as_mut_ptr() as *mut v128, w) },
         );
     }
 
@@ -191,12 +231,14 @@ mod imp {
                     )
                 };
                 ps = u32x4_add(ps, v1);
-                // Each u16 lane: four bytes, at most 1020.
+                // Each u16 lane: four bytes, at most 1020, so the signed pairwise add is
+                // exact. It is one `pmaddwd` on x86 (V8); the unsigned one is a shift, blend
+                // and add. On arm64 either is one instruction.
                 let pair = u16x8_add(
                     u16x8_extadd_pairwise_u8x16(x),
                     u16x8_extadd_pairwise_u8x16(y),
                 );
-                v1 = u32x4_add(v1, u32x4_extadd_pairwise_u16x8(pair));
+                v1 = u32x4_add(v1, i32x4_extadd_pairwise_i16x8(pair));
                 c0 = u16x8_add(c0, u16x8_extend_low_u8x16(x));
                 c1 = u16x8_add(c1, u16x8_extend_high_u8x16(x));
                 c2 = u16x8_add(c2, u16x8_extend_low_u8x16(y));
@@ -222,17 +264,15 @@ mod imp {
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 mod imp {
-    use super::{FOLD_SPAN, fold_with};
+    use super::fold_with;
 
-    pub(super) fn fold(data: &[[u8; 16]], reg: u32, tail: &mut [[u8; 16]; FOLD_SPAN]) {
+    pub(super) fn fold_run(buf: &mut [[u8; 16]], data: &[[u8; 16]]) {
         fold_with(
+            buf,
             data,
-            u128::from(reg),
-            0u128,
             |v| u128::from_le_bytes(*v),
             |a, b| a ^ b,
-            tail,
-            u128::to_le_bytes,
+            |o, w| *o = w.to_le_bytes(),
         );
     }
 
