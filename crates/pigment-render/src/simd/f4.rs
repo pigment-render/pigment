@@ -19,6 +19,12 @@
 //! bits do, and one below it (or -0) has negative bits. One instruction per step on every
 //! target, where wasm's `f32x4.max` and `min`, which must propagate NaN, take about eight on x86
 //! (V8 runs `maxps` both ways and merges the two) and `pmax` and `pmin` two on arm64.
+//!
+//! A NaN lane would come out `hi` or 0 by its sign bit, and the default NaN's sign differs by
+//! platform (positive on arm64, negative on x86), so NaN must never reach these. It cannot from
+//! validated commands: `cmd` rejects every non-finite number, and Fast's colour matrix sums
+//! finite terms left to right, so a partial sum that overflows stays at one infinity (never
+//! `inf - inf`) before its clamp to 0..1.
 
 #[cfg(target_arch = "aarch64")]
 mod imp {
