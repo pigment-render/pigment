@@ -136,8 +136,10 @@ fn fast_and_exact_match_their_pins() {
 /// 53.56 dB, 99.736% within 2, max 4 against resvg here (53.63, 99.741%, max 4 at ab0b9a2).
 /// Round 16 XR (grid layers upsampled along x first, f32 rounding only) moved a few channels by
 /// one level and reads the same against resvg: 53.56 dB, 99.736% within 2, max 4 (0xc3a16f51f09b744d
-/// at f4acee9).
-const TURBO_NEBULA_1080P: u64 = 0x11204ab4872f51b5;
+/// at f4acee9). Round 19 T1 (the sky and the core shaded from a table, the core's coverage from
+/// the true circle: `crate::turbo_raster`) reads 53.55 dB, 99.737% within 2, max 4
+/// (0x11204ab4872f51b5 at c5362bf).
+const TURBO_NEBULA_1080P: u64 = 0x297fa18b9ab33f80;
 
 #[test]
 fn turbo_nebula_matches_its_pin_and_is_deterministic() {

@@ -118,7 +118,7 @@ pub(crate) struct Outline {
     segs: [Seg; MAX_SEGS],
     n_segs: usize,
     /// The pixel box: `left`, `top`, `width`, `height` (path_aa's `ir`).
-    ir: (u32, u32, u32, u32),
+    pub(crate) ir: (u32, u32, u32, u32),
     /// The device bounds' area, for the profile.
     pub(crate) area: f32,
 }
@@ -395,6 +395,49 @@ pub(crate) fn fill(pm: &mut geom::PixmapMut, o: &Outline, paint: &Paint) {
         push_line(edges, last, o.start);
         let right_clip = pm.width() << SHIFT;
         fill_edges(pm, s, o.ir, 0, right_clip, false, paint);
+    });
+}
+
+/// The line pieces tiny-skia walks for `o` (for `crate::turbo_raster`, which samples them its
+/// own way): the edges [`fill`] builds, each curve's lines in turn as the walk steps through them,
+/// as `f(x, dx, first_y, last_y, winding)` (`x` in 16.16 quarter pixels on sub-scanline
+/// `first_y`, `dx` per sub-scanline, through `last_y`).
+pub(crate) fn outline_lines(o: &Outline, mut f: impl FnMut(i32, i32, i32, i32, i8)) {
+    SCRATCH.with_borrow_mut(|s| {
+        let edges = &mut s.edges;
+        edges.clear();
+        edges.push(Edge::NONE);
+        let mut last = o.start;
+        for seg in &o.segs[..o.n_segs] {
+            match *seg {
+                Seg::Line(p) => {
+                    push_line(edges, last, p);
+                    last = p;
+                }
+                Seg::Cubic(p1, p2, p3) => {
+                    push_cubic(edges, &[last, p1, p2, p3]);
+                    last = p3;
+                }
+            }
+        }
+        push_line(edges, last, o.start);
+        for e in &mut edges[1..] {
+            loop {
+                f(e.x, e.dx, e.first_y, e.last_y, e.winding);
+                let more = match e.curve {
+                    Some(Curve {
+                        quad: true,
+                        curve_count,
+                        ..
+                    }) => curve_count > 0 && quad_update(e),
+                    Some(Curve { curve_count, .. }) => curve_count < 0 && cubic_update(e),
+                    None => false,
+                };
+                if !more {
+                    break;
+                }
+            }
+        }
     });
 }
 
@@ -1633,16 +1676,16 @@ pub(crate) const MAX_STOPS: usize = 8;
 /// per interval between stops.
 pub(crate) struct Radial {
     /// Device to the unit gradient space (`t = |p|`).
-    ts: geom::Transform,
+    pub(crate) ts: geom::Transform,
     /// `pad_x1` runs (the stops are evenly spaced).
     pad: bool,
     /// `premultiply` runs (some stop is not opaque).
-    premul: bool,
+    pub(crate) premul: bool,
     /// Intervals: `t_values` (the first unused), factors and biases (straight RGBA).
-    len: usize,
-    t: [f32; MAX_STOPS + 1],
-    f: [[f32; 4]; MAX_STOPS + 1],
-    b: [[f32; 4]; MAX_STOPS + 1],
+    pub(crate) len: usize,
+    pub(crate) t: [f32; MAX_STOPS + 1],
+    pub(crate) f: [[f32; 4]; MAX_STOPS + 1],
+    pub(crate) b: [[f32; 4]; MAX_STOPS + 1],
 }
 
 impl Radial {
