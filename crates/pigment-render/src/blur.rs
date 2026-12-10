@@ -100,6 +100,26 @@ fn vert(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, acc: &mut [f
     }
 }
 
+/// Turbo (Task 11 round 19, T4): a grid blur's per-pass variances (cells squared, one per box
+/// pass, as Fast's grid blur makes its three-tap pass kernels from them) merged into as few
+/// passes of equal variance as keep each a three-tap kernel, at most [`TURBO_PASS_VARIANCE`],
+/// and two at least. The total variance, which sets the blur's width, stays; the shape moves a
+/// little (the nebula's filaments: five passes at 1080p become two, whose five-tap result is
+/// within 0.01 of a sampled Gaussian of the same variance). Passes that are already wider (the
+/// haze's) or outside `0..=TURBO_PASS_VARIANCE`, or fewer than two, come back unchanged.
+pub fn turbo_passes(v: &[f32]) -> Vec<f32> {
+    let n = v.len();
+    if n < 2 || v.iter().any(|x| !(0.0..=TURBO_PASS_VARIANCE).contains(x)) {
+        return v.to_vec();
+    }
+    let total: f32 = v.iter().sum();
+    let p = ((total / TURBO_PASS_VARIANCE).ceil() as usize).clamp(2, n);
+    vec![total / p as f32; p]
+}
+
+/// The largest variance (cells squared) of a three-tap pass: `[1, 1, 1] / 3`.
+pub const TURBO_PASS_VARIANCE: f32 = 2.0 / 3.0;
+
 /// Sigma at and above which the box approximation is used; below it, [`iir`]. Same as resvg.
 pub const BOX_THRESHOLD: f32 = 2.0;
 
@@ -1001,6 +1021,51 @@ mod tests {
             let mut got = plane;
             rows3(&mut got, w, h, &bin, &wy, &[], &mut Vec::new());
             assert_eq!(bits(&got), bits(&want), "safe {safe}");
+        }
+    }
+
+    /// Turbo's passes: the nebula filaments' five three-tap passes at 1080p (radii 1, 1, 2, 2, 2
+    /// on a step 3 grid) become two of half the total variance each; the soft layers' (step 6
+    /// and 10) become four and three. The total variance stays, to f32 rounding.
+    #[test]
+    fn turbo_passes_merge_narrow_passes() {
+        let var = |r: f32, s: f32| r * (r + 1.0) / 3.0 / (s * s);
+        let cases = [
+            ([1.0, 1.0, 2.0, 2.0, 2.0], 3.0, 2),
+            ([6.0, 6.0, 6.0, 6.0, 7.0], 6.0, 4),
+            ([9.0, 9.0, 10.0, 10.0, 10.0], 10.0, 3),
+        ];
+        for (radii, s, n) in cases {
+            let v: Vec<f32> = radii.iter().map(|&r| var(r, s)).collect();
+            let got = turbo_passes(&v);
+            assert_eq!(got.len(), n, "{v:?}");
+            let total: f32 = v.iter().sum();
+            assert!(got.iter().all(|&g| g == got[0] && g <= TURBO_PASS_VARIANCE));
+            let sum: f32 = got.iter().sum();
+            assert!((sum - total).abs() <= 1e-6 * total, "{sum} against {total}");
+        }
+    }
+
+    /// Turbo leaves the passes alone where it cannot merge them into three-tap ones: any wider
+    /// pass (the haze's), a single pass, none.
+    #[test]
+    fn turbo_passes_keep_wide_and_single_passes() {
+        let wide = [7.2f32; 5];
+        assert_eq!(turbo_passes(&wide), wide.to_vec());
+        let mixed = [0.1f32, 0.1, 0.7];
+        assert_eq!(turbo_passes(&mixed), mixed.to_vec());
+        assert_eq!(turbo_passes(&[0.3]), vec![0.3]);
+        assert_eq!(turbo_passes(&[]), Vec::<f32>::new());
+    }
+
+    /// Never more passes than given, and two at least: tiny variances do not fold into one.
+    #[test]
+    fn turbo_passes_stay_between_two_and_the_given_count() {
+        for n in 2..=5 {
+            for v in [1e-4f32, 0.05, 0.2, 0.4, 0.6, 2.0 / 3.0] {
+                let got = turbo_passes(&vec![v; n]);
+                assert!((2..=n).contains(&got.len()), "{n} passes of {v}: {got:?}");
+            }
         }
     }
 }
