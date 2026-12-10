@@ -5,11 +5,20 @@
 //! nearest, ties to even (`f32::round_ties_even`), and saturates to 0..255, the same on every
 //! target; `pack4_premul` then takes each pixel's colour bytes to at most its alpha byte, as
 //! premultiplied RGBA8 needs. `nearest` rounds the same way and `floor` down, lane by lane;
-//! `min` and `max` are only used on values that are not NaN. `max_num` and `min_num` are `max` and `min` that take `o`
-//! where `self` is NaN, on every target (`o` must not be NaN). `clamp` is `f32::clamp` lane by
-//! lane, on every target: `lo` where `self < lo`, then `hi` where above `hi`, so a NaN or a
-//! negative zero passes through. `lt` gives the lanes where `self < o` as bits 0 to 3 (lane 0
-//! in bit 0); a NaN lane is not less. `evens` loads lanes 0, 2, 4 and 6 of eight values.
+//! `min` and `max` are only used on values that are not NaN. `max_num` and `min_num` are `max`
+//! and `min` that take `o` where `self` is NaN, on every target (`o` must not be NaN). `clamp` is
+//! `f32::clamp` lane by lane, on every target: `lo` where `self < lo`, then `hi` where above
+//! `hi`, so a NaN or a negative zero passes through. `lt` gives the lanes where `self < o` as
+//! bits 0 to 3 (lane 0 in bit 0); a NaN lane is not less. `evens` loads lanes 0, 2, 4 and 6 of
+//! eight values. `transpose` takes four `F4`s as the rows of a 4 x 4 matrix to its columns, bits
+//! unchanged.
+//!
+//! `clamp0(hi)` is `max(0)` then `min(hi)` for a `hi` of at least +0, `unit` is `clamp0(1)`, and
+//! `max0(o)` is `max(o)` then `max(0)`, all on values that are not NaN (a zero comes out +0).
+//! They are whole-number maxima and minima of the bits: a float of at least +0 orders as its
+//! bits do, and one below it (or -0) has negative bits. One instruction per step on every
+//! target, where wasm's `f32x4.max` and `min`, which must propagate NaN, take about eight on x86
+//! (V8 runs `maxps` both ways and merges the two) and `pmax` and `pmin` two on arm64.
 
 #[cfg(target_arch = "aarch64")]
 mod imp {
@@ -64,6 +73,39 @@ mod imp {
             unsafe {
                 let t = vbslq_f32(vcltq_f32(self.0, lo.0), lo.0, self.0);
                 F4(vbslq_f32(vcgtq_f32(t, hi.0), hi.0, t))
+            }
+        }
+        #[inline(always)]
+        pub fn clamp0(self, hi: Self) -> Self {
+            unsafe {
+                let x = vmaxq_s32(vreinterpretq_s32_f32(self.0), vdupq_n_s32(0));
+                F4(vreinterpretq_f32_s32(vminq_s32(
+                    x,
+                    vreinterpretq_s32_f32(hi.0),
+                )))
+            }
+        }
+        #[inline(always)]
+        pub fn max0(self, o: Self) -> Self {
+            unsafe {
+                let m = vmaxq_s32(vreinterpretq_s32_f32(self.0), vreinterpretq_s32_f32(o.0));
+                F4(vreinterpretq_f32_s32(vmaxq_s32(m, vdupq_n_s32(0))))
+            }
+        }
+        #[inline(always)]
+        pub fn transpose(v: [F4; 4]) -> [F4; 4] {
+            unsafe {
+                // Rows 0 and 1 (and 2 and 3) interleaved by lanes, then joined by halves.
+                let a = vtrnq_f32(v[0].0, v[1].0);
+                let b = vtrnq_f32(v[2].0, v[3].0);
+                let (a0, a1) = (vreinterpretq_f64_f32(a.0), vreinterpretq_f64_f32(a.1));
+                let (b0, b1) = (vreinterpretq_f64_f32(b.0), vreinterpretq_f64_f32(b.1));
+                [
+                    F4(vreinterpretq_f32_f64(vzip1q_f64(a0, b0))),
+                    F4(vreinterpretq_f32_f64(vzip1q_f64(a1, b1))),
+                    F4(vreinterpretq_f32_f64(vzip2q_f64(a0, b0))),
+                    F4(vreinterpretq_f32_f64(vzip2q_f64(a1, b1))),
+                ]
             }
         }
         #[inline(always)]
@@ -191,6 +233,29 @@ mod imp {
         pub fn clamp(self, lo: Self, hi: Self) -> Self {
             // `pmax(x, lo)` is `x < lo ? lo : x`, `pmin(t, hi)` is `hi < t ? hi : t`.
             F4(f32x4_pmin(f32x4_pmax(self.0, lo.0), hi.0))
+        }
+        #[inline(always)]
+        pub fn clamp0(self, hi: Self) -> Self {
+            F4(i32x4_min(i32x4_max(self.0, i32x4_splat(0)), hi.0))
+        }
+        #[inline(always)]
+        pub fn max0(self, o: Self) -> Self {
+            F4(i32x4_max(i32x4_max(self.0, o.0), i32x4_splat(0)))
+        }
+        #[inline(always)]
+        pub fn transpose(v: [F4; 4]) -> [F4; 4] {
+            let [a, b, c, d] = v.map(|x| x.0);
+            // Rows 0 and 1 (and 2 and 3) interleaved by lanes, then joined by halves.
+            let ab0 = i32x4_shuffle::<0, 4, 1, 5>(a, b);
+            let ab1 = i32x4_shuffle::<2, 6, 3, 7>(a, b);
+            let cd0 = i32x4_shuffle::<0, 4, 1, 5>(c, d);
+            let cd1 = i32x4_shuffle::<2, 6, 3, 7>(c, d);
+            [
+                F4(i64x2_shuffle::<0, 2>(ab0, cd0)),
+                F4(i64x2_shuffle::<1, 3>(ab0, cd0)),
+                F4(i64x2_shuffle::<0, 2>(ab1, cd1)),
+                F4(i64x2_shuffle::<1, 3>(ab1, cd1)),
+            ]
         }
         #[inline(always)]
         pub fn div(self, o: Self) -> Self {
@@ -328,6 +393,24 @@ mod imp {
             }))
         }
         #[inline(always)]
+        pub fn clamp0(self, hi: Self) -> Self {
+            F4(std::array::from_fn(|i| {
+                let v = (self.0[i].to_bits() as i32).max(0);
+                f32::from_bits(v.min(hi.0[i].to_bits() as i32) as u32)
+            }))
+        }
+        #[inline(always)]
+        pub fn max0(self, o: Self) -> Self {
+            F4(std::array::from_fn(|i| {
+                let m = (self.0[i].to_bits() as i32).max(o.0[i].to_bits() as i32);
+                f32::from_bits(m.max(0) as u32)
+            }))
+        }
+        #[inline(always)]
+        pub fn transpose(v: [F4; 4]) -> [F4; 4] {
+            std::array::from_fn(|c| F4(std::array::from_fn(|r| v[r].0[c])))
+        }
+        #[inline(always)]
         pub fn div(self, o: Self) -> Self {
             F4(std::array::from_fn(|i| self.0[i] / o.0[i]))
         }
@@ -384,3 +467,124 @@ mod imp {
 }
 
 pub use imp::F4;
+
+impl F4 {
+    /// `max(0)` then `min(1)` (see the module docs).
+    #[inline(always)]
+    pub fn unit(self) -> Self {
+        self.clamp0(F4::splat(1.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::F4;
+
+    /// Values around every boundary the integer forms meet: zeros of both signs, subnormals,
+    /// values just inside and outside 0..1, infinities.
+    fn edge_values() -> Vec<f32> {
+        let mut v = vec![
+            0.0,
+            -0.0,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            1.0,
+            -1.0,
+            1.0 - f32::EPSILON / 2.0,
+            1.0 + f32::EPSILON,
+            0.5,
+            -0.5,
+            3.0,
+            -3.0,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let mut s = 0x1234_5678u32;
+        for _ in 0..200 {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            v.push((s >> 8) as f32 / (1u32 << 22) as f32 - 2.0);
+        }
+        v
+    }
+
+    /// `unit` is `max(0)` then `min(1)` (the wasm and NEON forms: a zero of either sign comes out
+    /// as +0), bit for bit, on every value that is not NaN.
+    #[test]
+    fn unit_is_max_zero_then_min_one() {
+        let v = edge_values();
+        for c in v.chunks(4).filter(|c| c.len() == 4) {
+            let x = [c[0], c[1], c[2], c[3]];
+            let got = F4::load(&x).unit().to_array();
+            for (g, &x) in got.iter().zip(&x) {
+                let want = if x > 0.0 { x.min(1.0) } else { 0.0 };
+                assert_eq!(g.to_bits(), want.to_bits(), "{x}");
+            }
+        }
+    }
+
+    /// `transpose` swaps rows and columns of four `F4`s, bit for bit (NaN payloads and negative
+    /// zeros included).
+    #[test]
+    fn transpose_swaps_rows_and_columns() {
+        let v: [[f32; 4]; 4] = std::array::from_fn(|r| {
+            std::array::from_fn(|c| match (r * 4 + c) % 5 {
+                0 => -0.0,
+                1 => f32::from_bits(0x7fc0_0000 | (r * 4 + c) as u32),
+                _ => (r * 4 + c) as f32 * 0.25 - 1.0,
+            })
+        });
+        let t = F4::transpose(v.map(|r| F4::load(&r))).map(F4::to_array);
+        for r in 0..4 {
+            for c in 0..4 {
+                assert_eq!(t[c][r].to_bits(), v[r][c].to_bits(), "row {r}, column {c}");
+            }
+        }
+    }
+
+    /// `clamp0(hi)` is `max(0)` then `min(hi)` for a `hi` of at least +0, bit for bit, on every
+    /// value that is not NaN.
+    #[test]
+    fn clamp0_is_max_zero_then_min() {
+        let v = edge_values();
+        let his: Vec<f32> = v
+            .iter()
+            .copied()
+            .filter(|&h| h >= 0.0 && h.to_bits() >> 31 == 0)
+            .collect();
+        for c in v.chunks(4).filter(|c| c.len() == 4) {
+            for &hi in &his {
+                let x = [c[0], c[1], c[2], c[3]];
+                let got = F4::load(&x).clamp0(F4::splat(hi)).to_array();
+                for (g, &x) in got.iter().zip(&x) {
+                    let want = if x > 0.0 { x.min(hi) } else { 0.0 };
+                    assert_eq!(g.to_bits(), want.to_bits(), "{x} {hi}");
+                }
+            }
+        }
+    }
+
+    /// `max0` is the larger of the two and +0 (`max(o)` then `max(0)`), bit for bit, on every
+    /// pair that is not NaN.
+    #[test]
+    fn max0_is_the_larger_and_zero() {
+        let v = edge_values();
+        let mut n = 0;
+        for a in v.chunks(4).filter(|c| c.len() == 4) {
+            for b in v.chunks(4).filter(|c| c.len() == 4) {
+                let (a, b) = ([a[0], a[1], a[2], a[3]], [b[3], b[1], b[0], b[2]]);
+                let got = F4::load(&a).max0(F4::load(&b)).to_array();
+                for k in 0..4 {
+                    let m = if a[k] > b[k] { a[k] } else { b[k] };
+                    let want = if m > 0.0 { m } else { 0.0 };
+                    assert_eq!(got[k].to_bits(), want.to_bits(), "{} {}", a[k], b[k]);
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 10_000);
+    }
+}
