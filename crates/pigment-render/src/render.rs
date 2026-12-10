@@ -51,18 +51,20 @@ use crate::encode::{EncodeError, EncodeMode, SpeedPng, encode_png};
 use crate::layer::{self, Pool};
 use crate::profile::{self, Stage};
 use crate::simd::F4;
-use crate::{coarse, draw, effects, fast};
+use crate::{coarse, draw, effects, fast, turbo_raster};
 
 /// How hard to work. `Exact` is the reference; `Fast` may compute blurred content on a coarser
-/// grid but must still meet the fidelity bar. Geometry is drawn the same in all three.
+/// grid but must still meet the fidelity bar. Geometry is drawn the same in Fast and Exact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Quality {
     Fast,
     Exact,
     /// Opt in (Task 11 round 4): `Fast`, plus noise layers (the nebula's gas) on the coarse
-    /// frame's cells (`crate::coarse`). Not held to "wherever Fast meets the bar, Turbo does
-    /// too": the caller's own parity checks against resvg guard it. Draws Fast's bytes for a
-    /// scene with nothing more to put on the cells.
+    /// frame's cells (`crate::coarse`), and since round 19 its own fills for simple radial
+    /// gradients (a covering rect, an ellipse fading at its rim) and small solid ellipses
+    /// (`crate::turbo_raster`). Not held to "wherever Fast meets the bar, Turbo does too": the
+    /// caller's own parity checks against resvg guard it. Draws Fast's bytes for a scene with
+    /// nothing more to put on the cells and none of those fills.
     Turbo,
 }
 
@@ -140,6 +142,7 @@ impl From<DecodeError> for Error {
 
 /// Decode `cmds` and draw it. `externals[n]` supplies slot `n`.
 pub fn render(cmds: &[u8], quality: Quality, externals: &[External]) -> Result<Image, Error> {
+    let _turbo = turbo_raster::Scope::new(quality == Quality::Turbo);
     let mut sink = ImageSink::default();
     let (width, height) = coarse::frame(cmds, quality, externals, &mut sink)?;
     Ok(Image {
@@ -159,6 +162,7 @@ pub fn render_png(
     alpha: bool,
     mode: EncodeMode,
 ) -> Result<Vec<u8>, Error> {
+    let _turbo = turbo_raster::Scope::new(quality == Quality::Turbo);
     if mode == EncodeMode::Speed {
         let mut sink = PngSink { alpha, png: None };
         coarse::frame(cmds, quality, externals, &mut sink)?;

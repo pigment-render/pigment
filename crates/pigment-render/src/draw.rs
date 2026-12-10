@@ -19,6 +19,7 @@ use crate::cmd::{
 };
 use crate::profile::{self, Stage};
 use crate::raster;
+use crate::turbo_raster;
 
 /// SVG's default `stroke-miterlimit`.
 const MITER_LIMIT: f32 = 4.0;
@@ -60,8 +61,19 @@ pub(crate) fn fill(
         )
     {
         // An ellipse inside the pixmap with a solid paint, or a small one with a simple radial
-        // paint: tiny-skia's bytes without its general pipeline (`crate::raster`).
+        // paint: tiny-skia's bytes without its general pipeline (`crate::raster`). In Turbo a
+        // radial one fading at its rim is shaded from a table (`crate::turbo_raster`).
         profile::retag(&p, || area_stage(o.area));
+        if turbo_raster::on() {
+            let done = match &paint {
+                raster::Paint::Solid(c) => turbo_raster::dot(canvas, &o, *c),
+                raster::Paint::Radial(g) => turbo_raster::ellipse(canvas, cx, cy, rx, ry, ts, g),
+                raster::Paint::Gradient(_) => false,
+            };
+            if done {
+                return;
+            }
+        }
         raster::fill(canvas, &o, &paint);
         return;
     }
@@ -77,7 +89,11 @@ pub(crate) fn fill(
         // reaching past `PAIR_EXTENT` takes the general fill, which (as tiny-skia's) drops one
         // reaching about 5.4e8 pixels out.
         match mine {
-            raster::Paint::Radial(g) => raster::fill_cover(canvas, &g, None),
+            raster::Paint::Radial(g) => {
+                if !(turbo_raster::on() && turbo_raster::fill_cover(canvas, &g, None)) {
+                    raster::fill_cover(canvas, &g, None)
+                }
+            }
             raster::Paint::Gradient(g) => crate::gradient::fill_cover(canvas, &g),
             raster::Paint::Solid(c) => raster::fill_cover_solid(canvas, c),
         }
@@ -307,7 +323,10 @@ pub(crate) fn fill_pair(
         return false;
     };
     // Opaque: premultiplying changes nothing.
-    raster::fill_cover(canvas, &g, Some(u.to_color_u8()));
+    let u = u.to_color_u8();
+    if !(turbo_raster::on() && turbo_raster::fill_cover(canvas, &g, Some(u))) {
+        raster::fill_cover(canvas, &g, Some(u));
+    }
     true
 }
 
