@@ -11,7 +11,7 @@ on:
         type: boolean
         default: false
       base:
-        description: "Optional base ref: build it too and run base and head interleaved on the same machine (paired A/B)"
+        description: "Optional base ref (branch, tag or full SHA): build it too and run base and head interleaved on the same machine (paired A/B)"
         type: string
         default: ""
       rounds:
