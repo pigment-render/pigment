@@ -45,8 +45,9 @@
 //! quoted in `crate::raster`'s header (Copyright (c) 2011 Google Inc., Copyright (c) 2020
 //! Yevhenii Reizner; BSD 3-clause).
 
-use tiny_skia as ts;
-use ts::{Color, Point, SpreadMode, Transform};
+use crate::cmd::Spread as SpreadMode;
+use crate::geom;
+use geom::{Color, Point, Transform};
 
 #[cfg(test)]
 use crate::raster;
@@ -229,10 +230,10 @@ pub(crate) fn linear(
 }
 
 /// `average_gradient_color`: the colour a degenerate reflected or repeated linear gradient
-/// paints. `None` when it falls outside 0..1, where tiny-skia panics unwrapping it. `None`
-/// declines the fill, so the fallback to tiny-skia inherits that panic: this copy neither adds
-/// nor removes it. The average is a weighted mean of clamped colours, so only rounding could
-/// push it out.
+/// paints (distinct ends closer than [`DEGENERATE`]; exactly equal ends never get here, they
+/// are SVG's zero-length vector, painted as the last stop's solid colour). `None` when it falls outside 0..1, where tiny-skia panics unwrapping it: the fill
+/// then draws nothing, a deliberate deviation (docs/command-buffer.md, "Paints tiny-skia cannot
+/// make"). The average is a weighted mean of clamped colours, so only rounding could push it out.
 fn average(stops: &[(f32, Color)]) -> Option<Color> {
     let rgba = |c: Color| [c.red(), c.green(), c.blue(), c.alpha()];
     let mut blend = [0f32; 4];
@@ -768,7 +769,7 @@ impl Gradient {
 
 /// Fill every pixel of `pm` with `g` at full coverage: the bytes tiny-skia writes for a rect
 /// that `crate::raster::covers` the pixmap.
-pub(crate) fn fill_cover(pm: &mut ts::PixmapMut, g: &Gradient) {
+pub(crate) fn fill_cover(pm: &mut geom::PixmapMut, g: &Gradient) {
     let w = pm.width() as usize;
     for (row, px) in pm.data_mut().chunks_exact_mut(w * 4).enumerate() {
         g.span(px.as_chunks_mut::<4>().0, 0, row);
@@ -837,7 +838,9 @@ fn floor_highp(v: f32) -> f32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::geom::oracle::{Own, OwnMut, Ts};
     use crate::rng::Rng;
+    use tiny_skia as ts;
 
     thread_local! {
         /// How many gradients skipped the `transform` stage (not finite), in this thread.
@@ -977,11 +980,11 @@ pub(crate) mod tests {
     /// A random closed path in user space around (`cx`, `cy`), about `size` across: a rect, an
     /// ellipse, or a polygon with curves (non-zero or even-odd).
     fn random_path(rng: &mut Rng, cx: f32, cy: f32, size: f32) -> (ts::Path, bool) {
-        let mut pb = ts::PathBuilder::new();
+        let mut pb = crate::geom::PathBuilder::new();
         let kind = (rng.next() * 3.0) as u32;
         match kind {
             0 => pb.push_rect(
-                ts::Rect::from_xywh(
+                crate::geom::Rect::from_xywh(
                     cx - size / 2.0,
                     cy - size / 3.0,
                     size * r(rng, 0.2, 1.0),
@@ -1012,7 +1015,7 @@ pub(crate) mod tests {
                 pb.close();
             }
         }
-        (pb.finish().unwrap(), kind == 2 && rng.next() < 0.5)
+        (pb.finish().unwrap().ts(), kind == 2 && rng.next() < 0.5)
     }
 
     fn spread(rng: &mut Rng) -> SpreadMode {
@@ -1026,7 +1029,6 @@ pub(crate) mod tests {
     #[derive(Default, Debug)]
     struct Tally {
         drawn: std::collections::BTreeMap<&'static str, usize>,
-        not_contained: usize,
         nothing: usize,
         /// Drawn gradients with more than [`INLINE_STOPS`] intervals.
         many_stops: usize,
@@ -1067,7 +1069,7 @@ pub(crate) mod tests {
                 anti_alias: true,
                 ..ts::Paint::default()
             };
-            want.fill_path(path, &ts_paint, ts::FillRule::Winding, device, None);
+            want.fill_path(path, &ts_paint, ts::FillRule::Winding, device.ts(), None);
             assert!(
                 want.data() == bg.data(),
                 "{case}: tiny-skia draws a shader this module makes nothing of"
@@ -1080,7 +1082,7 @@ pub(crate) mod tests {
                 let ts::Shader::SolidColor(want) = shader else {
                     panic!("{case}: a solid colour where tiny-skia makes a gradient");
                 };
-                assert_eq!(c, want, "{case}");
+                assert_eq!(c, want.own(), "{case}");
                 (raster::Paint::Solid(c), "solid")
             }
             Shader::Gradient(g) => {
@@ -1091,14 +1093,16 @@ pub(crate) mod tests {
         };
         let bg = background(w, h, rng);
         let mut got = bg.clone();
-        let Some(dev) = path.clone().transform(device) else {
+        let Some(dev) = path.clone().transform(device.ts()) else {
             return;
         };
-        if !raster::fill_path(&mut got.as_mut(), &dev, even_odd, &paint) {
-            t.not_contained += 1;
-            assert!(got.data() == bg.data(), "{case}: declined after drawing");
-            return;
-        }
+        raster::fill_path(
+            &mut got.own_mut(),
+            &(&dev).own(),
+            even_odd,
+            &paint,
+            &mut |_| None,
+        );
         let mut want = bg.clone();
         let ts_paint = ts::Paint {
             shader,
@@ -1110,7 +1114,7 @@ pub(crate) mod tests {
         } else {
             ts::FillRule::Winding
         };
-        want.fill_path(path, &ts_paint, rule, device, None);
+        want.fill_path(path, &ts_paint, rule, device.ts(), None);
         if got.data() != want.data() {
             let (i, (a, b)) = got
                 .data()
@@ -1137,7 +1141,7 @@ pub(crate) mod tests {
     fn ts_stops(stops: &[(f32, Color)]) -> Vec<ts::GradientStop> {
         stops
             .iter()
-            .map(|&(o, c)| ts::GradientStop::new(o, c))
+            .map(|&(o, c)| ts::GradientStop::new(o, c.ts()))
             .collect()
     }
 
@@ -1213,7 +1217,13 @@ pub(crate) mod tests {
             };
             let stops = random_stops(&mut rng);
             let mode = spread(&mut rng);
-            let shader = ts::LinearGradient::new(start, end, ts_stops(&stops), mode, gt);
+            let shader = ts::LinearGradient::new(
+                start.ts(),
+                end.ts(),
+                ts_stops(&stops),
+                crate::draw::tests::ts_spread(mode),
+                gt.ts(),
+            );
             let mine = linear(start, end, &stops, mode, gt, device);
             let case =
                 format!("linear case {i}: {start:?} {end:?} {mode:?} {gt:?} {device:?} {stops:?}");
@@ -1269,7 +1279,15 @@ pub(crate) mod tests {
             };
             let stops = random_stops(&mut rng);
             let mode = spread(&mut rng);
-            let shader = ts::RadialGradient::new(start, 0.0, end, r1, ts_stops(&stops), mode, gt);
+            let shader = ts::RadialGradient::new(
+                start.ts(),
+                0.0,
+                end.ts(),
+                r1,
+                ts_stops(&stops),
+                crate::draw::tests::ts_spread(mode),
+                gt.ts(),
+            );
             let mine = radial(start, end, r1, &stops, mode, gt, device);
             let case = format!(
                 "radial case {i}: {start:?} {end:?} {r1} {mode:?} {gt:?} {device:?} {stops:?}"
@@ -1482,22 +1500,22 @@ pub(crate) mod tests {
             let bg = background(w, h, &mut rng);
             let mut got = bg.clone();
             let mut want = bg.clone();
-            let ts_paint = crate::draw::ts_paint(&paint, opts.opacity);
+            let ts_paint = crate::draw::tests::ts_paint(&paint, opts.opacity);
             let path = crate::draw::path(&shape);
             match &stroke {
                 Some(s) => {
-                    crate::draw::stroke(&mut got.as_mut(), &shape, &paint, s, &opts, base);
+                    crate::draw::stroke(&mut got.own_mut(), &shape, &paint, s, &opts, base);
                     if let (Some(path), Some(p)) = (path, ts_paint) {
                         let st = ts::Stroke {
                             width: s.width,
                             miter_limit: 4.0,
                             ..ts::Stroke::default()
                         };
-                        want.stroke_path(&path, &p, &st, base, None);
+                        want.stroke_path(&path.ts(), &p, &st, base.ts(), None);
                     }
                 }
                 None => {
-                    crate::draw::fill(&mut got.as_mut(), &shape, &paint, &opts, base);
+                    crate::draw::fill(&mut got.own_mut(), &shape, &paint, &opts, base);
                     if let (Some(path), Some(p)) = (path, ts_paint) {
                         let rule = match &shape {
                             Shape::Path {
@@ -1506,7 +1524,7 @@ pub(crate) mod tests {
                             } => ts::FillRule::EvenOdd,
                             _ => ts::FillRule::Winding,
                         };
-                        want.fill_path(&path, &p, rule, base, None);
+                        want.fill_path(&path.ts(), &p, rule, base.ts(), None);
                     }
                 }
             }
@@ -1568,7 +1586,13 @@ pub(crate) mod tests {
             let (shader, mine) = if i % 2 == 0 {
                 let end = start + at(Point::from_xy(a.sin(), a.cos()), len);
                 (
-                    ts::LinearGradient::new(start, end, ts_stops(&stops), mode, gt),
+                    ts::LinearGradient::new(
+                        start.ts(),
+                        end.ts(),
+                        ts_stops(&stops),
+                        crate::draw::tests::ts_spread(mode),
+                        gt.ts(),
+                    ),
                     linear(start, end, &stops, mode, gt, device),
                 )
             } else {
@@ -1583,7 +1607,15 @@ pub(crate) mod tests {
                     _ => d * r(&mut rng, 0.2, 3.0),
                 };
                 (
-                    ts::RadialGradient::new(start, 0.0, end, r1, ts_stops(&stops), mode, gt),
+                    ts::RadialGradient::new(
+                        start.ts(),
+                        0.0,
+                        end.ts(),
+                        r1,
+                        ts_stops(&stops),
+                        crate::draw::tests::ts_spread(mode),
+                        gt.ts(),
+                    ),
                     radial(start, end, r1, &stops, mode, gt, device),
                 )
             };

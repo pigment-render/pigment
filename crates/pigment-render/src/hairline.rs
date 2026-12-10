@@ -49,8 +49,8 @@
 //! OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 //! POSSIBILITY OF SUCH DAMAGE.
 
-use tiny_skia as ts;
-use ts::{IntRect, Point, Rect};
+use crate::geom;
+use geom::{IntRect, Point, Rect};
 
 use crate::cmd::LineCap;
 use crate::gradient::Gradient;
@@ -66,12 +66,8 @@ pub(crate) enum Shade<'a> {
 }
 
 impl Shade<'_> {
-    pub(crate) fn solid(c: ts::Color) -> Self {
-        let s = c.premultiply().to_color_u8();
-        Shade::Solid(
-            [s.red(), s.green(), s.blue(), s.alpha()].map(u16::from),
-            c.is_opaque(),
-        )
+    pub(crate) fn solid(c: geom::Color) -> Self {
+        Shade::Solid(c.premultiply().to_color_u8().map(u16::from), c.is_opaque())
     }
 }
 
@@ -83,7 +79,7 @@ pub(crate) fn stroke(
     px: &mut [[u8; 4]],
     stride: u32,
     tile: (u32, u32, u32, u32),
-    path: &ts::Path,
+    path: &geom::Path,
     cap: LineCap,
     shade: &Shade,
 ) {
@@ -106,7 +102,7 @@ pub(crate) fn stroke(
 // ---- `scan/hairline.rs`: segments, caps and curves ----
 
 /// `stroke_path_impl` with `anti_hair_line_rgn` as the line procedure.
-fn stroke_path(path: &ts::Path, verbs: &[Verb], cap: LineCap, clip: IntRect, b: &mut Blit) {
+fn stroke_path(path: &geom::Path, verbs: &[Verb], cap: LineCap, clip: IntRect, b: &mut Blit) {
     let butt = matches!(cap, LineCap::Butt);
     let cap_out = if butt { 1.0 } else { 2.0 };
     let Some(ib) = path
@@ -999,6 +995,7 @@ impl Blit<'_, '_> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::geom::oracle::{Own, OwnMut, Ts};
     use tiny_skia as ts;
 
     use crate::cmd::{
@@ -1135,7 +1132,7 @@ pub(crate) mod tests {
         opacity: f32,
         base: ts::Transform,
     ) -> (bool, bool) {
-        if !crate::draw::invertible(base) {
+        if !crate::draw::invertible(base.own()) {
             // Pigment draws nothing under a transform it cannot invert (`full_transform`).
             return (true, false);
         }
@@ -1166,14 +1163,14 @@ pub(crate) mod tests {
         };
         if let (Some(p), Some(tp)) = (
             crate::draw::path(&shape),
-            crate::draw::ts_paint(paint, opacity),
+            crate::draw::tests::ts_paint(paint, opacity),
         ) {
             // tiny-skia's stroker panics on some huge curves (an unwrap of a NaN in
             // `find_quad_max_curvature`, an index past the pixmap in `lowp`): then only that the
             // own stroke does not is checked.
             let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut want = want.clone();
-                want.stroke_path(&p, &tp, &stroke, base, None);
+                want.stroke_path(&p.ts(), &tp, &stroke, base, None);
                 want
             }));
             match drawn {
@@ -1190,7 +1187,14 @@ pub(crate) mod tests {
                         opacity,
                         transform: None,
                     };
-                    crate::draw::stroke(&mut got.as_mut(), &shape, paint, &style, &opts, base);
+                    crate::draw::stroke(
+                        &mut got.own_mut(),
+                        &shape,
+                        paint,
+                        &style,
+                        &opts,
+                        base.own(),
+                    );
                     return (true, false);
                 }
             }
@@ -1200,7 +1204,7 @@ pub(crate) mod tests {
             opacity,
             transform: None,
         };
-        crate::draw::stroke(&mut got.as_mut(), &shape, paint, &style, &opts, base);
+        crate::draw::stroke(&mut got.own_mut(), &shape, paint, &style, &opts, base.own());
         if got.data() != want.data() && std::env::var_os("HAIR_DIFF").is_some() {
             let w = bg.width() as usize;
             for (k, (g, t)) in got.data().chunks(4).zip(want.data().chunks(4)).enumerate() {

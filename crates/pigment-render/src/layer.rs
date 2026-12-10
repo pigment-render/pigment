@@ -15,7 +15,7 @@
 
 use std::sync::OnceLock;
 
-use tiny_skia as ts;
+use crate::geom;
 
 use crate::blur;
 use crate::cmd::{ColorMatrix, ColorSpace, GroupOpts};
@@ -72,14 +72,16 @@ impl Pool {
     }
 
     /// A transparent `w` x `h` pixmap.
-    pub(crate) fn pixmap(&mut self, w: u32, h: u32) -> Result<ts::Pixmap, Error> {
-        let size = ts::IntSize::from_wh(w, h).ok_or(Error::Size)?;
+    pub(crate) fn pixmap(&mut self, w: u32, h: u32) -> Result<geom::Pixmap, Error> {
+        if w == 0 || h == 0 {
+            return Err(Error::Size);
+        }
         let len = (w as usize)
             .checked_mul(h as usize)
             .and_then(|n| n.checked_mul(4))
             .ok_or(Error::Size)?;
         let data = self.bytes(len)?;
-        ts::Pixmap::from_vec(data, size).ok_or(Error::Size)
+        geom::Pixmap::from_vec(data, w, h).ok_or(Error::Size)
     }
 
     /// Whether `n` more bytes fit in the live-byte budget.
@@ -114,7 +116,7 @@ pub(crate) fn effect_margin(opts: &GroupOpts) -> u32 {
 
 /// The effect step: colour matrix, then blur, in `opts.color_space`, on a premultiplied layer.
 pub(crate) fn effects(
-    layer: &mut ts::Pixmap,
+    layer: &mut geom::Pixmap,
     opts: &GroupOpts,
     pool: &mut Pool,
 ) -> Result<(), Error> {
@@ -145,8 +147,8 @@ pub(crate) fn effects(
 /// in as tiny-skia's `apply_mask` does ([`scale_by`]). A mask of another size changes nothing,
 /// as with `apply_mask`.
 pub(crate) fn mask(
-    layer: &mut ts::Pixmap,
-    mask: &ts::Pixmap,
+    layer: &mut geom::Pixmap,
+    mask: &geom::Pixmap,
     pool: &mut Pool,
 ) -> Result<(), Error> {
     // The luminance used to be a buffer from the pool: still counted, so a render runs out of
@@ -162,21 +164,22 @@ pub(crate) fn mask(
         .as_chunks_mut::<4>()
         .0
         .iter_mut()
-        .zip(mask.pixels())
+        .zip(mask.data().as_chunks::<4>().0)
     {
+        let [r, g, b, alpha] = *p;
         // A transparent pixel stays so, and a transparent mask pixel has no luminance.
         if *d == [0; 4] {
             continue;
         }
-        if p.alpha() == 0 {
+        if alpha == 0 {
             *d = [0; 4];
             continue;
         }
-        let a = f32::from(p.alpha()) / 255.0;
+        let a = f32::from(alpha) / 255.0;
         let (r, g, b) = (
-            f32::from(p.red()) / 255.0 / a,
-            f32::from(p.green()) / 255.0 / a,
-            f32::from(p.blue()) / 255.0 / a,
+            f32::from(r) / 255.0 / a,
+            f32::from(g) / 255.0 / a,
+            f32::from(b) / 255.0 / a,
         );
         let luma = r * 0.2126 + g * 0.7152 + b * 0.0722;
         scale_by(d, ((luma * a) * 255.0).clamp(0.0, 255.0).ceil() as u8);
@@ -206,12 +209,12 @@ pub(crate) const OVER_LIMIT: i64 = 1 << 22;
 /// translate tiny-skia samples the nearest pixel and blends in its high precision pipeline,
 /// which is `effects::blend_grain` (fixed point at opacity 1); the opacity is clamped to 0..1,
 /// and a NaN or an infinity is 0, as tiny-skia's `NormalizedF32::new_clamped` takes it.
-/// Returns false, drawing nothing, for an offset past [`OVER_LIMIT`]: the caller falls back to
-/// tiny-skia.
-#[must_use = "false means the caller must fall back to tiny-skia"]
+/// Returns false, drawing nothing, for an offset past [`OVER_LIMIT`]: [`composite`] and
+/// [`draw_pixmap`] then take [`far_over`].
+#[must_use = "false means nothing was drawn: use `composite` or `draw_pixmap`"]
 pub(crate) fn draw_over(
-    dst: &mut ts::PixmapMut,
-    src: ts::PixmapRef,
+    dst: &mut geom::PixmapMut,
+    src: geom::PixmapRef,
     x: i64,
     y: i64,
     opacity: f32,
@@ -245,6 +248,123 @@ pub(crate) fn draw_over(
         crate::effects::blend_grain(&mut to[d + dx0..d + dx1], &from[s + sx0..s + sx1], opacity);
     }
     true
+}
+
+/// Draw the layer `src` onto `dst` with its top-left pixel at (`x`, `y`), times `opacity`: the
+/// bytes of tiny-skia's group composite (a `Pattern` of the layer, Bilinear, filling its rect
+/// with the anti-aliased `fill_path`), at any offset.
+pub(crate) fn composite(
+    dst: &mut geom::PixmapMut,
+    src: geom::PixmapRef,
+    x: i64,
+    y: i64,
+    opacity: f32,
+) {
+    if !draw_over(dst, src, x, y, opacity) {
+        far_over(dst, src, x, y, opacity, true);
+    }
+}
+
+/// Draw the image `src` onto `dst` with its top-left pixel at (`x`, `y`): the bytes of
+/// tiny-skia's `draw_pixmap` (source-over, the identity transform), at any offset.
+pub(crate) fn draw_pixmap(dst: &mut geom::PixmapMut, src: geom::PixmapRef, x: i32, y: i32) {
+    if !draw_over(dst, src, x.into(), y.into(), 1.0) {
+        far_over(dst, src, x.into(), y.into(), 1.0, false);
+    }
+}
+
+/// [`draw_over`] past [`OVER_LIMIT`], where tiny-skia's f32 steps can round: they are taken as it
+/// takes them. The pixmap's rect (`Rect::from_xywh` of the offset and size as f32: whole
+/// numbers, so each pixel is covered fully or not at all) and the pattern's translate are moved
+/// onto each 8191-pixel tile of `dst` and back (`DrawTiler`, post-concatenated, so both drift as
+/// tiny-skia's do; one tile when `dst` is not tiled). On a tile, the pattern's transform is
+/// inverted (a translate: Nearest, whatever the quality asked), and each pixel samples `src` at
+/// `trunc(clamp(x + 0.5 + tx, 0, width - 1 ulp))` (`seed_shader`, `transform`, `gather`), then
+/// blends as [`draw_over`] does. With `aa` (the composite's anti-aliased `fill_path`) the rect
+/// is subject to the far-path guard (`draw::in_range`): where tiny-skia's 32-bit rows would
+/// wrap, nothing is drawn (docs/command-buffer.md, "Far paths"); `draw_pixmap`'s fill is not
+/// supersampled, and an image is never far enough out for its rows to wrap.
+fn far_over(
+    dst: &mut geom::PixmapMut,
+    src: geom::PixmapRef,
+    x: i64,
+    y: i64,
+    opacity: f32,
+    aa: bool,
+) {
+    let opacity = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if opacity == 0.0 {
+        return;
+    }
+    let (dw, dh) = (dst.width(), dst.height());
+    let (sw, sh) = (src.width(), src.height());
+    let (xf, yf) = (x as f32, y as f32);
+    let Some(rect) = geom::Rect::from_xywh(xf, yf, sw as f32, sh as f32) else {
+        return;
+    };
+    if aa && !crate::draw::in_range(rect, dw, dh) {
+        return;
+    }
+    let mut path = geom::PathBuilder::from_rect(rect);
+    let mut shader = geom::Transform::from_translate(xf, yf);
+    const TILE: u32 = 8191;
+    let tiled = dw > TILE || dh > TILE;
+    let step = if tiled { TILE } else { dw.max(dh) };
+    // `gather`'s clamp: exclusive to inclusive, one ulp under the size.
+    let below = |v: u32| f32::from_bits((v as f32).to_bits() - 1);
+    let (xmax, ymax) = (below(sw), below(sh));
+    let (from, to) = (src.data(), dst.data_mut());
+    let mut row = Vec::new();
+    let mut cols = Vec::new();
+    for ty in (0..dh).step_by(step as usize) {
+        for tx in (0..dw).step_by(step as usize) {
+            let (tw, th) = ((dw - tx).min(step), (dh - ty).min(step));
+            if tiled {
+                let m = geom::Transform::from_translate(-(tx as f32), -(ty as f32));
+                let Some(p) = path.transform(m) else {
+                    return;
+                };
+                path = p;
+                shader = shader.post_concat(m);
+            }
+            let b = path.bounds();
+            let span = |lo: f32, hi: f32, n: u32| {
+                let (lo, hi) = (lo.max(0.0), hi.min(n as f32));
+                (lo < hi).then_some((lo as u32, hi as u32))
+            };
+            if let (Some((c0, c1)), Some((r0, r1)), Some(inv)) = (
+                span(b.left(), b.right(), tw),
+                span(b.top(), b.bottom(), th),
+                shader.invert(),
+            ) {
+                let sample =
+                    |v: u32, t: f32, max: f32| ((v as f32 + 0.5) + t).max(0.0).min(max) as usize;
+                cols.clear();
+                cols.extend((c0..c1).map(|c| sample(c, inv.tx, xmax)));
+                for r in r0..r1 {
+                    let srow = sample(r, inv.ty, ymax) * sw as usize * 4;
+                    row.clear();
+                    for &c in &cols {
+                        row.extend_from_slice(&from[srow + c * 4..srow + c * 4 + 4]);
+                    }
+                    let d = ((ty + r) as usize * dw as usize + (tx + c0) as usize) * 4;
+                    crate::effects::blend_grain(&mut to[d..d + row.len()], &row, opacity);
+                }
+            }
+            if tiled {
+                let m = geom::Transform::from_translate(tx as f32, ty as f32);
+                let Some(p) = path.transform(m) else {
+                    return;
+                };
+                path = p;
+                shader = shader.post_concat(m);
+            }
+        }
+    }
 }
 
 pub(crate) struct Tables {
@@ -430,6 +550,8 @@ fn blur_iir(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::oracle::{Own, OwnMut};
+    use tiny_skia as ts;
 
     /// tiny-skia's layer composite as `render::composite` drew it before round 15: a pattern of
     /// `src` (Bilinear, Pad, `opacity`) at the whole-pixel offset, filling its rect.
@@ -592,7 +714,7 @@ mod tests {
         let mut pool = Pool::default();
         for case in 0..400 {
             let (w, h) = (r.below(40) + 1, r.below(40) + 1);
-            let mut layer = r.pixmap(w, h);
+            let layer = r.pixmap(w, h);
             let mut m = r.pixmap(w, h);
             if case % 7 == 0 {
                 // Opaque white and fully transparent mask pixels, often.
@@ -606,8 +728,9 @@ mod tests {
             }
             let mut want = layer.clone();
             ts_mask(&mut want, &m);
-            mask(&mut layer, &m, &mut pool).unwrap();
-            assert!(layer.data() == want.data(), "case {case}");
+            let mut got = layer.clone().own();
+            mask(&mut got, &m.clone().own(), &mut pool).unwrap();
+            assert!(got.data() == want.data(), "case {case}");
             assert_eq!(pool.live, 0);
         }
     }
@@ -616,11 +739,12 @@ mod tests {
     #[test]
     fn mask_of_another_size_does_nothing() {
         let mut r = Xs(9);
-        let mut layer = r.pixmap(5, 4);
+        let layer = r.pixmap(5, 4);
         let m = r.pixmap(4, 5);
         let want = layer.clone();
-        mask(&mut layer, &m, &mut Pool::default()).unwrap();
-        assert!(layer.data() == want.data());
+        let mut got = layer.own();
+        mask(&mut got, &m.own(), &mut Pool::default()).unwrap();
+        assert!(got.data() == want.data());
     }
 
     /// Every destination byte, source byte and source alpha (2^24, as
@@ -645,7 +769,13 @@ mod tests {
                 let mut want = dst.clone();
                 ts_composite(&mut want, &src, 0, 0, opacity);
                 let mut got = dst.clone();
-                assert!(draw_over(&mut got.as_mut(), src.as_ref(), 0, 0, opacity));
+                assert!(draw_over(
+                    &mut got.own_mut(),
+                    src.as_ref().own(),
+                    0,
+                    0,
+                    opacity
+                ));
                 assert!(got.data() == want.data(), "opacity {opacity}, alpha {sa}");
                 if opacity == 1.0 {
                     let mut want = dst.clone();
@@ -675,7 +805,13 @@ mod tests {
             let dst = r.pixmap(dw, dh);
             let src = r.pixmap(sw, sh);
             let mut got = dst.clone();
-            assert!(draw_over(&mut got.as_mut(), src.as_ref(), x, y, opacity));
+            assert!(draw_over(
+                &mut got.own_mut(),
+                src.as_ref().own(),
+                x,
+                y,
+                opacity
+            ));
             let mut want = dst.clone();
             ts_composite(&mut want, &src, x, y, opacity);
             assert!(got.data() == want.data(), "composite case {case}");
@@ -710,7 +846,13 @@ mod tests {
                 let dst = r.pixmap(dw, dh);
                 let src = r.pixmap(sw, sh);
                 let mut got = dst.clone();
-                assert!(draw_over(&mut got.as_mut(), src.as_ref(), x, y, opacity));
+                assert!(draw_over(
+                    &mut got.own_mut(),
+                    src.as_ref().own(),
+                    x,
+                    y,
+                    opacity
+                ));
                 let mut want = dst.clone();
                 ts_composite(&mut want, &src, x, y, opacity);
                 assert!(got.data() == want.data(), "composite {dw}x{dh} at {x},{y}");
@@ -723,13 +865,13 @@ mod tests {
             }
         }
         // Far offsets: a wide layer reaching back onto the target from far left and above, up
-        // to the limit; past it, nothing is drawn and the caller falls back to tiny-skia.
+        // to the limit.
         for far in [OVER_LIMIT - 40, OVER_LIMIT] {
             let dst = r.pixmap(16, 16);
             let src = r.pixmap(4, 4);
             for (x, y) in [(-far, 3), (3, -far), (far, 2), (2, far)] {
                 let mut got = dst.clone();
-                assert!(draw_over(&mut got.as_mut(), src.as_ref(), x, y, 0.5));
+                assert!(draw_over(&mut got.own_mut(), src.as_ref().own(), x, y, 0.5));
                 let mut want = dst.clone();
                 ts_composite(&mut want, &src, x, y, 0.5);
                 assert!(got.data() == want.data(), "composite at {x},{y}");
@@ -738,25 +880,87 @@ mod tests {
         let wide = r.pixmap(4100, 1);
         let dst = r.pixmap(8, 2);
         let mut got = dst.clone();
-        assert!(draw_over(&mut got.as_mut(), wide.as_ref(), -4096, 0, 0.75));
+        assert!(draw_over(
+            &mut got.own_mut(),
+            wide.as_ref().own(),
+            -4096,
+            0,
+            0.75
+        ));
         let mut want = dst.clone();
         ts_composite(&mut want, &wide, -4096, 0, 0.75);
         assert!(got.data() == want.data(), "wide layer from the left");
+        // Past it, `draw_over` draws nothing; `composite` and `draw_pixmap` take `far_over`.
         let mut got = dst.clone();
         assert!(!draw_over(
-            &mut got.as_mut(),
-            wide.as_ref(),
+            &mut got.own_mut(),
+            wide.as_ref().own(),
             -OVER_LIMIT - 1,
             0,
             1.0
         ));
         assert!(!draw_over(
-            &mut got.as_mut(),
-            wide.as_ref(),
+            &mut got.own_mut(),
+            wide.as_ref().own(),
             0,
             OVER_LIMIT + 1,
             1.0
         ));
         assert!(got.data() == dst.data());
+    }
+
+    /// [`composite`] and [`draw_pixmap`] past [`OVER_LIMIT`] ([`far_over`]): tiny-skia's bytes
+    /// for layers reaching onto small targets from far away, for small layers far out on wide
+    /// and tall tiled targets, and where tiny-skia's f32 steps round: samples past 2^23 (no room
+    /// for the half pixel) and tile offsets past 2^24 (not whole numbers in f32 any more).
+    #[test]
+    fn far_offsets_match_tiny_skia() {
+        let mut r = Xs(0x5eed_0004);
+        let check = |dst: &ts::Pixmap, src: &ts::Pixmap, x: i64, y: i64, opacity: f32| {
+            let mut got = dst.clone();
+            composite(&mut got.own_mut(), src.as_ref().own(), x, y, opacity);
+            let mut want = dst.clone();
+            ts_composite(&mut want, src, x, y, opacity);
+            assert!(got.data() == want.data(), "composite {x},{y} {opacity}");
+            if let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) {
+                let mut got = dst.clone();
+                draw_pixmap(&mut got.own_mut(), src.as_ref().own(), x, y);
+                let mut want = dst.clone();
+                ts_draw_pixmap(&mut want, src, x.into(), y.into(), 1.0);
+                assert!(got.data() == want.data(), "draw_pixmap {x},{y}");
+            }
+        };
+        let far = OVER_LIMIT + 1;
+        // A layer over 2^22 wide (and one over 2^23, whose samples round) reaching onto an
+        // 8-pixel target from the left; a tall one from above.
+        for sw in [4_200_000u32, 8_500_000] {
+            let src = r.pixmap(sw, 1);
+            let dst = r.pixmap(8, 2);
+            for x in [-far, -(i64::from(sw) - 5), -(i64::from(sw) - 300)] {
+                for opacity in [1.0, 0.5] {
+                    check(&dst, &src, x, 1, opacity);
+                }
+            }
+        }
+        let tall = r.pixmap(1, 4_200_000);
+        let dst = r.pixmap(2, 8);
+        check(&dst, &tall, 1, -far, 0.75);
+        check(&dst, &tall, 0, -4_199_997, 1.0);
+        // Small layers far out on tiled targets, across a seam and at the far edge.
+        let wide = r.pixmap(4_200_100, 1);
+        let small = r.pixmap(30, 1);
+        for x in [far, 4_202_291, 4_200_085, 4_200_098] {
+            check(&wide, &small, x, 0, 0.5);
+        }
+        let tall = r.pixmap(1, 4_200_100);
+        let small = r.pixmap(1, 30);
+        check(&tall, &small, 0, 4_202_291, 1.0);
+        // Tile offsets past 2^24.
+        let huge = r.pixmap((1 << 24) + 9000, 1);
+        let small = r.pixmap(40, 1);
+        for x in [(1 << 24) - 7, (1 << 24) + 8191, (1 << 24) + 8970] {
+            check(&huge, &small, x, 0, 0.5);
+            check(&huge, &small, x, 0, 1.0);
+        }
     }
 }

@@ -48,7 +48,8 @@ Across all 37 generators the filter primitives in use are only: `feTurbulence` (
 
 ### Built on proven parts, not from scratch
 - Start from the POC code in this repo (noise, blur, colour matrix, grain, PNG encoder, the RNG and the parity tests): it is ours and already measured.
-- Geometry and paint come from `tiny-skia` (the rasteriser inside resvg: paths, strokes, anti-aliasing, gradients, masks, clips, transforms; mature, about 85M downloads). We use it as a dependency, not a fork, so we get its fixes for free. Pigment's own code is the fast effect layers, the coarse-grid blur trick, compositing and encoding.
+- Geometry and paint follow `tiny-skia` (the rasteriser inside resvg: paths, strokes, anti-aliasing, gradients, masks, clips, transforms). Stage 1 began with it as a dependency; by round 18 every part Pigment uses is ported into `pigment-render` with tiny-skia's float operations in the same order, so the bytes are tiny-skia's. tiny-skia stays as the test oracle: the crate's tests compare every fill, stroke, gradient and type against it byte for byte.
+- **No runtime dependencies.** `pigment-render`, `pigment-svg` and `pigment-wasm` depend on nothing outside std and alloc (and each other). Every crates.io crate (tiny-skia and resvg as oracles, png as a test decoder) is a dev-dependency. `scripts/check-deps.sh` fails if `cargo tree -e normal,build --target all --all-features` lists any crate from a registry or git; `scripts/check-wasm-size.sh` runs it.
 - Bindings: raw WASM exports with Pigment's own small JS glue (`crates/pigment-wasm/js/`, since round 14; wasm-bindgen was used before), and `napi-rs` for the native Node addon.
 - Not a resvg fork: that would pull back the full SVG scope this design avoids.
 

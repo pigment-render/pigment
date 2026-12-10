@@ -22,8 +22,8 @@
 //! Copyright 2011, 2012 Google Inc.
 //! Copyright 2020 Yevhenii Reizner.
 
-use tiny_skia as ts;
-use ts::Point;
+use crate::geom;
+use geom::Point;
 
 use crate::raster::{
     NEARLY_ZERO, chop_cubic_at, chop_cubic_at_y_extrema, chop_cubic_at2, chop_quad_at_y_extrema,
