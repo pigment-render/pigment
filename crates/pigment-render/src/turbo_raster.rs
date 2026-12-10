@@ -5,9 +5,10 @@
 //!   from a table of its premultiplied colours at evenly spaced `t` ([`Table`]), each made as the
 //!   lowp pipeline makes it at that `t`: per pixel, `t` (the transform and a square root, four
 //!   pixels at once) picks the nearest entry. The table has 256 to 4,096 entries, enough that the
-//!   colour moves by at most half a level from one entry to the next, so a pixel is within two
-//!   levels of tiny-skia's (a level on the colour or alpha, which premultiplying can make two); a
-//!   gradient too steep for 4,096 entries takes the exact path. Source-over onto the pixmap is the
+//!   colour moves by at most a level from one entry to the next, so by at most half a level to the
+//!   nearest, and a pixel is within two levels of tiny-skia's (a level on the colour or alpha,
+//!   which premultiplying can make two); a gradient too steep for 4,096 entries, or with a hard
+//!   stop (the colour jumping between intervals), takes the exact path. Source-over onto the pixmap is the
 //!   lowp arithmetic (`s + div255(d (255 - sa))`), two channels at a time in a `u32`. The covering
 //!   rect ([`fill_cover`], the nebula's sky on the coarse grid) is drawn this way.
 //! - **Large ellipses with a radial paint** ([`ellipse`], the nebula's core) take
@@ -20,9 +21,12 @@
 //!   its paint is faint along its outline (each colour channel at most [`RIM_MAX`] there), which
 //!   bounds that to a few levels: a core fading to transparent at its rim. Only a large one is
 //!   taken (its box at least four times its table): a small one (a glow) measured no faster here
-//!   than on the exact path, so it stays exact. A solid ellipse (a star's
-//!   dot) stays exact: its colour is not faint at the rim, so a quarter pixel there can move it by
-//!   more than the Turbo margin allows.
+//!   than on the exact path, so it stays exact.
+//! - **Small solid ellipses** ([`dot`], the stars) keep their exact bytes: their colour is not
+//!   faint at the rim, so a quarter pixel there could move it by more than the Turbo margin
+//!   allows. They keep tiny-skia's own edges (`crate::raster::outline_lines`) and skip only its
+//!   general edge walk: each sub-scanline of a convex outline is crossed by two lines, so its
+//!   span is read off directly. Anything else is declined to the exact path.
 
 use crate::geom;
 use crate::raster::{self, Radial};
@@ -134,17 +138,26 @@ fn shade(g: &Radial, t: f32) -> [u16; 4] {
     c
 }
 
-/// The table size for `g`: enough entries that the colour moves by at most half a level from one
-/// to the next (each interval's change per unit `t`, the largest colour channel's plus alpha's
-/// for the premultiplied value, times 255), a power of two from [`MIN_ENTRIES`] to
-/// [`MAX_ENTRIES`]. `None` when that needs more (stops very close together: the exact path).
+/// The table size for `g`: enough entries that the colour moves by at most a level from one to
+/// the next, so at most half a level to the nearest (each interval's change per unit `t`, the
+/// largest colour channel's plus alpha's for the premultiplied value, times 255), a power of two
+/// from [`MIN_ENTRIES`] to [`MAX_ENTRIES`]. `None` (the exact path) when that needs more (stops
+/// very close together) or the colour jumps where one interval meets the next (a hard stop: the
+/// nearest entry could be on the wrong side of it).
 fn entries(g: &Radial) -> Option<usize> {
     let steep = g.f[..g.len]
         .iter()
         .map(|f| f[..3].iter().fold(0f32, |m, v| m.max(v.abs())) + f[3].abs())
         .fold(0f32, f32::max);
     let want = 255.0 * steep + 1.0;
-    (want <= MAX_ENTRIES as f32).then(|| {
+    let jump = (1..g.len).any(|k| {
+        let t = g.t[k];
+        (0..4).any(|c| {
+            let at = |i: usize| (t * g.f[i][c] + g.b[i][c]).clamp(0.0, 1.0);
+            (at(k) - at(k - 1)).abs() * 255.0 > 0.5
+        })
+    });
+    (want <= MAX_ENTRIES as f32 && !jump).then(|| {
         (want.ceil() as usize)
             .next_power_of_two()
             .clamp(MIN_ENTRIES, MAX_ENTRIES)
@@ -319,28 +332,28 @@ pub(crate) fn ellipse(
 const SMALL_RUNS: usize = 130;
 
 /// Whether `g` is faint (each premultiplied channel at most [`RIM_MAX`]) wherever an edge pixel
-/// of the ellipse at (`ex`, `ey`) with radii `ax`, `ay` (device pixels) can be. `t` is sampled
-/// at 32 points on the outline and 32 on the ellipse 1.5 pixels inside it; from the least of
-/// them to 1 (the pad), each interval of the gradient is bounded by its ends (the straight colour
-/// is linear in `t` there, so each channel's largest value is at an end, and the premultiplied
-/// value is at most the largest colour times the largest alpha).
+/// of the ellipse at (`ex`, `ey`) with radii `ax`, `ay` (device pixels) can be. `t` is sampled at
+/// 64 points on the outline; an edge pixel's centre is within `D` pixels of one of them (half the
+/// arc between two, plus 1.5 for the pixel and tiny-skia's flattening), and `t` changes by at
+/// most `L` per pixel (`L` the transform's Frobenius norm), so `t` there is at least the least
+/// sample less `L D`. From that to 1 (the pad), each interval of the gradient is bounded by its
+/// ends (the straight colour is linear in `t` there, so each channel's largest value is at an
+/// end, and the premultiplied value is at most the largest colour times the largest alpha).
 fn faint_rim(g: &Radial, ex: f32, ey: f32, ax: f32, ay: f32) -> bool {
     let m = &g.ts;
     let mut t_min = f32::INFINITY;
-    // The unit vector turned by a 32nd of a turn each step (no libm call in the WASM).
-    let (step_c, step_s) = (0.980_785_3_f32, 0.195_090_32_f32);
+    // The unit vector turned by a 64th of a turn each step (no libm call in the WASM).
+    let (step_c, step_s) = (0.995_184_7_f32, 0.098_017_14_f32);
     let (mut c, mut s) = (1.0f32, 0.0f32);
-    for _ in 0..32 {
+    for _ in 0..64 {
         (c, s) = (c * step_c - s * step_s, s * step_c + c * step_s);
-        for inset in [0.0, 1.5] {
-            let (x, y) = (
-                ex + c * (ax - inset).max(0.0),
-                ey + s * (ay - inset).max(0.0),
-            );
-            let (nx, ny) = (x * m.sx + (y * m.kx + m.tx), x * m.ky + (y * m.sy + m.ty));
-            t_min = t_min.min((nx * nx + ny * ny).sqrt());
-        }
+        let (x, y) = (ex + c * ax, ey + s * ay);
+        let (nx, ny) = (x * m.sx + (y * m.kx + m.tx), x * m.ky + (y * m.sy + m.ty));
+        t_min = t_min.min((nx * nx + ny * ny).sqrt());
     }
+    let lip = (m.sx * m.sx + m.kx * m.kx + m.ky * m.ky + m.sy * m.sy).sqrt();
+    // A 64th of a turn of the larger radius is at most 0.099 of it; half that, with margin.
+    let t_min = t_min - lip * (0.05 * ax.max(ay) + 1.5);
     if !t_min.is_finite() {
         return false;
     }
@@ -567,16 +580,18 @@ mod tests {
         (max, n)
     }
 
-    /// A random simple radial (2 to 4 stops, translucent or opaque) centred near (`cx`, `cy`)
-    /// with radius `r` in device pixels.
+    /// A random simple radial (2 to 5 stops, translucent or opaque, some coinciding: hard stops)
+    /// centred near (`cx`, `cy`) with radius `r` in device pixels.
     fn random_radial(rng: &mut Rng, cx: f32, cy: f32, r: f32, fade: bool) -> Option<Radial> {
-        let n = 2 + (rng.next() * 3.0) as usize;
-        let mut stops = Vec::new();
+        let n = 2 + (rng.next() * 4.0) as usize;
+        let mut stops: Vec<(f32, geom::Color)> = Vec::new();
         for i in 0..n {
             let off = if i == 0 {
                 0.0
             } else if i == n - 1 {
                 1.0
+            } else if rng.next() < 0.3 {
+                stops[i - 1].0
             } else {
                 rng.next() as f32
             };
@@ -678,7 +693,7 @@ mod tests {
         let mut rng = Rng::new(19.0);
         let (w, h) = (97u32, 61u32);
         let (mut worst, mut cases) = (0, 0);
-        for i in 0..300 {
+        for i in 0..600 {
             let r = 5.0 + 400.0 * rng.next() as f32;
             let (cx, cy) = (
                 rng.range(-50.0, 150.0) as f32,
@@ -719,8 +734,8 @@ mod tests {
     fn faint_radial_ellipses_stay_close_to_the_exact_path() {
         let mut rng = Rng::new(7.0);
         let (w, h) = (160u32, 160u32);
-        let (mut drawn, mut declined, mut worst) = (0, 0, 0);
-        for i in 0..600 {
+        let (mut drawn, mut declined, mut worst, mut off) = (0, 0, 0, 0);
+        for i in 0..3000 {
             let r = 0.4 + 70.0 * rng.next().powi(2) as f32;
             let ry = if i % 3 == 0 {
                 r * rng.range(0.5, 1.5) as f32
@@ -728,7 +743,20 @@ mod tests {
                 r
             };
             let (cx, cy) = (rng.range(75.0, 85.0) as f32, rng.range(75.0, 85.0) as f32);
-            let Some(g) = random_radial(&mut rng, cx, cy, r.max(ry), i % 4 != 0) else {
+            // Every fifth gradient smaller and off the ellipse's centre (up to its rim and past
+            // it): faint on the rim only where the pad reaches it.
+            let (gx, gy, gr) = if i % 5 == 0 {
+                let k = r.max(ry) * rng.range(0.0, 1.2) as f32;
+                let (s, c) = (rng.range(0.0, 6.3) as f32).sin_cos();
+                (
+                    cx + c * k,
+                    cy + s * k,
+                    r.max(ry) * rng.range(0.2, 0.8) as f32,
+                )
+            } else {
+                (cx, cy, r.max(ry))
+            };
+            let Some(g) = random_radial(&mut rng, gx, gy, gr, i % 4 != 0) else {
                 continue;
             };
             let paint = raster::Paint::Radial(g);
@@ -753,14 +781,17 @@ mod tests {
             let mut pb = geom::PixmapMut::from_bytes(&mut b, w, h).unwrap();
             if ellipse(&mut pb, cx, cy, r, ry, ts, g) {
                 drawn += 1;
+                off += usize::from(i % 5 == 0);
                 worst = worst.max(diff(&a, &b).0);
             } else {
                 declined += 1;
                 assert!(b == before, "a declined ellipse drew");
             }
         }
-        println!("{drawn} radial ellipses drawn (worst {worst}), {declined} declined");
-        assert!(drawn > 60 && declined > 50);
+        println!(
+            "{drawn} radial ellipses drawn ({off} off-centre, worst {worst}), {declined} declined"
+        );
+        assert!(drawn > 60 && off > 5 && declined > 50);
         assert!(worst <= 4, "worst {worst}");
     }
 }

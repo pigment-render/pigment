@@ -23,3 +23,15 @@ fn turbo_nebula_holds_the_round_19_margin() {
         );
     }
 }
+
+/// Turbo's routing is scoped to its frame: a Fast frame drawn after a Turbo one on the same thread
+/// has Fast's bytes.
+#[test]
+fn fast_after_turbo_on_one_thread_is_fast() {
+    let s = scenes::nebula_violet(480, 270);
+    let want = render(&s.cmds, Quality::Fast, &[]).expect("renders").rgba;
+    let turbo = render(&s.cmds, Quality::Turbo, &[]).expect("renders").rgba;
+    assert!(turbo != want, "the scene takes Turbo's own fills");
+    let got = render(&s.cmds, Quality::Fast, &[]).expect("renders").rgba;
+    assert!(got == want);
+}
