@@ -513,13 +513,13 @@ struct Blob {
 }
 
 impl Blob {
-    /// The alpha at `t` (four lanes): piecewise linear through the stops, padded.
+    /// The alpha at `t` (four lanes): piecewise linear through the stops, padded. (A segment's
+    /// length is above 0, so `clamp0` is `max(0)` then `min(len)`.)
     #[inline(always)]
     fn alpha(&self, t: F4) -> F4 {
-        let zero = F4::splat(0.0);
         let mut a = F4::splat(self.a0);
         for &(o, len, slope) in &self.segs {
-            let d = t.sub(F4::splat(o)).max(zero).min(F4::splat(len));
+            let d = t.sub(F4::splat(o)).clamp0(F4::splat(len));
             a = a.add(d.mul(F4::splat(slope)));
         }
         a
@@ -582,10 +582,7 @@ impl Blob {
 /// `t - o` is at least its length (`o' - o` rounded, and f32 subtraction keeps order). Then a
 /// sample whose `t` reaches `end` adds nothing: source-over of level 0 keeps every level.
 fn blob_end(bl: &Blob, end: f32) -> Option<f32> {
-    let a = bl
-        .alpha(F4::splat(end))
-        .max(F4::splat(0.0))
-        .min(F4::splat(1.0));
+    let a = bl.alpha(F4::splat(end)).unit();
     let s8 = a.mul(F4::splat(255.0)).nearest().to_array()[0];
     (s8 == 0.0).then_some(end)
 }
@@ -731,7 +728,7 @@ fn blob_alpha(blobs: &[Blob], g: &Grid, q: usize, b: Option<Bounds>) -> Result<V
     };
     let mut row = vec![0f32; n4];
     let norm = 1.0 / (q * q) as f32;
-    let (one, zero, k255) = (F4::splat(1.0), F4::splat(0.0), F4::splat(255.0));
+    let k255 = F4::splat(255.0);
     let inv256 = F4::splat(1.0 / 256.0);
     for r in 0..g.gh * q {
         let y = (g.y0 + (r as f64 + 0.5) * d) as f32;
@@ -769,7 +766,7 @@ fn blob_alpha(blobs: &[Blob], g: &Grid, q: usize, b: Option<Bounds>) -> Result<V
                 let u = ua.mul(x).add(ub);
                 let v = va.mul(x).add(vb);
                 let t = u.mul(u).add(v.mul(v)).sqrt().mul(inv_r);
-                let a = bl.alpha(t).max(zero).min(one);
+                let a = bl.alpha(t).unit();
                 // Source-over in tiny-skia's lowp arithmetic, on levels: `s + div255(m (255 -
                 // s))`, `div255(v) = (v + 255) >> 8`.
                 let s8 = a.mul(k255).nearest();
