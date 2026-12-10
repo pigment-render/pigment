@@ -19,7 +19,7 @@ use crate::cmd::MAX_SIZE;
 use crate::deflate;
 use crate::geom;
 use crate::profile::{self, Stage};
-use crate::simd::checksum::{self, FOLD_SPAN};
+use crate::simd::checksum::{self, FOLD_SPAN, Fold};
 
 /// Why a buffer could not be encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,9 +326,11 @@ fn speed_png(rgba: &[u8], w: usize, h: usize, alpha: bool) -> Vec<u8> {
 }
 
 /// The "speed" PNG written row by row, in order (`crate::coarse` passes each final row as it is
-/// made): each row goes straight to its place in the stored block that holds it, and a block is
-/// summed (Adler-32) when its last row is in, while it is in cache. The layout is fixed by the
-/// size alone, so the output buffer is allocated once, whole.
+/// made). The layout is fixed by the size alone, so the output is written front to back into a
+/// buffer reserved once, whole, and zeroed only a block at a time as it is reached rather than
+/// whole up front. Each stored block, once its last row is in, is summed (Adler-32) and folded
+/// into the IDAT's CRC-32 (its whole vectors) while it is still in cache, so nothing reads the
+/// output back from memory at the end.
 pub(crate) struct SpeedPng {
     out: Vec<u8>,
     w: usize,
@@ -339,11 +341,6 @@ pub(crate) struct SpeedPng {
     /// Whole rows per stored block (0: a row is longer than a block).
     per: usize,
     blocks: usize,
-    /// Start of the zlib stream, and its length.
-    z0: usize,
-    zlen: usize,
-    /// Where the next byte goes.
-    at: usize,
     /// Rows written, and rows written in the current block and its first payload byte.
     y: usize,
     in_block: usize,
@@ -351,9 +348,15 @@ pub(crate) struct SpeedPng {
     block: usize,
     s1: u32,
     s2: u32,
+    /// The IDAT's CRC (from its type on) as far as `out` is written, in whole vectors: `None`
+    /// when the IDAT is too short to fold (its CRC is then taken at the end).
+    fold: Option<Fold>,
     /// Rows longer than a stored block: kept as RGBA and written at the end.
     long: Vec<u8>,
 }
+
+/// Where the IDAT's type (the start of its CRC) is: after the signature, IHDR and its length.
+const IDAT_TYPE: usize = 8 + 25 + 4;
 
 impl SpeedPng {
     pub(crate) fn new(w: usize, h: usize, alpha: bool) -> SpeedPng {
@@ -366,20 +369,22 @@ impl SpeedPng {
         let block = if per > 0 { per * row } else { STORED_MAX };
         let blocks = raw.div_ceil(block);
         let zlen = 2 + raw + 5 * blocks + 4;
-        let mut out = vec![0u8; 8 + 25 + 12 + zlen + 12];
+        let mut out = Vec::with_capacity(8 + 25 + 12 + zlen + 12);
 
-        out[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         let mut ihdr = [0u8; 13];
         ihdr[..4].copy_from_slice(&(w as u32).to_be_bytes());
         ihdr[4..8].copy_from_slice(&(h as u32).to_be_bytes());
         ihdr[8] = 8; // bit depth
         ihdr[9] = if alpha { 6 } else { 2 }; // RGBA or RGB; compression, filter, interlace 0
-        put_chunk(&mut out[8..33], b"IHDR", &ihdr);
-
-        let z0 = 33 + 8;
-        out[33..37].copy_from_slice(&(zlen as u32).to_be_bytes());
-        out[37..41].copy_from_slice(b"IDAT");
-        out[z0..z0 + 2].copy_from_slice(&[0x78, 0x01]);
+        let mut chunk = [0u8; 25];
+        put_chunk(&mut chunk, b"IHDR", &ihdr);
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&(zlen as u32).to_be_bytes());
+        out.extend_from_slice(b"IDAT");
+        out.extend_from_slice(&[0x78, 0x01]);
+        // The CRC covers the type and the zlib stream.
+        let fold = ((4 + zlen) / 16 > FOLD_SPAN + 1).then(|| Fold::new(!0));
         SpeedPng {
             out,
             w,
@@ -388,15 +393,13 @@ impl SpeedPng {
             row,
             per,
             blocks,
-            z0,
-            zlen,
-            at: z0 + 2,
             y: 0,
             in_block: 0,
             block_at: 0,
             block: 0,
             s1: 1,
             s2: 0,
+            fold,
             long: Vec::new(),
         }
     }
@@ -420,26 +423,38 @@ impl SpeedPng {
         if self.in_block == 0 {
             let rows = self.per.min(self.h - self.y);
             let last = self.block + 1 == self.blocks;
-            let hdr = stored_header(last, rows * self.row);
-            self.out[self.at..self.at + 5].copy_from_slice(&hdr);
-            self.at += 5;
-            self.block_at = self.at;
+            self.out
+                .extend_from_slice(&stored_header(last, rows * self.row));
+            self.block_at = self.out.len();
+            // Zeroed here, a block at a time (filter bytes 0: type None), so its memory is in
+            // cache when the rows fill it.
+            self.out.resize(self.block_at + rows * self.row, 0);
         }
-        let dst = &mut self.out[self.at..self.at + self.row];
-        dst[0] = 0; // filter type None
-        put_row(&mut dst[1..], &rgba[..self.w * 4], self.alpha);
-        self.at += self.row;
+        let at = self.block_at + self.in_block * self.row;
+        put_row(
+            &mut self.out[at + 1..at + self.row],
+            &rgba[..self.w * 4],
+            self.alpha,
+        );
         self.y += 1;
         self.in_block += 1;
         if self.in_block == self.per || self.y == self.h {
-            let _a = profile::span(Stage::Adler);
-            checksum::adler(
-                &mut self.s1,
-                &mut self.s2,
-                &self.out[self.block_at..self.at],
-            );
+            {
+                let _a = profile::span(Stage::Adler);
+                checksum::adler(&mut self.s1, &mut self.s2, &self.out[self.block_at..]);
+            }
+            self.fold_written();
             self.in_block = 0;
             self.block += 1;
+        }
+    }
+
+    /// Folds the whole vectors of the IDAT written since the last call into its CRC.
+    fn fold_written(&mut self) {
+        if let Some(fold) = self.fold.as_mut() {
+            let _c = profile::span(Stage::Crc);
+            let from = IDAT_TYPE + fold.fed() * 16;
+            fold.add(self.out[from..].as_chunks::<16>().0);
         }
     }
 
@@ -449,15 +464,21 @@ impl SpeedPng {
         if self.per == 0 {
             self.long_rows();
         }
-        let (z0, zlen, at) = (self.z0, self.zlen, self.at);
-        let out = &mut self.out;
-        out[at..at + 4].copy_from_slice(&((self.s2 << 16) | self.s1).to_be_bytes());
+        self.out
+            .extend_from_slice(&((self.s2 << 16) | self.s1).to_be_bytes());
+        self.fold_written();
         let crc_span = profile::span(Stage::Crc);
-        let crc = crc32(crc32(0, b"IDAT"), &out[z0..z0 + zlen]);
+        let idat = &self.out[IDAT_TYPE..];
+        let crc = match &self.fold {
+            Some(fold) => !crc_finish(fold, &idat[fold.fed() * 16..]),
+            None => crc32(0, idat),
+        };
         drop(crc_span);
-        out[z0 + zlen..z0 + zlen + 4].copy_from_slice(&crc.to_be_bytes());
-        let end = out.len() - 12;
-        put_chunk(&mut out[end..], b"IEND", &[]);
+        self.out.extend_from_slice(&crc.to_be_bytes());
+        let mut end = [0u8; 12];
+        put_chunk(&mut end, b"IEND", &[]);
+        self.out.extend_from_slice(&end);
+        debug_assert_eq!(self.out.len(), self.out.capacity());
         self.out
     }
 
@@ -466,24 +487,23 @@ impl SpeedPng {
         let raw = self.row * self.h;
         let mut line = vec![0u8; self.row];
         let (mut written, mut left) = (0usize, 0usize);
-        let (mut at, mut s1, mut s2) = (self.at, self.s1, self.s2);
+        let (mut s1, mut s2) = (self.s1, self.s2);
         for src in self.long.chunks_exact(self.w * 4) {
             put_row(&mut line[1..], src, self.alpha);
             let mut rest = &line[..];
             while !rest.is_empty() {
                 if left == 0 {
                     left = (raw - written).min(STORED_MAX);
-                    let hdr = stored_header(written + left == raw, left);
-                    self.out[at..at + 5].copy_from_slice(&hdr);
-                    at += 5;
+                    self.out
+                        .extend_from_slice(&stored_header(written + left == raw, left));
                 }
                 let n = left.min(rest.len());
-                self.out[at..at + n].copy_from_slice(&rest[..n]);
+                self.out.extend_from_slice(&rest[..n]);
                 checksum::adler(&mut s1, &mut s2, &rest[..n]);
-                (at, left, written, rest) = (at + n, left - n, written + n, &rest[n..]);
+                (left, written, rest) = (left - n, written + n, &rest[n..]);
             }
         }
-        (self.at, self.s1, self.s2) = (at, s1, s2);
+        (self.s1, self.s2) = (s1, s2);
     }
 }
 
@@ -528,16 +548,24 @@ fn crc_bytes(mut reg: u32, data: &[u8]) -> u32 {
 }
 
 /// zlib's `crc32(crc, data)`: the CRC-32 of `data` continued from `crc` (0 to start), as PNG
-/// chunks use it. Folds (`crate::simd::checksum::fold`) when `data` is longer than its history.
+/// chunks use it. Folds (`crate::simd::checksum::Fold`) when `data` is longer than its history.
 pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     let reg = !crc;
     if data.len() / 16 <= FOLD_SPAN + 1 {
         return !crc_bytes(reg, data);
     }
+    let (vectors, rest) = data.as_chunks::<16>();
+    let mut fold = Fold::new(reg);
+    fold.add(vectors);
+    !crc_finish(&fold, rest)
+}
+
+/// The CRC register after a folded message (`fold`, at least `FOLD_SPAN` vectors) and then
+/// `rest`, its last partial vector.
+fn crc_finish(fold: &Fold, rest: &[u8]) -> u32 {
     let mut tail = [[0u8; 16]; FOLD_SPAN];
-    checksum::fold(data, reg, &mut tail);
-    let whole = data.len() / 16 * 16;
-    !crc_bytes(crc_bytes(0, tail.as_flattened()), &data[whole..])
+    fold.finish(&mut tail);
+    crc_bytes(crc_bytes(0, tail.as_flattened()), rest)
 }
 
 /// zlib's `adler32(adler, data)`: the Adler-32 of `data` continued from `adler` (1 to start).
@@ -646,6 +674,43 @@ mod tests {
         for fill in [0u8, 0xFF] {
             let d = vec![fill; 300 * 16 * 3 + 5];
             assert_eq!(crc32(0, &d), crc32_ref(0, &d), "fill {fill}");
+        }
+    }
+
+    #[test]
+    fn crc_fold_fed_in_pieces_matches_the_reference() {
+        // The "speed" writer feeds its output as it goes, in pieces of any size: one vector,
+        // a row's worth, past a buffer segment (4096 vectors), and the rest.
+        let d = random_bytes((4096 * 2 + 777) * 16 + 9, 77);
+        let (vectors, rest) = d.as_chunks::<16>();
+        for (k, piece) in [1usize, 2, 15, 300, 301, 360, 4095, 4096, 4097, 9000]
+            .into_iter()
+            .enumerate()
+        {
+            for start in [0u32, crc32_ref(0, b"IDAT")] {
+                let mut fold = Fold::new(!start);
+                let mut left = vectors;
+                let mut size = piece;
+                while !left.is_empty() {
+                    let n = size.min(left.len());
+                    fold.add(&left[..n]);
+                    left = &left[n..];
+                    // Uneven pieces: alternate the size with a smaller one.
+                    size = if size == piece { piece / 3 + 1 } else { piece };
+                }
+                assert_eq!(fold.fed(), vectors.len());
+                assert_eq!(
+                    !crc_finish(&fold, rest),
+                    crc32_ref(start, &d),
+                    "piece {piece} ({k}), start {start:x}"
+                );
+            }
+        }
+        // Exactly the fold's history, and one more.
+        for n in [FOLD_SPAN, FOLD_SPAN + 1] {
+            let mut fold = Fold::new(!0);
+            fold.add(&vectors[..n]);
+            assert_eq!(!crc_finish(&fold, &[]), crc32_ref(0, &d[..n * 16]), "{n}");
         }
     }
 
