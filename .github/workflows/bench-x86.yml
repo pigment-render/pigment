@@ -10,6 +10,14 @@ on:
         description: "Also run the full public benchmark (bench/run.mjs, slow)"
         type: boolean
         default: false
+      base:
+        description: "Optional base ref (branch, tag or full SHA): build it too and run base and head interleaved on the same machine (paired A/B)"
+        type: string
+        default: ""
+      rounds:
+        description: "Paired A/B rounds (each runs perf.mjs once per side)"
+        type: string
+        default: "5"
   push:
     branches: ["bench/x86"]
 
@@ -67,6 +75,55 @@ jobs:
           (cd bench && node --import tsx perf.mjs) | tee perf.txt
           { echo '## bench/perf.mjs'; echo '```'; cat perf.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
+      # Paired A/B: shared runners come from mixed CPU pools (EPYC 7763, 9V45, ...), so runs on
+      # different jobs are not comparable. With `base` set, both sides build and run here,
+      # interleaved, and the summary gives per-stage medians for each side.
+      - uses: actions/checkout@v4
+        if: ${{ inputs.base != '' }}
+        with:
+          ref: ${{ inputs.base }}
+          path: base
+      - name: Build base
+        if: ${{ inputs.base != '' }}
+        run: |
+          cp -r "$GITHUB_WORKSPACE/../Seedwall" "$GITHUB_WORKSPACE/Seedwall"
+          cd base
+          npm ci --prefix packages/render
+          npm ci --prefix bench
+          bash scripts/build-wasm.sh
+          bash scripts/build-wasm.sh --profile
+          npm run build --prefix packages/render
+      - name: Paired A/B (head vs base, interleaved)
+        if: ${{ inputs.base != '' }}
+        run: |
+          set -o pipefail
+          mkdir -p ab
+          for i in $(seq 1 "${{ inputs.rounds }}"); do
+            (cd bench && node --import tsx perf.mjs) > "ab/head-$i.txt"
+            (cd base/bench && node --import tsx perf.mjs) > "ab/base-$i.txt"
+          done
+          python3 - <<'PY' | tee ab.txt
+          import glob, re, statistics as st
+          def read(side):
+              runs = {}
+              for f in sorted(glob.glob(f"ab/{side}-*.txt")):
+                  for line in open(f):
+                      m = re.match(r"\s+([a-z0-9]+)\s+([0-9.]+)\s*$", line)
+                      if m: runs.setdefault(m[1], []).append(float(m[2]))
+                      m = re.search(r"renderPng alone ([0-9.]+) ms", line)
+                      if m: runs.setdefault("renderPng", []).append(float(m[1]))
+                      m = re.search(r"Fast \(not gated\): total ([0-9.]+) ms", line)
+                      if m: runs.setdefault("fast total", []).append(float(m[1]))
+              return runs
+          h, b = read("head"), read("base")
+          print(f"{'stage':<12}{'base':>9}{'head':>9}{'delta':>9}   (medians of each side)")
+          for k in b:
+              if k in h:
+                  mb, mh = st.median(b[k]), st.median(h[k])
+                  print(f"{k:<12}{mb:>9.2f}{mh:>9.2f}{mh-mb:>+9.2f}")
+          PY
+          { echo '## Paired A/B (medians)'; echo '```'; cat ab.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Full public benchmark
         if: ${{ inputs.full }}
         run: |
@@ -81,5 +138,7 @@ jobs:
           path: |
             perf.txt
             run.txt
+            ab.txt
+            ab/
             bench/out/results.json
           if-no-files-found: ignore
