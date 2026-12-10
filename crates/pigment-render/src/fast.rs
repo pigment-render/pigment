@@ -245,12 +245,15 @@ impl Phases {
             }
             // Four outputs at a time: tap `k` reads cells `i[k] + (m - m0) adv` on, four at a
             // time, and the outputs are `pd` apart from `p + a pd`.
-            let mut dst = out[r.p + a * pd..].iter_mut().step_by(pd);
+            let mut at = r.p + a * pd;
             let mut store = |v: F4| {
-                // The lanes first: `zip` stops on them without taking a fifth output.
-                for (v, o) in v.to_array().into_iter().zip(&mut dst) {
-                    *o = v;
-                }
+                let v = v.to_array();
+                let o = &mut out[at..=at + 3 * pd];
+                o[0] = v[0];
+                o[pd] = v[1];
+                o[2 * pd] = v[2];
+                o[3 * pd] = v[3];
+                at += 4 * pd;
             };
             let sum = |c: [F4; 4]| {
                 c[0].mul(r.w[0])
