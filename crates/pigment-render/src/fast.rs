@@ -1739,10 +1739,7 @@ fn merge_onto(
 /// above 0.
 #[inline(never)]
 fn reach(alpha: &[f32], tx: &[Tap]) -> (usize, usize) {
-    match (
-        alpha.iter().position(|&v| v > 0.0),
-        alpha.iter().rposition(|&v| v > 0.0),
-    ) {
+    match alpha_ends(alpha) {
         (Some(c0), Some(c1)) => {
             let s0 = tx.partition_point(|t| (t.i[3] as usize) < c0);
             let s1 = tx.partition_point(|t| (t.i[0] as usize) <= c1);
@@ -1750,6 +1747,42 @@ fn reach(alpha: &[f32], tx: &[Tap]) -> (usize, usize) {
         }
         _ => (0, 0),
     }
+}
+
+/// The first and the last of `alpha`'s cells above 0 (`position` and `rposition` of `v > 0`),
+/// four cells at a time: a row is mostly cleared cells either side of a layer's content.
+fn alpha_ends(alpha: &[f32]) -> (Option<usize>, Option<usize>) {
+    let zero = F4::splat(0.0);
+    let (quads, rest) = alpha.as_chunks::<4>();
+    let n4 = quads.len() * 4;
+    // Lanes above 0 of four cells (bit `i` for cell `i`).
+    let above = |q: &[f32; 4]| zero.lt(F4::load(q));
+    let first = quads
+        .iter()
+        .enumerate()
+        .find_map(|(j, q)| match above(q) {
+            0 => None,
+            m => Some(j * 4 + m.trailing_zeros() as usize),
+        })
+        .or_else(|| rest.iter().position(|&v| v > 0.0).map(|i| n4 + i));
+    let Some(first) = first else {
+        return (None, None);
+    };
+    let last = rest
+        .iter()
+        .rposition(|&v| v > 0.0)
+        .map(|i| n4 + i)
+        .or_else(|| {
+            quads
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(j, q)| match above(q) {
+                    0 => None,
+                    m => Some(j * 4 + 31 - m.leading_zeros() as usize),
+                })
+        });
+    (Some(first), last)
 }
 
 /// Row `r` upsampled along x (taps `tx`) into `u` over `s0..s1`: a copy for identity taps on
@@ -1848,13 +1881,15 @@ impl XRows {
         let (g0, g1) = (s0 / 4, s1.div_ceil(4));
         let w = t.w.map(F4::splat);
         for (pi, u) in up.iter_mut().enumerate() {
-            let r = ks.map(|k| &self.planes[k][pi].as_chunks::<4>().0[g0..g1]);
-            for (i, o) in u.as_chunks_mut::<4>().0[g0..g1].iter_mut().enumerate() {
-                *o = F4::load(&r[0][i])
+            let [r0, r1, r2, r3] = ks.map(|k| &self.planes[k][pi].as_chunks::<4>().0[g0..g1]);
+            let out = &mut u.as_chunks_mut::<4>().0[g0..g1];
+            // Zipped, so the loop indexes nothing (one bounds check per access in wasm).
+            for ((((o, a), b), c), d) in out.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3) {
+                *o = F4::load(a)
                     .mul(w[0])
-                    .add(F4::load(&r[1][i]).mul(w[1]))
-                    .add(F4::load(&r[2][i]).mul(w[2]))
-                    .add(F4::load(&r[3][i]).mul(w[3]))
+                    .add(F4::load(b).mul(w[1]))
+                    .add(F4::load(c).mul(w[2]))
+                    .add(F4::load(d).mul(w[3]))
                     .to_array();
             }
         }
@@ -4306,6 +4341,38 @@ mod tests {
                     "case {case}, pixel {x} of {nx}"
                 );
             }
+        }
+    }
+
+    /// `alpha_ends` (four cells at a time) finds the first and last cells above 0 as
+    /// `position` and `rposition` do: rows of every length up to 13 with every pattern of cells
+    /// at 0, -0, NaN, a subnormal, below 0 and above 0, and long rows with one cell set.
+    #[test]
+    fn alpha_ends_match_position() {
+        let vals = [0.0f32, -0.0, f32::NAN, f32::from_bits(1), -0.5, 0.25];
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+        for n in 0..=13usize {
+            for k in 0..200usize {
+                rows.push(
+                    (0..n)
+                        .map(|i| vals[(k * 7 + i * i * 3 + k / 5 * i) % 6])
+                        .collect(),
+                );
+            }
+        }
+        for n in [64usize, 65, 99] {
+            for at in 0..n {
+                let mut r = vec![0f32; n];
+                r[at] = 0.5;
+                rows.push(r);
+            }
+        }
+        for r in &rows {
+            let want = (
+                r.iter().position(|&v| v > 0.0),
+                r.iter().rposition(|&v| v > 0.0),
+            );
+            assert_eq!(alpha_ends(r), want, "{r:?}");
         }
     }
 
