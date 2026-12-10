@@ -17,6 +17,7 @@ mod draw;
 mod effects;
 pub mod encode;
 mod fast;
+mod geom;
 mod gradient;
 mod hairline;
 mod layer;

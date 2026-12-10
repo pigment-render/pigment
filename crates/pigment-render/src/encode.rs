@@ -17,9 +17,9 @@
 
 use crate::cmd::MAX_SIZE;
 use crate::deflate;
+use crate::geom;
 use crate::profile::{self, Stage};
 use crate::simd::checksum::{self, FOLD_SPAN};
-use tiny_skia::PremultipliedColorU8;
 
 /// Why a buffer could not be encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,10 +290,7 @@ fn straight(p: &[u8; 4]) -> [u8; 4] {
         return *p;
     }
     // Channels above alpha are not valid premultiplied colour; clamp them to alpha first.
-    let c = PremultipliedColorU8::from_rgba(p[0].min(a), p[1].min(a), p[2].min(a), a)
-        .expect("channels clamped to alpha")
-        .demultiply();
-    [c.red(), c.green(), c.blue(), a]
+    geom::demultiply([p[0].min(a), p[1].min(a), p[2].min(a), a])
 }
 
 /// One row of premultiplied RGBA as PNG pixels: RGB, or straight RGBA with `alpha`.

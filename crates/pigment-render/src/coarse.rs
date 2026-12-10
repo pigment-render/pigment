@@ -60,7 +60,7 @@
 
 use std::cell::Cell;
 
-use tiny_skia as ts;
+use crate::geom;
 
 use crate::cmd::{ColorSpace, GroupOpts, Op, Paint, Region, Shape, Spread, decode};
 use crate::draw;
@@ -198,7 +198,7 @@ pub fn describe_for(cmds: &[u8], quality: Quality) -> Result<Option<Plan>, Error
         scene.height,
         (-scene.view_x, -scene.view_y),
     );
-    let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
+    let user = geom::Transform::from_translate(-scene.view_x, -scene.view_y);
     if ctx.quality != Draw::Fast {
         return Ok(None);
     }
@@ -206,14 +206,14 @@ pub fn describe_for(cmds: &[u8], quality: Quality) -> Result<Option<Plan>, Error
 }
 
 /// See the module docs.
-pub(crate) fn plan(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Option<Plan> {
+pub(crate) fn plan(ops: &[Op], user: geom::Transform, ctx: &Ctx) -> Option<Plan> {
     planned(ops, user, ctx).map(|(p, _)| p)
 }
 
 /// [`plan`], with the suffix's band leaves when it is drawn per band.
 fn planned<'a>(
     ops: &'a [Op],
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
 ) -> Option<(Plan, Option<Vec<Leaf<'a>>>)> {
     let prefix = ops.iter().take_while(|op| smooth(op, user, ctx)).count();
@@ -256,7 +256,7 @@ pub(crate) fn frame(
     check(&scene.ops, &ctx)?;
     drop(decode_span);
     let size = (scene.width, scene.height);
-    let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
+    let user = geom::Transform::from_translate(-scene.view_x, -scene.view_y);
     let m = mode();
     let setup = profile::span(Stage::Setup);
     let plan = (ctx.quality == Draw::Fast && m != Mode::Off)
@@ -323,7 +323,7 @@ impl Cells {
 fn prefix(
     ops: &[Op],
     cells: &Cells,
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<Option<Vec<[f32; 4]>>, Error> {
@@ -352,12 +352,12 @@ fn prefix(
 fn whole(
     mut up: Upsampler,
     rest: &[Op],
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<Vec<u8>, Error> {
     let (w, h) = (ctx.width as usize, ctx.height as usize);
-    let mut pixmap = ts::Pixmap::new(ctx.width, ctx.height).ok_or(Error::Size)?;
+    let mut pixmap = geom::Pixmap::new(ctx.width, ctx.height).ok_or(Error::Size)?;
     {
         let _p = profile::span(Stage::Upsample);
         for (y, row) in pixmap
@@ -385,19 +385,19 @@ fn whole(
 enum Leaf<'a> {
     Draw {
         op: &'a Op,
-        user: ts::Transform,
+        user: geom::Transform,
         rows: (i64, i64),
     },
     Grain {
         opts: &'a crate::cmd::GrainOpts,
-        user: ts::Transform,
+        user: geom::Transform,
     },
 }
 
 /// The suffix as band leaves in paint order, or `None` when an op in it cannot be drawn per band
 /// (see the module docs).
-fn leaves<'a>(ops: &'a [Op], user: ts::Transform, ctx: &Ctx) -> Option<Vec<Leaf<'a>>> {
-    fn walk<'a>(ops: &'a [Op], user: ts::Transform, h: i64, out: &mut Vec<Leaf<'a>>) -> bool {
+fn leaves<'a>(ops: &'a [Op], user: geom::Transform, ctx: &Ctx) -> Option<Vec<Leaf<'a>>> {
+    fn walk<'a>(ops: &'a [Op], user: geom::Transform, h: i64, out: &mut Vec<Leaf<'a>>) -> bool {
         for op in ops {
             match op {
                 Op::Fill { shape, opts, .. } | Op::Stroke { shape, opts, .. } => {
@@ -469,14 +469,14 @@ fn leaf_bounds(
     shape: &Shape,
     style: Option<&crate::cmd::StrokeStyle>,
     opts: &crate::cmd::DrawOpts,
-    user: ts::Transform,
-) -> Option<ts::Rect> {
+    user: geom::Transform,
+) -> Option<geom::Rect> {
     let r = match *shape {
         Shape::Ellipse { cx, cy, rx, ry } if style.is_none() => {
             if rx <= 0.0 || ry <= 0.0 {
                 return None;
             }
-            ts::Rect::from_ltrb(cx - rx, cy - ry, cx + rx, cy + ry)?
+            geom::Rect::from_ltrb(cx - rx, cy - ry, cx + rx, cy + ry)?
         }
         _ => return draw::bounds(shape, style, opts, user),
     };
@@ -535,7 +535,7 @@ fn bands(
                 up.row(y, &mut data[at..at + stride]);
             }
         }
-        let pm = ts::PixmapMut::from_bytes(data, ctx.width, rows as u32).ok_or(Error::Size)?;
+        let pm = geom::PixmapMut::from_bytes(data, ctx.width, rows as u32).ok_or(Error::Size)?;
         let mut t = Target {
             pm,
             ox: 0,
@@ -844,7 +844,7 @@ fn extent(tgt: &Target) -> Bounds {
 pub(crate) fn grow_fill(
     shape: &Shape,
     opts_transform: Option<&crate::cmd::Matrix>,
-    user: ts::Transform,
+    user: geom::Transform,
     tgt: &Target,
     ctx: &Ctx,
 ) -> Option<Shape> {
@@ -861,7 +861,7 @@ pub(crate) fn grow_fill(
     let (x1, y1) = (d.right().max(e.x1 as f32), d.bottom().max(e.y1 as f32));
     // Back to the shape's space (an axis-aligned transform).
     let inv = t.invert()?;
-    let mut p = [ts::Point::from_xy(x0, y0), ts::Point::from_xy(x1, y1)];
+    let mut p = [geom::Point::from_xy(x0, y0), geom::Point::from_xy(x1, y1)];
     inv.map_points(&mut p);
     let (ux0, ux1) = (p[0].x.min(p[1].x), p[0].x.max(p[1].x));
     let (uy0, uy1) = (p[0].y.min(p[1].y), p[0].y.max(p[1].y));
@@ -876,14 +876,14 @@ pub(crate) fn grow_fill(
 
 /// The device rect of `shape` under `t` when it is a square-cornered rect, `t` keeps it
 /// axis-aligned, and it covers the canvas.
-fn covering_rect(shape: &Shape, t: ts::Transform, ctx: &Ctx) -> Option<ts::Rect> {
+fn covering_rect(shape: &Shape, t: geom::Transform, ctx: &Ctx) -> Option<geom::Rect> {
     let Shape::Rect { x, y, w, h, rx } = *shape else {
         return None;
     };
     if rx != 0.0 || t.kx != 0.0 || t.ky != 0.0 || w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let d = ts::Rect::from_xywh(x, y, w, h)?.transform(t)?;
+    let d = geom::Rect::from_xywh(x, y, w, h)?.transform(t)?;
     let covers = d.left() <= 0.0
         && d.top() <= 0.0
         && d.right() >= ctx.width as f32
@@ -892,7 +892,7 @@ fn covering_rect(shape: &Shape, t: ts::Transform, ctx: &Ctx) -> Option<ts::Rect>
 }
 
 /// Whether `op` can be composited on the cell grid within the bar (see the module docs).
-pub(crate) fn smooth(op: &Op, user: ts::Transform, ctx: &Ctx) -> bool {
+pub(crate) fn smooth(op: &Op, user: geom::Transform, ctx: &Ctx) -> bool {
     match op {
         Op::Fill { shape, paint, opts } => {
             let t = match &opts.transform {
@@ -995,7 +995,7 @@ fn noise_on_cells(ctx: &Ctx) -> bool {
 /// strips (`fast::STRIP_MAX_SIGMA`), or, per side, the content stops a grid cell short of the
 /// region's edge or the edge is three sigma past the canvas. (The blur's own falloff at the edge
 /// is on Fast's grid already.) A strip that is made anyway sends the frame back to today's.
-fn group_uncut(opts: &GroupOpts, children: &[Op], user: ts::Transform, ctx: &Ctx) -> bool {
+fn group_uncut(opts: &GroupOpts, children: &[Op], user: geom::Transform, ctx: &Ctx) -> bool {
     match opts.region {
         None => true,
         Some(_) if opts.blur >= fast::STRIP_MAX_SIGMA => true,
@@ -1029,7 +1029,7 @@ fn group_uncut(opts: &GroupOpts, children: &[Op], user: ts::Transform, ctx: &Ctx
 /// A region edge just past the canvas edge is none of these: a crop of a scene whose region cuts
 /// content inside the full canvas would put the gas on the grid while the full scene keeps it at
 /// full resolution, and the two would not line up (the crop test measured 2 levels).
-fn region_holds(r: Region, content: &[Op], blur: f32, user: ts::Transform, ctx: &Ctx) -> bool {
+fn region_holds(r: Region, content: &[Op], blur: f32, user: geom::Transform, ctx: &Ctx) -> bool {
     let Some(b) = region_bounds(r, user) else {
         return true; // draws nothing
     };
@@ -1053,8 +1053,8 @@ fn region_holds(r: Region, content: &[Op], blur: f32, user: ts::Transform, ctx: 
 /// Like `render::content_bounds`, but an ellipse fill is bounded by the circle of its largest
 /// radius around its transformed centre (control points overshoot a rotated ellipse by about
 /// 14%, which wrongly cut nebula gas regions in round 2).
-fn tight_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Option<ts::Rect> {
-    let mut acc: Option<ts::Rect> = None;
+fn tight_bounds(ops: &[Op], user: geom::Transform, ctx: &Ctx) -> Option<geom::Rect> {
+    let mut acc: Option<geom::Rect> = None;
     for op in ops {
         let r = match op {
             Op::Fill {
@@ -1066,10 +1066,10 @@ fn tight_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Option<ts::Rect> 
                     Some(m) => user.pre_concat(draw::transform(m)),
                     None => user,
                 };
-                let mut p = [ts::Point::from_xy(*cx, *cy)];
+                let mut p = [geom::Point::from_xy(*cx, *cy)];
                 t.map_points(&mut p);
                 let r = rx.abs().max(ry.abs()) * stretch(t).1;
-                ts::Rect::from_ltrb(p[0].x - r, p[0].y - r, p[0].x + r, p[0].y + r)
+                geom::Rect::from_ltrb(p[0].x - r, p[0].y - r, p[0].x + r, p[0].y + r)
             }
             other => content_bounds(std::slice::from_ref(other), user, ctx),
         };
@@ -1084,7 +1084,7 @@ fn tight_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Option<ts::Rect> 
 }
 
 /// The smallest and largest stretch (singular values) of `t`'s linear part.
-fn stretch(t: ts::Transform) -> (f32, f32) {
+fn stretch(t: geom::Transform) -> (f32, f32) {
     let (a, b, c, d) = (t.sx, t.ky, t.kx, t.sy);
     let ss = a * a + b * b + c * c + d * d;
     let det = (a * d - b * c).abs();
@@ -1099,7 +1099,7 @@ fn stretch(t: ts::Transform) -> (f32, f32) {
 /// pad spread, a radial gradient centred on its focus, and at every stop (and at a radial
 /// gradient's centre, where the slope turns around) a change of slope of at most
 /// `8 GRADIENT_LEVELS / STEP` levels per device pixel.
-fn gentle(paint: &Paint, t: ts::Transform, opacity: f32) -> bool {
+fn gentle(paint: &Paint, t: geom::Transform, opacity: f32) -> bool {
     match paint {
         Paint::Solid(_) => true,
         _ => kink(paint, t, opacity, 0..4)
@@ -1115,7 +1115,7 @@ fn gentle(paint: &Paint, t: ts::Transform, opacity: f32) -> bool {
 /// transform. `Some(0.0)` for pad with no stops (nothing drawn).
 pub(crate) fn kink(
     paint: &Paint,
-    t: ts::Transform,
+    t: geom::Transform,
     opacity: f32,
     channels: std::ops::Range<usize>,
 ) -> Option<f32> {
@@ -1236,13 +1236,13 @@ pub(crate) fn fades_inside(shape: &Shape, paint: &Paint) -> bool {
             Some(i) => i,
             None => return false,
         },
-        None => ts::Transform::identity(),
+        None => geom::Transform::identity(),
     };
     let reach = draw::unit(last.offset) * r;
     const N: usize = 64;
     (0..N).all(|i| {
         let a = i as f32 / N as f32 * std::f32::consts::TAU;
-        let mut p = [ts::Point::from_xy(cx + rx * a.cos(), cy + ry * a.sin())];
+        let mut p = [geom::Point::from_xy(cx + rx * a.cos(), cy + ry * a.sin())];
         to_grad.map_points(&mut p);
         (p[0].x - gx).hypot(p[0].y - gy) >= reach * (1.0 - 1e-3)
     })

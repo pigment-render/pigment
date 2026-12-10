@@ -42,7 +42,7 @@
 
 use std::fmt;
 
-use tiny_skia as ts;
+use crate::geom;
 
 use crate::cmd::{
     DecodeError, DrawOpts, GroupOpts, MAX_NOISE_DEPTH, MAX_OCTAVES, Op, Paint, Region, Shape,
@@ -238,12 +238,12 @@ impl Sink for PngSink {
 /// frame does not apply). Returns the canvas's pixels.
 pub(crate) fn draw_full(
     ops: &[Op],
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<Vec<u8>, Error> {
     let setup_span = profile::span(Stage::Setup);
-    let mut pixmap = ts::Pixmap::new(ctx.width, ctx.height).ok_or(Error::Size)?;
+    let mut pixmap = geom::Pixmap::new(ctx.width, ctx.height).ok_or(Error::Size)?;
     drop(setup_span);
     let mut target = Target {
         pm: pixmap.as_mut(),
@@ -304,7 +304,7 @@ impl<'a, 'e> Ctx<'a, 'e> {
 /// `scale` x `scale` device pixels from device (`ox + i scale`, `oy + j scale`), and holds the
 /// value at the cell's centre.
 pub(crate) struct Target<'p> {
-    pub(crate) pm: ts::PixmapMut<'p>,
+    pub(crate) pm: geom::PixmapMut<'p>,
     pub(crate) ox: i32,
     pub(crate) oy: i32,
     pub(crate) scale: u32,
@@ -388,7 +388,7 @@ impl Target<'_> {
     }
 
     /// `user` (user space to device) followed by the move into this pixmap.
-    pub(crate) fn local(&self, user: ts::Transform) -> ts::Transform {
+    pub(crate) fn local(&self, user: geom::Transform) -> geom::Transform {
         let t = user.post_translate(-self.ox as f32, -self.oy as f32);
         if self.scale == 1 {
             t
@@ -414,7 +414,7 @@ impl Target<'_> {
     }
 
     /// A transparent layer over `b` (whole cells of this target's grid) on the same grid.
-    pub(crate) fn layer(&self, b: Bounds, pool: &mut Pool) -> Result<ts::Pixmap, Error> {
+    pub(crate) fn layer(&self, b: Bounds, pool: &mut Pool) -> Result<geom::Pixmap, Error> {
         let s = self.scale;
         pool.pixmap(b.width() / s, b.height() / s)
     }
@@ -467,7 +467,7 @@ fn px(v: f32) -> i64 {
 pub(crate) fn draw_ops(
     ops: &[Op],
     tgt: &mut Target,
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<(), Error> {
@@ -540,7 +540,7 @@ fn group(
     mask: Option<&[Op]>,
     children: &[Op],
     tgt: &mut Target,
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<(), Error> {
@@ -615,7 +615,7 @@ fn group(
 }
 
 /// The transform for a group's children.
-pub(crate) fn child_transform(opts: &GroupOpts, user: ts::Transform) -> ts::Transform {
+pub(crate) fn child_transform(opts: &GroupOpts, user: geom::Transform) -> geom::Transform {
     match &opts.transform {
         Some(m) => user.pre_concat(draw::transform(m)),
         None => user,
@@ -626,7 +626,7 @@ pub(crate) fn child_transform(opts: &GroupOpts, user: ts::Transform) -> ts::Tran
 pub(crate) fn layer_bounds(
     opts: &GroupOpts,
     children: &[Op],
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
 ) -> Option<Bounds> {
     let effects = layer::has_effects(opts);
@@ -705,11 +705,11 @@ fn fit_budget(b: Bounds, opts: &GroupOpts, masked: bool, ctx: &Ctx, pool: &Pool)
 
 /// The pixel box of a region under `user`: resvg's rounding of a filter region (floor the
 /// origin, ceil the size). `None` when the region has no area.
-pub(crate) fn region_bounds(r: Region, user: ts::Transform) -> Option<Bounds> {
+pub(crate) fn region_bounds(r: Region, user: geom::Transform) -> Option<Bounds> {
     if r.w <= 0.0 || r.h <= 0.0 {
         return None;
     }
-    let d = ts::Rect::from_xywh(r.x, r.y, r.w, r.h)?.transform(user)?;
+    let d = geom::Rect::from_xywh(r.x, r.y, r.w, r.h)?.transform(user)?;
     let (x0, y0) = (px(d.x().floor()), px(d.y().floor()));
     Some(Bounds {
         x0,
@@ -721,8 +721,8 @@ pub(crate) fn region_bounds(r: Region, user: ts::Transform) -> Option<Bounds> {
 
 /// A device box holding everything `ops` can draw (conservative), or `None` when they draw
 /// nothing.
-pub(crate) fn content_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Option<ts::Rect> {
-    let mut acc: Option<ts::Rect> = None;
+pub(crate) fn content_bounds(ops: &[Op], user: geom::Transform, ctx: &Ctx) -> Option<geom::Rect> {
+    let mut acc: Option<geom::Rect> = None;
     for op in ops {
         let r = match op {
             Op::Fill { shape, opts, .. } => draw::bounds(shape, None, opts, user),
@@ -734,18 +734,18 @@ pub(crate) fn content_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Opti
                     None
                 } else {
                     layer_bounds(opts, children, user, ctx).and_then(|b| {
-                        ts::Rect::from_ltrb(b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32)
+                        geom::Rect::from_ltrb(b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32)
                     })
                 }
             }
             Op::External { bounds, .. } => {
-                ts::Rect::from_xywh(bounds.x, bounds.y, bounds.w, bounds.h)
+                geom::Rect::from_xywh(bounds.x, bounds.y, bounds.w, bounds.h)
             }
             Op::NoiseLayers { opts, .. } => {
                 let r = opts.region;
-                ts::Rect::from_xywh(r.x, r.y, r.w, r.h).and_then(|r| r.transform(user))
+                geom::Rect::from_xywh(r.x, r.y, r.w, r.h).and_then(|r| r.transform(user))
             }
-            Op::Grain(_) => ts::Rect::from_xywh(0.0, 0.0, ctx.width as f32, ctx.height as f32),
+            Op::Grain(_) => geom::Rect::from_xywh(0.0, 0.0, ctx.width as f32, ctx.height as f32),
         };
         if let Some(r) = r {
             acc = Some(match acc {
@@ -759,41 +759,15 @@ pub(crate) fn content_bounds(ops: &[Op], user: ts::Transform, ctx: &Ctx) -> Opti
 
 /// Draw `layer` (placed at `b`) onto `tgt` with `opacity`, the way resvg composites a group layer:
 /// a pattern of the layer filling its box. On a cell grid, `b` is whole cells of it. Pigment's
-/// own blend with tiny-skia's bytes ([`layer::draw_over`]); tiny-skia's pattern fill past its
-/// offset limit.
-pub(crate) fn composite(tgt: &mut Target, layer: &ts::Pixmap, b: Bounds, opacity: f32) {
+/// own blend with tiny-skia's bytes ([`layer::composite`]).
+pub(crate) fn composite(tgt: &mut Target, layer: &geom::Pixmap, b: Bounds, opacity: f32) {
     let _p = profile::span(Stage::Composite);
     let s = i64::from(tgt.scale);
     let (dx, dy) = (
         (b.x0 - i64::from(tgt.ox)) / s,
         (b.y0 - i64::from(tgt.oy)) / s,
     );
-    if layer::draw_over(&mut tgt.pm, layer.as_ref(), dx, dy, opacity) {
-        return;
-    }
-    let (dx, dy) = (dx as f32, dy as f32);
-    let Some(rect) = ts::Rect::from_xywh(dx, dy, layer.width() as f32, layer.height() as f32)
-    else {
-        return;
-    };
-    let paint = ts::Paint {
-        shader: ts::Pattern::new(
-            layer.as_ref(),
-            ts::SpreadMode::Pad,
-            ts::FilterQuality::Bilinear,
-            opacity,
-            ts::Transform::from_translate(dx, dy),
-        ),
-        anti_alias: true,
-        ..ts::Paint::default()
-    };
-    tgt.pm.fill_path(
-        &ts::PathBuilder::from_rect(rect),
-        &paint,
-        ts::FillRule::Winding,
-        ts::Transform::identity(),
-        None,
-    );
+    layer::composite(&mut tgt.pm, layer.as_ref(), dx, dy, opacity);
 }
 
 /// Composite a checked external image source-over at its bounds.
@@ -827,19 +801,10 @@ fn composite_external(
         fixed = Some(v);
     }
     let src = fixed.as_deref().unwrap_or(rgba);
-    if let Some(img) = ts::PixmapRef::from_bytes(src, w, h) {
-        // tiny-skia's `draw_pixmap` bytes, drawn by Pigment within its offset limit.
+    if let Some(img) = geom::PixmapRef::from_bytes(src, w, h) {
+        // tiny-skia's `draw_pixmap` bytes.
         let (x, y) = (bounds.x as i32 - tgt.ox, bounds.y as i32 - tgt.oy);
-        if !layer::draw_over(&mut tgt.pm, img, x.into(), y.into(), 1.0) {
-            tgt.pm.draw_pixmap(
-                x,
-                y,
-                img,
-                &ts::PixmapPaint::default(),
-                ts::Transform::identity(),
-                None,
-            );
-        }
+        layer::draw_pixmap(&mut tgt.pm, img, x, y);
     }
     if let Some(v) = fixed {
         pool.give(v);
@@ -979,7 +944,7 @@ mod tests {
         flush_reference(&mut want, &mut want_pm);
         let mut got = cells;
         let mut t = Target {
-            pm: ts::PixmapMut::from_bytes(&mut scratch, w, h).unwrap(),
+            pm: crate::geom::PixmapMut::from_bytes(&mut scratch, w, h).unwrap(),
             ox: 0,
             oy: 0,
             scale: 2,
@@ -1012,7 +977,7 @@ mod tests {
             let run = |cells: Vec<[f32; 4]>| {
                 let (mut cells, mut pm) = (cells, pm.clone());
                 let mut t = Target {
-                    pm: ts::PixmapMut::from_bytes(&mut pm, n as u32, 1).unwrap(),
+                    pm: crate::geom::PixmapMut::from_bytes(&mut pm, n as u32, 1).unwrap(),
                     ox: 0,
                     oy: 0,
                     scale: 2,

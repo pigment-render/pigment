@@ -38,7 +38,7 @@
 //!   alpha only, and its colour is taken down by what resvg's separate truncation of each colour
 //!   channel costs (`trunc_loss`).
 
-use tiny_skia as ts;
+use crate::geom;
 
 use crate::blur::{self, cols, rows};
 use crate::cmd::{
@@ -370,13 +370,13 @@ fn grid_planes(
     ops: &[Op],
     g: &Grid,
     b: Bounds,
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
     alpha_only: bool,
     linear: bool,
     max_q: usize,
-    full: &mut Option<ts::Pixmap>,
+    full: &mut Option<geom::Pixmap>,
 ) -> Result<Vec<Vec<f32>>, Error> {
     let n = g.len();
     let channels: &[usize] = if alpha_only { &[3] } else { &[0, 1, 2, 3] };
@@ -495,7 +495,7 @@ const TURBO_MASK_LEVELS: f32 = 2.0;
 /// alpha everywhere (zero outside the ellipse).
 struct Blob {
     /// Device to gradient space, less the gradient's centre: `(u, v)`, with `t = |(u, v)| / r`.
-    inv: ts::Transform,
+    inv: geom::Transform,
     /// `1 / r`.
     inv_r: f32,
     /// The alpha at `t` = 0: the first stop's, with opacity.
@@ -596,7 +596,7 @@ fn blob_end(bl: &Blob, end: f32) -> Option<f32> {
 /// transparent all along the ellipse's edge (`coarse::fades_inside`). Then the shape's alpha is
 /// a smooth function the mask can evaluate directly, at any step, instead of drawing it with
 /// tiny-skia. Fills that draw nothing are left out. `None` for any other shape.
-fn direct_shape(shape: &[Op], user: ts::Transform) -> Option<(Vec<Blob>, f32)> {
+fn direct_shape(shape: &[Op], user: geom::Transform) -> Option<(Vec<Blob>, f32)> {
     use crate::cmd::{Shape, Spread};
     let mut blobs = Vec::with_capacity(shape.len());
     let mut kink = 0.0f32;
@@ -631,9 +631,9 @@ fn direct_shape(shape: &[Op], user: ts::Transform) -> Option<(Vec<Blob>, f32)> {
         }
         let pt = transform
             .as_ref()
-            .map_or(ts::Transform::identity(), draw::transform);
+            .map_or(geom::Transform::identity(), draw::transform);
         // The gradient's centre inside the ellipse: then where the gradient shows lies inside it.
-        let mut c = [ts::Point::from_xy(*gx, *gy)];
+        let mut c = [geom::Point::from_xy(*gx, *gy)];
         pt.map_points(&mut c);
         let (dx, dy) = ((c[0].x - cx) / rx, (c[0].y - cy) / ry);
         if dx * dx + dy * dy >= 1.0 {
@@ -658,10 +658,10 @@ fn direct_shape(shape: &[Op], user: ts::Transform) -> Option<(Vec<Blob>, f32)> {
         }
         let last = prev.0;
         let mut corners = [
-            ts::Point::from_xy(cx - rx, cy - ry),
-            ts::Point::from_xy(cx + rx, cy - ry),
-            ts::Point::from_xy(cx - rx, cy + ry),
-            ts::Point::from_xy(cx + rx, cy + ry),
+            geom::Point::from_xy(cx - rx, cy - ry),
+            geom::Point::from_xy(cx + rx, cy - ry),
+            geom::Point::from_xy(cx - rx, cy + ry),
+            geom::Point::from_xy(cx + rx, cy + ry),
         ];
         t.map_points(&mut corners);
         let xs = corners.map(|p| p.x);
@@ -1173,10 +1173,10 @@ pub(crate) fn group_layer(
     b: Bounds,
     direct: Option<f32>,
     tgt: &mut Target,
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
-) -> Result<Option<ts::Pixmap>, Error> {
+) -> Result<Option<geom::Pixmap>, Error> {
     let _p = profile::span(Stage::Group);
     let s = if ctx.turbo && opts.blur >= TURBO_WIDE_SIGMA {
         (0.75 * opts.blur).round().min(TURBO_MAX_STEP as f32) as usize
@@ -1348,13 +1348,13 @@ const CUT_ALPHA: f32 = 1.0 / 255.0;
 /// children drawn over `ext`, the effects applied there, the strip copied out.
 #[allow(clippy::too_many_arguments)]
 fn exact_strip(
-    pm: &mut ts::Pixmap,
+    pm: &mut geom::Pixmap,
     b: Bounds,
     strip: Bounds,
     ext: Bounds,
     opts: &GroupOpts,
     children: &[Op],
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<(), Error> {
@@ -2086,7 +2086,7 @@ fn noise_planes(
     gain: f32,
     alpha: &[f32],
     b: Bounds,
-    user: ts::Transform,
+    user: geom::Transform,
 ) -> Result<Vec<Vec<Vec<f32>>>, Error> {
     let (sx, sy) = user.get_scale();
     let (sx, sy) = (f64::from(sx), f64::from(sy));
@@ -2390,7 +2390,7 @@ fn flat_matrix(m: &[f32; 20]) -> bool {
 /// started per sample along x, averaged over the octaves (`f s / scale (2^octaves - 1) /
 /// octaves`), stay at most [`POLY_RUNS`]. The finer lattices (cells about a sample wide, as for a
 /// grain tile at base frequency near 1) keep the per-sample kernel.
-fn poly_rows(src: &NoiseSource, s: usize, user: ts::Transform) -> bool {
+fn poly_rows(src: &NoiseSource, s: usize, user: geom::Transform) -> bool {
     if src.octaves == 0 {
         return false;
     }
@@ -2557,7 +2557,7 @@ fn turbo_holds_edges(turbo: bool, s: usize, sigma: f32) -> bool {
 /// 46.9 dB at step 3; the nebula's makes 0.05). Coarser still (step 4 for 2) read 12 levels off
 /// at the nebula's canvas edge, where the blur's falloff is extrapolated from the cells, against
 /// 9 at Fast's step.
-fn turbo_step(s: usize, src: &NoiseSource, user: ts::Transform) -> usize {
+fn turbo_step(s: usize, src: &NoiseSource, user: geom::Transform) -> usize {
     let t = s + s / 2;
     let (sx, sy) = user.get_scale();
     let f = (src.base_frequency[0] / sx)
@@ -2601,7 +2601,7 @@ pub(crate) fn noise_layers(
     b: Bounds,
     opacity: f32,
     tgt: &mut Target,
-    user: ts::Transform,
+    user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<(), Error> {
@@ -2843,6 +2843,8 @@ pub(crate) fn noise_layers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::oracle::{Own, Ts};
+    use tiny_skia as ts;
 
     /// The nebula's gas: its shape ops, layer box and transform at `w` x `h`.
     fn gas_shape(w: u32, h: u32) -> (Vec<Op>, Bounds, ts::Transform) {
@@ -2850,7 +2852,7 @@ mod tests {
         let user = ts::Transform::from_translate(-scene.view_x, -scene.view_y);
         for op in scene.ops {
             if let Op::NoiseLayers { opts, shape } = op {
-                let b = crate::render::region_bounds(opts.region, user).unwrap();
+                let b = crate::render::region_bounds(opts.region, user.own()).unwrap();
                 return (shape, b, user);
             }
         }
@@ -2866,7 +2868,7 @@ mod tests {
         for (w, h, shift) in [(1920, 1080, 0.0), (1179, 2556, 0.0), (1920, 1080, 0.37)] {
             let (shape, b, user) = gas_shape(w, h);
             let user = user.post_translate(shift, shift * 0.5);
-            let (blobs, _) = direct_shape(&shape, user).expect("blobs");
+            let (blobs, _) = direct_shape(&shape, user.own()).expect("blobs");
             assert_eq!(blobs.len(), shape.len());
             let ctx = Ctx::new(crate::render::Quality::Fast, &[], w, h, (0.0, 0.0));
             let mut pool = Pool::default();
@@ -2874,7 +2876,16 @@ mod tests {
                 let g = Grid::covering(b, step, (0.0, 0.0));
                 let mut full = None;
                 let drawn = grid_planes(
-                    &shape, &g, b, user, &ctx, &mut pool, true, false, q, &mut full,
+                    &shape,
+                    &g,
+                    b,
+                    user.own(),
+                    &ctx,
+                    &mut pool,
+                    true,
+                    false,
+                    q,
+                    &mut full,
                 )
                 .unwrap()
                 .pop()
@@ -2924,9 +2935,9 @@ mod tests {
             f(&mut p);
             with_paint(p)
         };
-        assert!(direct_shape(&shape, user).is_some());
+        assert!(direct_shape(&shape, user.own()).is_some());
         // A solid fill has a hard edge.
-        assert!(direct_shape(&with_paint(Paint::Solid([1.0; 4])), user).is_none());
+        assert!(direct_shape(&with_paint(Paint::Solid([1.0; 4])), user.own()).is_none());
         // The last stop opaque: the ellipse's edge shows.
         let mut opaque = stops.clone();
         opaque.last_mut().unwrap().color[3] = 1.0;
@@ -2935,7 +2946,7 @@ mod tests {
                 &radial(&|p| if let Paint::Radial { stops, .. } = p {
                     *stops = opaque.clone()
                 }),
-                user
+                user.own()
             )
             .is_none()
         );
@@ -2947,7 +2958,7 @@ mod tests {
                 &radial(&|p| if let Paint::Radial { stops, .. } = p {
                     *stops = hard.clone()
                 }),
-                user
+                user.own()
             )
             .is_none()
         );
@@ -2957,7 +2968,7 @@ mod tests {
                 &radial(&|p| if let Paint::Radial { fx, .. } = p {
                     *fx += 0.1
                 }),
-                user
+                user.own()
             )
             .is_none()
         );
@@ -2973,7 +2984,7 @@ mod tests {
             paint: paint.clone(),
             opts,
         }];
-        assert!(direct_shape(&rect, user).is_none());
+        assert!(direct_shape(&rect, user.own()).is_none());
     }
 
     /// The step rule: `8 MASK_LEVELS / kink`. The blob gradient's largest change of slope is at
@@ -2988,7 +2999,7 @@ mod tests {
         assert_eq!(mask_step(0.0), MAX_STEP);
         assert_eq!(mask_step(f32::NAN), 1);
         let (shape, _, user) = gas_shape(1920, 1080);
-        let (_, kink) = direct_shape(&shape, user).unwrap();
+        let (_, kink) = direct_shape(&shape, user.own()).unwrap();
         assert!(
             (kink - 425.0 / 134.4).abs() < 0.01,
             "nebula 1080p kink {kink}"
@@ -3099,7 +3110,7 @@ mod tests {
                     scale: 1,
                     float: None,
                 };
-                draw_ops(ops, &mut tgt, t, ctx, pool)?;
+                draw_ops(ops, &mut tgt, t.own(), ctx, pool)?;
             }
             if linear {
                 layer::convert(pm.data_mut(), &layer::tables().to_linear);
@@ -3137,11 +3148,11 @@ mod tests {
                 scale: 1,
                 float: None,
             };
-            draw_ops(ops, &mut tgt, user, ctx, pool)?;
+            draw_ops(ops, &mut tgt, user.own(), ctx, pool)?;
             if linear {
                 layer::convert(pm.data_mut(), &layer::tables().to_linear);
             }
-            *full = Some(pm);
+            *full = Some(pm.ts());
         }
         let Some(pm) = full.as_ref() else {
             return Ok(planes);
@@ -3186,7 +3197,7 @@ mod tests {
                         x1: i64::from(w),
                         y1: i64::from(h),
                     },
-                    |r| crate::render::region_bounds(r, user).unwrap(),
+                    |r| crate::render::region_bounds(r, user.own()).unwrap(),
                 );
                 return (children, b, user);
             }
@@ -3218,7 +3229,7 @@ mod tests {
         for (w, h) in [(1920, 1080), (1179, 2556), (640, 360)] {
             let (shape, b, user) = gas_shape(w, h);
             for (ui, u) in mask_users(user).into_iter().enumerate() {
-                let Some((blobs, _)) = direct_shape(&shape, u) else {
+                let Some((blobs, _)) = direct_shape(&shape, u.own()) else {
                     panic!("{w}x{h} user {ui}: blobs");
                 };
                 clipped += blobs.iter().filter(|bl| bl.end.is_some()).count();
@@ -3246,14 +3257,14 @@ mod tests {
     #[test]
     fn blob_alpha_keeps_tiny_gradients() {
         let (shape, b, user) = gas_shape(640, 360);
-        let (blobs, _) = direct_shape(&shape, user).unwrap();
+        let (blobs, _) = direct_shape(&shape, user.own()).unwrap();
         for k in [1e-21f32, 1e-22, 1e-23, 1e-25] {
             let scaled: Vec<Blob> = blobs
                 .iter()
                 .map(|bl| {
                     let i = bl.inv;
                     Blob {
-                        inv: ts::Transform::from_row(
+                        inv: crate::geom::Transform::from_row(
                             i.sx * k,
                             i.ky * k,
                             i.kx * k,
@@ -3320,7 +3331,7 @@ mod tests {
                     })
                     .collect();
                 let mut bl = Blob {
-                    inv: full.invert().unwrap(),
+                    inv: full.invert().unwrap().own(),
                     inv_r: 1.0 / r,
                     a0,
                     segs,
@@ -3350,9 +3361,9 @@ mod tests {
     #[test]
     fn blob_end_needs_a_clear_last_stop() {
         let (shape, _, user) = gas_shape(1920, 1080);
-        let (blobs, _) = direct_shape(&shape, user).unwrap();
+        let (blobs, _) = direct_shape(&shape, user.own()).unwrap();
         assert!(blobs.iter().all(|bl| bl.end == Some(1.0)));
-        let mut bl = direct_shape(&shape[..1], user).unwrap().0.remove(0);
+        let mut bl = direct_shape(&shape[..1], user.own()).unwrap().0.remove(0);
         bl.a0 += 0.01;
         assert_eq!(blob_end(&bl, 1.0), None);
         bl.a0 -= 0.01 - 0.5 / 255.0 * 0.5;
@@ -3373,7 +3384,16 @@ mod tests {
                 for (alpha_only, linear) in [(true, false), (false, false), (false, true)] {
                     let mut f1 = None;
                     let got = grid_planes(
-                        ops, &g, b, user, &ctx, &mut pool, alpha_only, linear, q, &mut f1,
+                        ops,
+                        &g,
+                        b,
+                        user.own(),
+                        &ctx,
+                        &mut pool,
+                        alpha_only,
+                        linear,
+                        q,
+                        &mut f1,
                     )
                     .unwrap();
                     let mut f2 = None;
@@ -3761,25 +3781,33 @@ mod tests {
         };
         let id = ts::Transform::identity();
         // The nebula's filaments at 1080p (step 2) and 4K (step 4), and its soft layers.
-        assert_eq!(turbo_step(2, &src(0.006173, 4), id), 3);
-        assert_eq!(turbo_step(4, &src(0.003086, 4), id), 6);
-        assert_eq!(turbo_step(6, &src(0.005051, 2), id), 6);
-        assert_eq!(turbo_step(1, &src(0.005, 1), id), 1);
+        assert_eq!(turbo_step(2, &src(0.006173, 4), id.own()), 3);
+        assert_eq!(turbo_step(4, &src(0.003086, 4), id.own()), 6);
+        assert_eq!(turbo_step(6, &src(0.005051, 2), id.own()), 6);
+        assert_eq!(turbo_step(1, &src(0.005, 1), id.own()), 1);
         // The effects tests' gas: 0.3 cycles a pixel in its finest octave.
-        assert_eq!(turbo_step(2, &src(0.037, 4), id), 2);
+        assert_eq!(turbo_step(2, &src(0.037, 4), id.own()), 2);
         // Frequencies are in user units: a scene drawn at twice the size has noise half as fast.
-        assert_eq!(turbo_step(2, &src(0.0125, 4), id), 2);
+        assert_eq!(turbo_step(2, &src(0.0125, 4), id.own()), 2);
         assert_eq!(
-            turbo_step(2, &src(0.0125, 4), ts::Transform::from_scale(2.0, 2.0)),
+            turbo_step(
+                2,
+                &src(0.0125, 4),
+                (ts::Transform::from_scale(2.0, 2.0)).own()
+            ),
             3
         );
         // Either axis; no frequency or no scale to speak of.
         let mut aniso = src(0.001, 4);
         aniso.base_frequency[1] = 0.04;
-        assert_eq!(turbo_step(2, &aniso, id), 2);
-        assert_eq!(turbo_step(2, &src(f32::NAN, 4), id), 2);
+        assert_eq!(turbo_step(2, &aniso, id.own()), 2);
+        assert_eq!(turbo_step(2, &src(f32::NAN, 4), id.own()), 2);
         assert_eq!(
-            turbo_step(2, &src(0.006, 4), ts::Transform::from_scale(0.0, 1.0)),
+            turbo_step(
+                2,
+                &src(0.006, 4),
+                (ts::Transform::from_scale(0.0, 1.0)).own()
+            ),
             2
         );
     }
@@ -3792,7 +3820,7 @@ mod tests {
     fn turbo_mask_stays_near_fast_s() {
         for (w, h) in [(1920, 1080), (3840, 2160), (1179, 2556)] {
             let (shape, b, user) = gas_shape(w, h);
-            let Some((blobs, kink)) = direct_shape(&shape, user) else {
+            let Some((blobs, kink)) = direct_shape(&shape, user.own()) else {
                 panic!("{w}x{h}: blobs");
             };
             let hs = mask_step_for(kink, TURBO_MASK_LEVELS);
@@ -4412,7 +4440,7 @@ mod tests {
             .flat_map(|o| (0..4).flat_map(move |r| o.matrix[r * 5..r * 5 + 3].iter()))
             .fold(0.0f32, |a, v| a.max(v.abs()));
         let q = NOISE_SAMPLES.min(g.s);
-        let got = noise_planes(src, &ls, g, q, gain, alpha, b, user).unwrap();
+        let got = noise_planes(src, &ls, g, q, gain, alpha, b, user.own()).unwrap();
         let want = noise_planes_reference(src, &ls, g, q, gain, alpha, b, user).unwrap();
         assert_eq!(got.len(), want.len(), "{what}");
         for (k, (gl, wl)) in got.iter().zip(&want).enumerate() {
@@ -4440,8 +4468,8 @@ mod tests {
                 let Op::NoiseLayers { opts, shape } = op else {
                     continue;
                 };
-                let b = crate::render::region_bounds(opts.region, user).unwrap();
-                let (blobs, _) = direct_shape(&shape, user).unwrap();
+                let b = crate::render::region_bounds(opts.region, user.own()).unwrap();
+                let (blobs, _) = direct_shape(&shape, user.own()).unwrap();
                 for (si, src) in opts.sources.iter().enumerate() {
                     let mut steps: Vec<usize> = opts
                         .layers
@@ -4740,7 +4768,7 @@ mod tests {
         let frac = M4::splat(if fractal { !0 } else { 0 });
         let mut sa_row = vec![0f32; gw4];
         let mut out_row = vec![0f32; gw4];
-        let poly = !src.stitch && poly_rows(src, g.s, user);
+        let poly = !src.stitch && poly_rows(src, g.s, user.own());
         let mut cache = crate::turb::RowCache::default();
         let (v255, v0, v1, half) = (
             V4::splat(255.0),

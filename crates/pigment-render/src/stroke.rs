@@ -11,7 +11,7 @@
 //! order (no fused multiply-add), so the points are equal, not just close.
 //!
 //! What differs is only around the copy: the outline is built in a plain [`Builder`] (tiny-skia's
-//! `PathBuilder` semantics, which [`Builder::finish`] replays into a `tiny_skia::Path`), MiterClip
+//! `PathBuilder` semantics, which [`Builder::finish`] replays into a `geom::Path`), MiterClip
 //! is left out (Pigment never asks for it), and a curve whose maximum curvature is a NaN (an
 //! overflow, where tiny-skia's `unwrap` panics) is offset as a line. [`outline`] also skips a
 //! stroke whose outline could not change a pixel: before stroking ([`Reach`]), or as soon as the
@@ -45,8 +45,8 @@
 //! OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 //! POSSIBILITY OF SUCH DAMAGE.
 
-use tiny_skia as ts;
-use ts::Point;
+use crate::geom;
+use geom::Point;
 
 use crate::cmd::{LineCap, LineJoin};
 
@@ -549,7 +549,7 @@ impl Conic {
         start: Point,
         stop: Point,
         cw: bool,
-        ts: ts::Transform,
+        ts: geom::Transform,
         dst: &mut [Conic; 5],
     ) -> usize {
         let x = dot(start, stop);
@@ -607,7 +607,7 @@ impl Conic {
             }
         }
         // `Transform::from_sin_cos(start.y, start.x)`.
-        let mut m = ts::Transform::from_row(start.x, start.y, -start.y, start.x, 0.0, 0.0);
+        let mut m = geom::Transform::from_row(start.x, start.y, -start.y, start.x, 0.0, 0.0);
         if !cw {
             m = m.pre_scale(1.0, -1.0);
         }
@@ -633,14 +633,14 @@ pub(crate) enum Verb {
 }
 
 /// `path`'s verbs, in `out`.
-pub(crate) fn verbs_of(path: &ts::Path, out: &mut Vec<Verb>) {
+pub(crate) fn verbs_of(path: &geom::Path, out: &mut Vec<Verb>) {
     out.clear();
     out.extend(path.segments().map(|s| match s {
-        ts::PathSegment::MoveTo(_) => Verb::Move,
-        ts::PathSegment::LineTo(_) => Verb::Line,
-        ts::PathSegment::QuadTo(..) => Verb::Quad,
-        ts::PathSegment::CubicTo(..) => Verb::Cubic,
-        ts::PathSegment::Close => Verb::Close,
+        geom::PathSegment::MoveTo(_) => Verb::Move,
+        geom::PathSegment::LineTo(_) => Verb::Line,
+        geom::PathSegment::QuadTo(..) => Verb::Quad,
+        geom::PathSegment::CubicTo(..) => Verb::Cubic,
+        geom::PathSegment::Close => Verb::Close,
     }));
 }
 
@@ -774,7 +774,7 @@ impl Builder {
 
     /// `push_circle`: tiny-skia's oval of the square around `(x, y)`, clockwise from the right.
     fn push_circle(&mut self, x: f32, y: f32, r: f32) {
-        let Some(oval) = ts::Rect::from_xywh(x - r, y - r, r + r, r + r) else {
+        let Some(oval) = geom::Rect::from_xywh(x - r, y - r, r + r, r + r) else {
             return;
         };
         let cx = oval.left() * 0.5 + oval.right() * 0.5;
@@ -844,11 +844,11 @@ impl Builder {
     /// bounds are not finite. Its verbs and points are already in tiny-skia's normal form (each
     /// drawing verb after a close follows a move, no move follows a move, no close follows a
     /// close), so replaying them through tiny-skia's builder copies them unchanged.
-    pub(crate) fn finish(&self) -> Option<ts::Path> {
+    pub(crate) fn finish(&self) -> Option<geom::Path> {
         if self.verbs.len() <= 1 {
             return None;
         }
-        let mut pb = ts::PathBuilder::with_capacity(self.verbs.len(), self.points.len());
+        let mut pb = geom::PathBuilder::with_capacity(self.verbs.len(), self.points.len());
         let mut i = 0;
         for v in &self.verbs {
             let p = &self.points;
@@ -877,7 +877,7 @@ impl Builder {
     }
 }
 
-/// A path's verbs and points: a [`Builder`]'s, or a `tiny_skia::Path`'s points with its verbs
+/// A path's verbs and points: a [`Builder`]'s, or a `geom::Path`'s points with its verbs
 /// from [`verbs_of`].
 #[derive(Copy, Clone)]
 pub(crate) struct Verbs<'a> {
@@ -1035,7 +1035,7 @@ pub(crate) struct Reach {
     pub(crate) top: f64,
 }
 
-pub(crate) fn reach(path: Verbs, style: &Style, ts: &ts::Transform, w: u32, h: u32) -> Reach {
+pub(crate) fn reach(path: Verbs, style: &Style, ts: &geom::Transform, w: u32, h: u32) -> Reach {
     let r = f64::from(style.width) * 0.5;
     let join = r * f64::from(style.miter_limit).max(1.5);
     let m = [ts.sx, ts.ky, ts.kx, ts.sy, ts.tx, ts.ty].map(f64::from);
@@ -1146,14 +1146,14 @@ pub(crate) fn reach(path: Verbs, style: &Style, ts: &ts::Transform, w: u32, h: u
 /// could not change a pixel of a `w` x `h` pixmap under `ts` (see [`Reach`] and
 /// [`Stroker::check`]).
 pub(crate) fn outline(
-    path: &ts::Path,
+    path: &geom::Path,
     dash: Option<&crate::dash::Dash>,
     style: &Style,
-    ts: ts::Transform,
+    ts: geom::Transform,
     res_scale: f32,
     w: u32,
     h: u32,
-) -> Option<ts::Path> {
+) -> Option<geom::Path> {
     // Fresh, as tiny-skia's `Path::stroke` makes its stroker.
     let (mut stroker, verbs) = (Stroker::default(), &mut Vec::new());
     verbs_of(path, verbs);
@@ -1294,27 +1294,6 @@ pub(crate) struct Style {
     pub(crate) join: LineJoin,
 }
 
-impl From<&ts::Stroke> for Style {
-    fn from(s: &ts::Stroke) -> Self {
-        Style {
-            width: s.width,
-            miter_limit: s.miter_limit,
-            cap: match s.line_cap {
-                ts::LineCap::Butt => LineCap::Butt,
-                ts::LineCap::Round => LineCap::Round,
-                ts::LineCap::Square => LineCap::Square,
-            },
-            join: match s.line_join {
-                ts::LineJoin::Miter => LineJoin::Miter,
-                // Pigment never asks for a clipped miter; `Stroker` draws it as a miter.
-                ts::LineJoin::MiterClip => LineJoin::Miter,
-                ts::LineJoin::Round => LineJoin::Round,
-                ts::LineJoin::Bevel => LineJoin::Bevel,
-            },
-        }
-    }
-}
-
 /// tiny-skia's `PathStroker`.
 pub(crate) struct Stroker {
     radius: f32,
@@ -1351,7 +1330,7 @@ pub(crate) struct Stroker {
 /// draws nothing, and how many points of the outer and inner builders have been checked.
 #[derive(Copy, Clone)]
 pub(crate) struct Watch {
-    ts: ts::Transform,
+    ts: geom::Transform,
     above: f32,
     below: f32,
     outer: usize,
@@ -1375,7 +1354,7 @@ impl Watch {
     /// negative on every tile (the height saturates to `i32::MAX` for a top under -127, which
     /// puts the bottom at `i32::MAX` plus the top), and tiny-skia ends the fill before its walk.
     /// So that rule holds only when `top` (from [`reach`]) is known to stay below that row.
-    pub(crate) fn new(ts: ts::Transform, height: u32, top: f64) -> Self {
+    pub(crate) fn new(ts: geom::Transform, height: u32, top: f64) -> Self {
         let h = f64::from(height);
         Watch {
             ts,
@@ -2147,7 +2126,7 @@ impl Stroker {
                     after = neg(after);
                     cw = false;
                 }
-                let ts = ts::Transform::from_row(radius, 0.0, 0.0, radius, pivot.x, pivot.y);
+                let ts = geom::Transform::from_row(radius, 0.0, 0.0, radius, pivot.x, pivot.y);
                 let mut conics = [Conic::default(); 5];
                 let n = Conic::build_unit_arc(before, after, cw, ts, &mut conics);
                 if n > 0 {
@@ -2509,11 +2488,36 @@ fn cubic_in_line(cubic: &[Point; 4]) -> bool {
         && pt_to_line(cubic[mid2], cubic[outer1], cubic[outer2]) <= line_slop
 }
 
+/// tiny-skia's stroke as [`Style`] (the oracle's parameters).
+#[cfg(test)]
+impl From<&tiny_skia::Stroke> for Style {
+    fn from(s: &tiny_skia::Stroke) -> Self {
+        Style {
+            width: s.width,
+            miter_limit: s.miter_limit,
+            cap: match s.line_cap {
+                tiny_skia::LineCap::Butt => LineCap::Butt,
+                tiny_skia::LineCap::Round => LineCap::Round,
+                tiny_skia::LineCap::Square => LineCap::Square,
+            },
+            join: match s.line_join {
+                tiny_skia::LineJoin::Miter => LineJoin::Miter,
+                // Pigment never asks for a clipped miter; `Stroker` draws it as a miter.
+                tiny_skia::LineJoin::MiterClip => LineJoin::Miter,
+                tiny_skia::LineJoin::Round => LineJoin::Round,
+                tiny_skia::LineJoin::Bevel => LineJoin::Bevel,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::geom::oracle::Own;
     use crate::rng::Rng;
     use core::cell::Cell;
+    use tiny_skia as ts;
 
     thread_local! {
         /// Whether [`outline`] culls (off: it strokes every path, as tiny-skia does).
@@ -2623,12 +2627,37 @@ pub(crate) mod tests {
         }
     }
 
+    /// A path's verbs and point bits, tiny-skia's or Pigment's.
+    pub(crate) trait Bits {
+        fn bits(&self) -> (Vec<Verb>, Vec<(u32, u32)>);
+    }
+
+    impl Bits for ts::Path {
+        fn bits(&self) -> (Vec<Verb>, Vec<(u32, u32)>) {
+            let v = self.segments().map(|s| match s {
+                ts::PathSegment::MoveTo(_) => Verb::Move,
+                ts::PathSegment::LineTo(_) => Verb::Line,
+                ts::PathSegment::QuadTo(..) => Verb::Quad,
+                ts::PathSegment::CubicTo(..) => Verb::Cubic,
+                ts::PathSegment::Close => Verb::Close,
+            });
+            let pts = self.points().iter().map(|p| (p.x.to_bits(), p.y.to_bits()));
+            (v.collect(), pts.collect())
+        }
+    }
+
+    impl Bits for geom::Path {
+        fn bits(&self) -> (Vec<Verb>, Vec<(u32, u32)>) {
+            let mut v = Vec::new();
+            verbs_of(self, &mut v);
+            let pts = self.points().iter().map(|p| (p.x.to_bits(), p.y.to_bits()));
+            (v, pts.collect())
+        }
+    }
+
     /// The verbs and point bits of a path, for exact comparison (NaN included).
-    pub(crate) fn bits(p: &ts::Path) -> (Vec<Verb>, Vec<(u32, u32)>) {
-        let mut v = Vec::new();
-        verbs_of(p, &mut v);
-        let pts = p.points().iter().map(|p| (p.x.to_bits(), p.y.to_bits()));
-        (v, pts.collect())
+    pub(crate) fn bits<P: Bits>(p: &P) -> (Vec<Verb>, Vec<(u32, u32)>) {
+        p.bits()
     }
 
     /// Strokes `cases` random paths with random styles (`extreme`: widths up to 1e9 and
@@ -2653,12 +2682,12 @@ pub(crate) mod tests {
                 _ => [1e3f32, 1e5, 0.01][(rng.next() * 3.0) as usize],
             };
             let want = path.stroke(&ts_stroke(&style), res_scale);
-            verbs_of(&path, &mut verbs);
+            verbs_of(&(&path).own(), &mut verbs);
             let got = stroker
                 .stroke(
                     Verbs {
                         verbs: &verbs,
-                        points: path.points(),
+                        points: &path.points().iter().map(|p| p.own()).collect::<Vec<_>>(),
                     },
                     &style,
                     res_scale,
@@ -2702,6 +2731,7 @@ pub(crate) mod tests {
 mod cull_tests {
     use super::tests::{CULL, CULLED, random_path};
     use crate::cmd::{DrawOpts, LineCap, LineJoin, Paint, Segment, Shape, StrokeStyle};
+    use crate::geom::oracle::{Own, OwnMut, Ts};
     use crate::rng::Rng;
     use tiny_skia as ts;
 
@@ -2784,12 +2814,12 @@ mod cull_tests {
                 let mut p = bg.clone();
                 CULL.set(cull);
                 crate::draw::stroke(
-                    &mut p.as_mut(),
+                    &mut p.own_mut(),
                     &shape,
                     &paint,
                     &style,
                     &DrawOpts::default(),
-                    base,
+                    base.own(),
                 );
                 CULL.set(true);
                 p
@@ -2853,12 +2883,12 @@ mod cull_tests {
                         let mut p = bg.clone();
                         CULL.set(cull);
                         crate::draw::stroke(
-                            &mut p.as_mut(),
+                            &mut p.own_mut(),
                             &shape,
                             &paint,
                             &style,
                             &DrawOpts::default(),
-                            ts::Transform::identity(),
+                            ts::Transform::identity().own(),
                         );
                         CULL.set(true);
                         p
@@ -2879,8 +2909,8 @@ mod cull_tests {
     fn non_finite_miter_limit_is_not_culled() {
         use super::{LineCap, LineJoin, Style, Verb, Verbs, reach};
         let points = [
-            ts::Point::from_xy(10.0, -500.0),
-            ts::Point::from_xy(30.0, -400.0),
+            crate::geom::Point::from_xy(10.0, -500.0),
+            crate::geom::Point::from_xy(30.0, -400.0),
         ];
         let path = Verbs {
             verbs: &[Verb::Move, Verb::Line],
@@ -2893,9 +2923,9 @@ mod cull_tests {
             join: LineJoin::Miter,
         };
         let id = ts::Transform::identity();
-        assert!(reach(path, &style(4.0), &id, 40, 30).outside);
+        assert!(reach(path, &style(4.0), &id.own(), 40, 30).outside);
         for limit in [f32::NAN, f32::INFINITY] {
-            assert!(!reach(path, &style(limit), &id, 40, 30).outside);
+            assert!(!reach(path, &style(limit), &id.own(), 40, 30).outside);
         }
     }
 
@@ -2985,20 +3015,20 @@ mod cull_tests {
             };
             if let (Some(p), Some(tp)) = (
                 crate::draw::path(&shape),
-                crate::draw::ts_paint(&paint, 1.0),
+                crate::draw::tests::ts_paint(&paint, 1.0),
             ) {
-                want.stroke_path(&p, &tp, &stroke, base, None);
+                want.stroke_path(&p.ts(), &tp, &stroke, base, None);
             }
             for cull in [true, false] {
                 let mut got = bg.clone();
                 CULL.set(cull);
                 crate::draw::stroke(
-                    &mut got.as_mut(),
+                    &mut got.own_mut(),
                     &shape,
                     &paint,
                     &style,
                     &DrawOpts::default(),
-                    base,
+                    base.own(),
                 );
                 CULL.set(true);
                 assert!(
