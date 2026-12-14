@@ -78,8 +78,8 @@ pub(crate) fn row_len(gw: usize) -> usize {
 
 /// One cell of the mix along y in [`upsample_rows`]: `(x + 3 y + 34) >> 2` per channel, each
 /// add saturating, `x` weighing 1/4 and `y` 3/4, rounded back to [`Q`]ths of a level, plus half
-/// a level (8), which is [`pixel`]'s rounding term (32, a quarter of it from each of its four
-/// quarters) added here once per cell instead of twice per four pixels there.
+/// a level (8): [`pixel`]'s rounding term, 32, as 8 on each of the four mixed cells its `p + 3 q`
+/// sums, added here once per cell instead of twice per four pixels there.
 #[cfg_attr(
     all(target_arch = "wasm32", target_feature = "simd128"),
     allow(dead_code)
