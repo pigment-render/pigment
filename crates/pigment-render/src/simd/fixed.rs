@@ -51,8 +51,10 @@ impl Pack {
 
 /// One cell of Turbo's final pass (`coarse::Upsampler`): premultiplied RGBA in [`Q`]ths of an
 /// 8-bit level, as 16-bit integers. The sharpened cells reach about -145 to 400 levels (cells in
-/// 0..1, the sharpen's overshoot on both axes), so every sum the pass makes stays inside i16;
-/// the sums saturate all the same, for cells out of range.
+/// 0..1, the sharpen's overshoot on both axes), so every sum the pass makes stays inside i16,
+/// as it does for any cells from -8192 to 8000 (512 levels). Further out the scalar sums
+/// saturate, and the wasm32 kernels' may wrap (their `3 v` is a multiply): out-of-range cells
+/// give unspecified bytes there.
 pub(crate) type Q4 = [i16; 4];
 
 /// The scale of [`Q4`]: 16 steps per 8-bit level.
@@ -228,10 +230,12 @@ mod imp {
         o
     }
 
-    /// `3 v` per lane, as `(v + v) + v`, saturating.
+    /// `3 v` per lane, one multiply (wrapping), where two saturating adds took two
+    /// instructions: the same for every lane from -10922 to 10922, which holds every cell and
+    /// mixed cell the pass makes from cells of 0..1 (see [`super::Q4`]).
     #[inline(always)]
     fn three(v: v128) -> v128 {
-        i16x8_add_sat(i16x8_add_sat(v, v), v)
+        i16x8_mul(v, i16x8_splat(3))
     }
 
     /// [`super::mix_rows`], two cells at a time (the rows are even in length).
