@@ -857,10 +857,10 @@ fn bilinear(p: &[f32], from: &Grid, to: &Grid) -> Result<Vec<f32>, Error> {
     Ok(out)
 }
 
-/// Whether the blur of `buf` (on `g`) by `sigma` reaches the layer box's edges: then resvg's
-/// zero padding there shapes the result.
-fn touches(buf: &[f32], g: &Grid, sigma: f32, inside: &Inside) -> bool {
-    reaches_edge(buf, g, &pass_kernels(sigma, g.s), inside)
+/// Whether the blur of `buf` (on `g`) by `sigma` (Turbo's passes with `turbo`) reaches the
+/// layer box's edges: then resvg's zero padding there shapes the result.
+fn touches(buf: &[f32], g: &Grid, sigma: f32, inside: &Inside, turbo: bool) -> bool {
+    reaches_edge(buf, g, &pass_kernels(sigma, g.s, turbo), inside)
 }
 
 /// [`touches`] with the blur's pass kernels already made.
@@ -880,16 +880,17 @@ fn reaches_edge(buf: &[f32], g: &Grid, kernels: &[Vec<f32>], inside: &Inside) ->
 /// profile per pixel ([`blur::box_profile`]), which carries the steep falloff resvg's zero
 /// padding gives at a cut edge. Cells cannot place that falloff: the grid's own falloff,
 /// interpolated, came out too bright in the first pixels (a cut at x = 0 read 19 levels off).
+/// With `turbo`, the profile takes the blur's Turbo passes, as [`grid_blur`] does.
 fn normalise_edges(
     planes: &mut [Vec<f32>],
     g: &Grid,
     sigma: f32,
     inside: &Inside,
     b: Bounds,
-    hold: bool,
+    (hold, turbo): (bool, bool),
 ) -> Option<Edge> {
     let _p = profile::span(Stage::Blur);
-    let kernels = pass_kernels(sigma, g.s);
+    let kernels = pass_kernels(sigma, g.s, turbo);
     let profile = |share: &[f32]| {
         let n = share.len();
         let mut q = share.to_vec();
@@ -930,10 +931,18 @@ fn normalise_edges(
 /// wide becomes, on the grid, a box with fractional end taps of the same variance in cells
 /// (`(w^2 - 1) / 12 / s^2`). Cells partly outside the box are scaled by their share inside it
 /// after each pass (`inside`). When nothing is near enough to the box edge to be cut, the five
-/// passes are folded into one kernel per axis.
-fn grid_blur(buf: &mut [f32], g: &Grid, sigma: f32, inside: &Inside, tmp: &mut Vec<f32>) {
+/// passes are folded into one kernel per axis. With `turbo`, fewer passes of the same total
+/// variance ([`blur::turbo_passes`]).
+fn grid_blur(
+    buf: &mut [f32],
+    g: &Grid,
+    sigma: f32,
+    inside: &Inside,
+    tmp: &mut Vec<f32>,
+    turbo: bool,
+) {
     let _p = profile::span(Stage::Blur);
-    let kernels = pass_kernels(sigma, g.s);
+    let kernels = pass_kernels(sigma, g.s, turbo);
     if kernels.is_empty() {
         return;
     }
@@ -1077,8 +1086,11 @@ const MIN_SHARE: f32 = 0.25;
 
 /// The five pass kernels (odd length, normalised) for a blur of `sigma` pixels on a grid of step
 /// `s`: resvg's boxes for sigma >= 2, else five equal passes of a Gaussian's variance (resvg's
-/// IIR filter there approximates a Gaussian). Empty when there is no blur.
-fn pass_kernels(sigma: f32, s: usize) -> Vec<Vec<f32>> {
+/// IIR filter there approximates a Gaussian). Empty when there is no blur. With `turbo`, the
+/// passes [`blur::turbo_passes`] makes of them: fewer, of the same total variance, where each
+/// stays three taps wide (Task 11 round 19, T4: the nebula's filament blur in two passes instead
+/// of five).
+fn pass_kernels(sigma: f32, s: usize, turbo: bool) -> Vec<Vec<f32>> {
     if sigma < blur::MIN_SIGMA {
         return Vec::new();
     }
@@ -1091,11 +1103,13 @@ fn pass_kernels(sigma: f32, s: usize) -> Vec<Vec<f32>> {
     } else {
         vec![sigma * sigma / 5.0 / s2; 5]
     };
-    variances
-        .into_iter()
-        .filter(|&v| v > 0.0)
-        .map(box_kernel)
-        .collect()
+    let variances: Vec<f32> = variances.into_iter().filter(|&v| v > 0.0).collect();
+    let variances = if turbo {
+        blur::turbo_passes(&variances)
+    } else {
+        variances
+    };
+    variances.into_iter().map(box_kernel).collect()
 }
 
 /// A symmetric box with fractional end taps whose variance is `v` (cells squared): weight 1 for
@@ -1213,7 +1227,7 @@ pub(crate) fn group_layer(
     let strips = cut_strips(planes.last().map_or(&[][..], |p| &p[..]), &g, b, opts.blur);
     let mut tmp = Vec::new();
     for p in planes.iter_mut() {
-        grid_blur(p, &g, opts.blur, &inside, &mut tmp);
+        grid_blur(p, &g, opts.blur, &inside, &mut tmp, false);
         extend_edges(p, &g, &inside, false);
     }
     if let (Some(c), Some(opacity), true) = (flat, direct, strips.is_empty()) {
@@ -2625,18 +2639,25 @@ fn turbo_holds_edges(turbo: bool, s: usize, sigma: f32) -> bool {
 /// Only where the noise's finest octave stays at most [`TURBO_CYCLES`] cycles per new cell: a
 /// cell samples the noise at its centre, and an octave near the sampling rate folds onto a slow
 /// wave the blur keeps (the effects tests' gas, whose turbulence makes 0.3 cycles a pixel, read
-/// 46.9 dB at step 3; the nebula's makes 0.05). Coarser still (step 4 for 2) read 12 levels off
-/// at the nebula's canvas edge, where the blur's falloff is extrapolated from the cells, against
-/// 9 at Fast's step.
-fn turbo_step(s: usize, src: &NoiseSource, user: geom::Transform) -> usize {
-    let t = s + s / 2;
+/// 46.9 dB at step 3; the nebula's makes 0.05).
+///
+/// Step 2 becomes 4 (twice as coarse) where the blur `sigma` is at least
+/// [`TURBO_STEP4_SIGMA`], 0.6 deviations per cell (Task 11 round 19, T4: the nebula's filaments
+/// at 1080p, sigma 2.7). Round 14 measured 12 levels off at the nebula's canvas edge for that,
+/// before Turbo held the coarser layers' edge cells ([`turbo_holds_edges`]); held, the worst
+/// is 10 (Milky Way 1080p, which reads 9 at step 3) and the phone nebula 9. The bench noise
+/// texture at 4K (sigma 2, 0.5 deviations per cell) read 14 at step 4, so it stays at 3.
+fn turbo_step(s: usize, src: &NoiseSource, user: geom::Transform, sigma: f32) -> usize {
     let (sx, sy) = user.get_scale();
     let f = (src.base_frequency[0] / sx)
         .abs()
         .max((src.base_frequency[1] / sy).abs())
         * 2f32.powi(src.octaves.clamp(1, 32) as i32 - 1);
-    if (2..=TURBO_COARSEN_MAX).contains(&s) && f * t as f32 <= TURBO_CYCLES {
-        t
+    let slow = |t: usize| (2..=TURBO_COARSEN_MAX).contains(&s) && f * t as f32 <= TURBO_CYCLES;
+    if s == 2 && sigma >= TURBO_STEP4_SIGMA && slow(2 * s) {
+        2 * s
+    } else if slow(s + s / 2) {
+        s + s / 2
     } else {
         s
     }
@@ -2647,6 +2668,9 @@ const TURBO_COARSEN_MAX: usize = 4;
 
 /// See [`turbo_step`]: 4 samples or more per cycle of the finest octave.
 const TURBO_CYCLES: f32 = 0.25;
+
+/// See [`turbo_step`]: the least blur (device pixels) for step 4 in place of 2.
+const TURBO_STEP4_SIGMA: f32 = 2.4;
 
 /// The grid step of a noise layer blurred by `blur` (1 when it is not blurred).
 fn layer_step(blur: f32) -> usize {
@@ -2682,7 +2706,7 @@ pub(crate) fn noise_layers(
         .map(|l| {
             let s = layer_step(l.blur);
             match opts.sources.get(l.source as usize) {
-                Some(src) if ctx.turbo => turbo_step(s, src, user),
+                Some(src) if ctx.turbo => turbo_step(s, src, user, l.blur),
                 _ => s,
             }
         })
@@ -2880,12 +2904,12 @@ pub(crate) fn noise_layers(
             let inside = Inside::new(g, b);
             let cut = planes
                 .last()
-                .is_some_and(|a| touches(a, g, l.blur, &inside));
+                .is_some_and(|a| touches(a, g, l.blur, &inside, ctx.turbo));
             for p in planes.iter_mut() {
-                grid_blur(p, g, l.blur, &inside, &mut tmp);
+                grid_blur(p, g, l.blur, &inside, &mut tmp, ctx.turbo);
             }
             if cut {
-                edge = normalise_edges(&mut planes, g, l.blur, &inside, b, hold);
+                edge = normalise_edges(&mut planes, g, l.blur, &inside, b, (hold, ctx.turbo));
             } else {
                 for p in planes.iter_mut() {
                     extend_edges(p, g, &inside, hold);
@@ -3851,36 +3875,76 @@ mod tests {
             stitch: false,
         };
         let id = ts::Transform::identity();
-        // The nebula's filaments at 1080p (step 2) and 4K (step 4), and its soft layers.
-        assert_eq!(turbo_step(2, &src(0.006173, 4), id.own()), 3);
-        assert_eq!(turbo_step(4, &src(0.003086, 4), id.own()), 6);
-        assert_eq!(turbo_step(6, &src(0.005051, 2), id.own()), 6);
-        assert_eq!(turbo_step(1, &src(0.005, 1), id.own()), 1);
+        // The nebula's filaments at 1080p (step 2, sigma 2.7: step 4) and 4K (step 4), and its
+        // soft layers; the bench noise texture's turbulence (sigma 2) at 4K.
+        assert_eq!(turbo_step(2, &src(0.006173, 4), id.own(), 2.7), 4);
+        assert_eq!(turbo_step(4, &src(0.003086, 4), id.own(), 5.4), 6);
+        assert_eq!(turbo_step(6, &src(0.005051, 2), id.own(), 8.64), 6);
+        assert_eq!(turbo_step(1, &src(0.005, 1), id.own(), 1.0), 1);
+        assert_eq!(turbo_step(2, &src(0.003, 3), id.own(), 2.0), 3);
+        assert_eq!(
+            turbo_step(2, &src(0.003, 3), id.own(), TURBO_STEP4_SIGMA),
+            4
+        );
         // The effects tests' gas: 0.3 cycles a pixel in its finest octave.
-        assert_eq!(turbo_step(2, &src(0.037, 4), id.own()), 2);
+        assert_eq!(turbo_step(2, &src(0.037, 4), id.own(), 2.7), 2);
         // Frequencies are in user units: a scene drawn at twice the size has noise half as fast.
-        assert_eq!(turbo_step(2, &src(0.0125, 4), id.own()), 2);
+        assert_eq!(turbo_step(2, &src(0.0125, 4), id.own(), 2.0), 2);
         assert_eq!(
             turbo_step(
                 2,
                 &src(0.0125, 4),
-                (ts::Transform::from_scale(2.0, 2.0)).own()
+                (ts::Transform::from_scale(2.0, 2.0)).own(),
+                2.0
             ),
             3
         );
+        // Step 4's finest octave must stay slow against the step 4 cell, not only step 3's.
+        assert_eq!(turbo_step(2, &src(0.0075, 4), id.own(), 2.7), 4);
+        assert_eq!(turbo_step(2, &src(0.0085, 4), id.own(), 2.7), 3);
+        assert_eq!(turbo_step(2, &src(0.0085, 4), id.own(), 2.0), 3);
         // Either axis; no frequency or no scale to speak of.
         let mut aniso = src(0.001, 4);
         aniso.base_frequency[1] = 0.04;
-        assert_eq!(turbo_step(2, &aniso, id.own()), 2);
-        assert_eq!(turbo_step(2, &src(f32::NAN, 4), id.own()), 2);
+        assert_eq!(turbo_step(2, &aniso, id.own(), 2.7), 2);
+        assert_eq!(turbo_step(2, &src(f32::NAN, 4), id.own(), 2.7), 2);
         assert_eq!(
             turbo_step(
                 2,
                 &src(0.006, 4),
-                (ts::Transform::from_scale(0.0, 1.0)).own()
+                (ts::Transform::from_scale(0.0, 1.0)).own(),
+                2.7
             ),
             2
         );
+    }
+
+    /// Turbo's pass kernels (round 19, T4): the nebula's filament blur at 1080p (sigma 2.7 on
+    /// Turbo's step 4 grid, and on step 3) in two three-tap passes of the same total variance as
+    /// Fast's five; Fast's own are unchanged; the haze's wide boxes stay five.
+    #[test]
+    fn turbo_blurs_in_fewer_passes() {
+        let var = |k: &[f32]| -> f32 {
+            let r = (k.len() / 2) as f32;
+            k.iter()
+                .enumerate()
+                .map(|(i, &v)| v * (i as f32 - r) * (i as f32 - r))
+                .sum()
+        };
+        for s in [3, 4] {
+            let fast = pass_kernels(2.7, s, false);
+            let turbo = pass_kernels(2.7, s, true);
+            assert_eq!(fast.len(), 5);
+            assert_eq!(turbo.len(), 2, "step {s}");
+            assert!(turbo.iter().all(|k| k.len() == 3 && k == &turbo[0]));
+            let (vf, vt): (f32, f32) = (fast.iter().map(|k| var(k)).sum(), 2.0 * var(&turbo[0]));
+            assert!((vf - vt).abs() < 1e-4, "step {s}: {vf} against {vt}");
+        }
+        assert_eq!(
+            pass_kernels(194.4, 32, true),
+            pass_kernels(194.4, 32, false)
+        );
+        assert!(pass_kernels(0.01, 3, true).is_empty());
     }
 
     /// Turbo's mask for the nebula's blobs (made on a grid of `TURBO_MASK_LEVELS` and read at the
@@ -4018,7 +4082,7 @@ mod tests {
         }
 
         pub(super) fn grid_blur(buf: &mut [f32], g: &Grid, sigma: f32, inside: &Inside) {
-            let kernels = pass_kernels(sigma, g.s);
+            let kernels = pass_kernels(sigma, g.s, false);
             if kernels.is_empty() {
                 return;
             }
@@ -4179,7 +4243,7 @@ mod tests {
                         let mut want = plane.clone();
                         blur_reference::grid_blur(&mut want, &g, sigma, &inside);
                         let mut got = plane.clone();
-                        grid_blur(&mut got, &g, sigma, &inside, &mut Vec::new());
+                        grid_blur(&mut got, &g, sigma, &inside, &mut Vec::new(), false);
                         assert_eq!(bits(&got), bits(&want), "blur {b:?} {s} {sigma}");
 
                         blur_reference::extend_edges_by(&mut want, &g, &inside.x, &inside.y);
@@ -4188,9 +4252,9 @@ mod tests {
 
                         let mut want = [plane.clone()];
                         let mut got = vec![plane];
-                        let edge = normalise_edges(&mut got, &g, sigma, &inside, b, false);
+                        let edge = normalise_edges(&mut got, &g, sigma, &inside, b, (false, false));
                         // The reference: the same profile, then the reference extension.
-                        let kernels = pass_kernels(sigma, g.s);
+                        let kernels = pass_kernels(sigma, g.s, false);
                         let profile = |share: &[f32]| {
                             let n = share.len();
                             let mut q = share.to_vec();
@@ -4491,7 +4555,7 @@ mod tests {
         let inside = Inside::new(&g, b);
         let plane: Vec<f32> = (0..g.len()).map(|k| (k % 5) as f32 * 0.1).collect();
         let mut got = vec![plane.clone()];
-        let edge = normalise_edges(&mut got, &g, 9.0, &inside, b, false);
+        let edge = normalise_edges(&mut got, &g, 9.0, &inside, b, (false, false));
         assert!(edge.is_none(), "no per-pixel profile on a sub-cell box");
         let mut want = plane;
         extend_edges(&mut want, &g, &inside, false);
@@ -4510,7 +4574,7 @@ mod tests {
         let g = Grid::covering(b, 7, (0.0, 0.0));
         let inside = Inside::new(&g, b);
         let mut planes = vec![vec![0.5f32; g.len()]];
-        assert!(normalise_edges(&mut planes, &g, 9.0, &inside, b, false).is_some());
+        assert!(normalise_edges(&mut planes, &g, 9.0, &inside, b, (false, false)).is_some());
     }
 
     /// `fine_sample` one channel at a time, as a8bf351's `noise_planes` wrote it.
