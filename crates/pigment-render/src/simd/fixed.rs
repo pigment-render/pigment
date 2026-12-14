@@ -59,7 +59,9 @@ pub(crate) type Q4 = [i16; 4];
 pub(crate) const Q: f32 = 16.0;
 
 /// Two cells (already scaled to [`Q`]ths of a level) as [`Q4`]s: rounded to nearest, ties to
-/// even, saturated to i16 (a NaN to 0).
+/// even, saturated to i16 (a NaN to 0). On wasm32 this holds for every lane above
+/// `-1.5 * 2^23` that is not NaN (see the kernel); the cells, in 0..1, give lanes from about
+/// -2000 to 6000.
 #[inline(always)]
 pub(crate) fn quant2(a: F4, b: F4) -> [Q4; 2] {
     imp::quant2(a, b)
@@ -194,15 +196,25 @@ mod imp {
         o
     }
 
-    /// [`super::quant2`]: `nearest`, the saturating signed conversion, then the saturating
-    /// narrow to i16.
+    /// [`super::quant2`] by the magic-number conversion: `x + 1.5 * 2^23` has an ulp of 1, so
+    /// the add rounds `x` to nearest, ties to even, and for `|x| < 2^22` the sum's bits are
+    /// `0x4b40_0000 + round(x)`. Those bits less `0x4b40_0000` as integers, then the saturating
+    /// narrow, give `round(x)` saturated to i16, and so they do for every other `x` above
+    /// `-1.5 * 2^23`: a larger sum (or +inf) has larger bits and a smaller positive one smaller
+    /// bits, which saturate the same way (`quant_lane_model_matches_quant2`). Two lane ops per
+    /// four lanes where `nearest` and the saturating conversion took two on arm64 and about ten
+    /// on x64 (V8's fix-ups around `cvttps2dq`). Lanes at or below `-1.5 * 2^23` (cells below
+    /// about -2000) and NaN may come out other than [`super::quant2`] says; the cells are in
+    /// 0..1.
     #[inline(always)]
     pub(super) fn quant2(a: F4, b: F4) -> [super::Q4; 2] {
+        const MAGIC: u32 = 0x4b40_0000;
         let lanes = |x: F4| {
             let a = x.to_array();
             // SAFETY: `a` is 16 bytes; wasm loads need no alignment.
             let x = unsafe { v128_load(a.as_ptr() as *const v128) };
-            i32x4_trunc_sat_f32x4(f32x4_nearest(x))
+            let bits = f32x4_add(x, f32x4_splat(f32::from_bits(MAGIC)));
+            i32x4_sub(bits, i32x4_splat(MAGIC as i32))
         };
         let mut o = [[0i16; 4]; 2];
         // SAFETY: `o` is 16 bytes; wasm stores need no alignment.
@@ -424,6 +436,38 @@ mod tests {
         for x in xs {
             let want = F4::pack4([F4::splat(x); 4])[0];
             assert_eq!(lane_model(x), want, "{x:e} ({:#x})", x.to_bits());
+        }
+    }
+
+    /// The wasm32 lane arithmetic of [`quant2`], one lane in scalar: add `1.5 * 2^23` in f32,
+    /// take the bits less `0x4b40_0000` as an i32 (wrapping, as `i32x4.sub`), then saturate to
+    /// i16 (`i16x8.narrow_i32x4_s`).
+    fn quant_lane_model(x: f32) -> i16 {
+        const MAGIC: u32 = 0x4b40_0000;
+        let bits = (x + f32::from_bits(MAGIC)).to_bits() as i32;
+        bits.wrapping_sub(MAGIC as i32).clamp(-32768, 32767) as i16
+    }
+
+    /// The model gives [`quant2`]'s value (scalar: round half to even, saturate to i16) for
+    /// every float above `-1.5 * 2^23`: every bit pattern from there to +inf one in 61, every
+    /// quarter from -40000 to 40000 (the ties and both saturation edges), and both zeros.
+    #[test]
+    fn quant_lane_model_matches_quant2() {
+        let want = |x: f32| (x.round_ties_even() as i32).clamp(-32768, 32767) as i16;
+        let low = -1.5 * 8_388_608.0f32;
+        // Positive floats from +0 to +inf, then the negative ones down to just above `low`.
+        let pos = (0..=f32::INFINITY.to_bits())
+            .step_by(61)
+            .map(f32::from_bits);
+        let neg = (0x8000_0000..low.to_bits()).step_by(61).map(f32::from_bits);
+        let quarters = (-160_000..=160_000).map(|q| q as f32 / 4.0);
+        for x in pos
+            .chain(neg)
+            .chain(quarters)
+            .chain([0.0, -0.0, f32::INFINITY])
+        {
+            assert!(x > low);
+            assert_eq!(quant_lane_model(x), want(x), "{x:e} ({:#x})", x.to_bits());
         }
     }
 
