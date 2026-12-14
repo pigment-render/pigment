@@ -74,8 +74,10 @@ pub(crate) fn row_len(gw: usize) -> usize {
     (gw + 3) & !1
 }
 
-/// `out[k] = (x[k] + 3 y[k] + 2) >> 2` per channel, each add saturating: the cell rows `x`
-/// (weight 1/4) and `y` (weight 3/4) along y, rounded back to [`Q`]ths of a level. The rows are
+/// `out[k] = (x[k] + 3 y[k] + 34) >> 2` per channel, each add saturating: the cell rows `x`
+/// (weight 1/4) and `y` (weight 3/4) along y, rounded back to [`Q`]ths of a level, plus half a
+/// level (8), which is [`pixel`]'s rounding term (32, a quarter of it from each of its four
+/// quarters) added here once per cell instead of twice per four pixels there. The rows are
 /// [`row_len`] long.
 pub(crate) fn mix_rows(x: &[Q4], y: &[Q4], out: &mut [Q4]) {
     imp::mix_rows(x, y, out)
@@ -88,7 +90,7 @@ pub(crate) fn mix_rows(x: &[Q4], y: &[Q4], out: &mut [Q4]) {
 )]
 #[inline(always)]
 fn mix(x: &Q4, y: &Q4) -> Q4 {
-    std::array::from_fn(|c| three(y[c]).saturating_add(x[c]).saturating_add(2) >> 2)
+    std::array::from_fn(|c| three(y[c]).saturating_add(x[c]).saturating_add(34) >> 2)
 }
 
 /// `3 v`, as `(v + v) + v`, saturating.
@@ -101,17 +103,16 @@ fn three(v: i16) -> i16 {
     v.saturating_add(v).saturating_add(v)
 }
 
-/// A pixel from `p` and `q`, its two cells weighted 1 and 3: per channel `(p + 3 q + 32) >> 6`
-/// (16 per level of 16ths) saturated to 0..255, each colour then taken down to at most the
-/// alpha.
+/// A pixel from the mixed cells `p` and `q` ([`mix`], half a level up), weighted 1 and 3: per
+/// channel `(p + 3 q) >> 6` (16 per level of 16ths), which rounds to nearest as the half level
+/// is in, saturated to 0..255, each colour then taken down to at most the alpha.
 #[cfg_attr(
     all(target_arch = "wasm32", target_feature = "simd128"),
     allow(dead_code)
 )]
 #[inline(always)]
 fn pixel(p: &Q4, q: &Q4) -> [u8; 4] {
-    let level =
-        |c: usize| (p[c].saturating_add(three(q[c])).saturating_add(32) >> 6).clamp(0, 255) as u8;
+    let level = |c: usize| (p[c].saturating_add(three(q[c])) >> 6).clamp(0, 255) as u8;
     let a = level(3);
     [level(0).min(a), level(1).min(a), level(2).min(a), a]
 }
@@ -235,7 +236,7 @@ mod imp {
 
     /// [`super::mix_rows`], two cells at a time (the rows are even in length).
     pub(super) fn mix_rows(x: &[super::Q4], y: &[super::Q4], out: &mut [super::Q4]) {
-        let k2 = i16x8_splat(2);
+        let k34 = i16x8_splat(34);
         let (o2, _) = out.as_chunks_mut::<2>();
         for ((o, x), y) in o2
             .iter_mut()
@@ -246,7 +247,7 @@ mod imp {
             unsafe {
                 let xv = v128_load(x.as_ptr() as *const v128);
                 let yv = v128_load(y.as_ptr() as *const v128);
-                let s = i16x8_add_sat(i16x8_add_sat(three(yv), xv), k2);
+                let s = i16x8_add_sat(i16x8_add_sat(three(yv), xv), k34);
                 v128_store(o.as_mut_ptr() as *mut v128, i16x8_shr(s, 2));
             }
         }
@@ -266,13 +267,11 @@ mod imp {
         assert!(d0 >= 1 && k0 + 2 * n < v.len());
         // Hidden from LLVM, so V8 keeps them in registers (see `consts`).
         let (alpha, order) = core::hint::black_box((spread(), reorder()));
-        let k32 = i16x8_splat(32);
         let p = v.as_ptr();
         // SAFETY: cells `j` and `j + 1` lie in `v` for every `j` loaded (asserted above).
         let pair = |j: usize| unsafe { v128_load(p.add(j) as *const v128) };
         let pack = |e: v128, o: v128| {
-            let e = i16x8_shr(i16x8_add_sat(e, k32), 6);
-            let o = i16x8_shr(i16x8_add_sat(o, k32), 6);
+            let (e, o) = (i16x8_shr(e, 6), i16x8_shr(o, 6));
             let b = i8x16_swizzle(u8x16_narrow_i16x8(e, o), order);
             u8x16_min(b, i8x16_swizzle(b, alpha))
         };
@@ -468,6 +467,55 @@ mod tests {
         {
             assert!(x > low);
             assert_eq!(quant_lane_model(x), want(x), "{x:e} ({:#x})", x.to_bits());
+        }
+    }
+
+    /// [`mix`] then [`pixel`] (the rounding term in the mix) give the bytes of round 19's
+    /// mix, `(x + 3 y + 2) >> 2`, then pixel, `(p + 3 q + 32) >> 6`, for cells from -8192 to
+    /// 8000, where neither saturates (the sharpened cells of 0..1 lie within about -2000 and
+    /// 6000; far outside, where a sum saturates, the two may differ): random cells, the ends,
+    /// and every rounding edge of one level.
+    #[test]
+    fn mix_then_pixel_matches_round_19() {
+        let old = |[px, py, qx, qy]: [i16; 4]| {
+            let mix = |x: i16, y: i16| three(y).saturating_add(x).saturating_add(2) >> 2;
+            let (p, q) = (mix(px, py), mix(qx, qy));
+            (p.saturating_add(three(q)).saturating_add(32) >> 6).clamp(0, 255) as u8
+        };
+        let new = |[px, py, qx, qy]: [i16; 4]| {
+            pixel(&mix(&[px; 4], &[py; 4]), &mix(&[qx; 4], &[qy; 4]))[3]
+        };
+        let edges = [
+            -8192, -8191, -2000, -40, -1, 0, 1, 2, 3, 31, 32, 33, 4080, 4096, 7999, 8000,
+        ];
+        let mut s = 9u32;
+        let mut rand = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+        for _ in 0..2_000_000 {
+            let v: [i16; 4] = std::array::from_fn(|_| {
+                let r = rand();
+                match r % 4 {
+                    0 => edges[(r >> 8) as usize % edges.len()],
+                    1 => ((r >> 16) % 16193) as i16 - 8192,
+                    _ => ((r >> 16) % 8000) as i16 - 2000,
+                }
+            });
+            assert_eq!(new(v), old(v), "{v:?}");
+        }
+        for a in -8192..=8000i16 {
+            for v in [
+                [a, a, a, a],
+                [0, a, 0, a],
+                [a, 0, a, 0],
+                [a, 0, 0, a],
+                [0, a, a, 0],
+            ] {
+                assert_eq!(new(v), old(v), "{v:?}");
+            }
         }
     }
 
