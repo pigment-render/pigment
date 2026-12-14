@@ -69,23 +69,17 @@ pub(crate) fn quant2(a: F4, b: F4) -> [Q4; 2] {
     imp::quant2(a, b)
 }
 
-/// The length of a cell row for [`mix_rows`] and [`upsample_row`] over a grid `gw` cells wide:
-/// even, and two cells or more past the grid, which the wasm32 kernels read (and write, for
-/// [`mix_rows`]) where the last pixels' cells end in the middle of a vector.
+/// The length of a cell row for [`upsample_rows`] over a grid `gw` cells wide: even, and two
+/// cells or more past the grid, which the wasm32 kernel reads where the last pixels' cells end
+/// in the middle of a vector.
 pub(crate) fn row_len(gw: usize) -> usize {
     (gw + 3) & !1
 }
 
-/// `out[k] = (x[k] + 3 y[k] + 34) >> 2` per channel, each add saturating: the cell rows `x`
-/// (weight 1/4) and `y` (weight 3/4) along y, rounded back to [`Q`]ths of a level, plus half a
-/// level (8), which is [`pixel`]'s rounding term (32, a quarter of it from each of its four
-/// quarters) added here once per cell instead of twice per four pixels there. The rows are
-/// [`row_len`] long.
-pub(crate) fn mix_rows(x: &[Q4], y: &[Q4], out: &mut [Q4]) {
-    imp::mix_rows(x, y, out)
-}
-
-/// One cell of [`mix_rows`].
+/// One cell of the mix along y in [`upsample_rows`]: `(x + 3 y + 34) >> 2` per channel, each
+/// add saturating, `x` weighing 1/4 and `y` 3/4, rounded back to [`Q`]ths of a level, plus half
+/// a level (8), which is [`pixel`]'s rounding term (32, a quarter of it from each of its four
+/// quarters) added here once per cell instead of twice per four pixels there.
 #[cfg_attr(
     all(target_arch = "wasm32", target_feature = "simd128"),
     allow(dead_code)
@@ -119,13 +113,13 @@ fn pixel(p: &Q4, q: &Q4) -> [u8; 4] {
     [level(0).min(a), level(1).min(a), level(2).min(a), a]
 }
 
-/// The pixels of one output row from the mixed cell row `v` ([`mix_rows`]), [`row_len`] long:
-/// pixel `x` is `d = d0 + x` device pixels past the grid's origin, in cell `k = d / 2`, and reads
-/// `v[k - 1] / 4 + 3 v[k] / 4` when `d` is even, `3 v[k] / 4 + v[k + 1] / 4` when odd
-/// ([`pixel`]). `v` holds every cell the row reads, and `d0` is at least 1 (it panics
-/// otherwise).
-pub(crate) fn upsample_row(v: &[Q4], d0: usize, out: &mut [u8]) {
-    imp::upsample_row(v, d0, out)
+/// The pixels of one output row from the cell rows `light` (weight 1/4 along y) and `heavy`
+/// (3/4), each [`row_len`] long: the rows are mixed cell by cell ([`mix`]), and pixel `x`, `d =
+/// d0 + x` device pixels past the grid's origin, in cell `k = d / 2`, reads the mixed `v[k - 1]
+/// / 4 + 3 v[k] / 4` when `d` is even, `3 v[k] / 4 + v[k + 1] / 4` when odd ([`pixel`]). The
+/// rows hold every cell the row reads, and `d0` is at least 1 (it panics otherwise).
+pub(crate) fn upsample_rows(light: &[Q4], heavy: &[Q4], d0: usize, out: &mut [u8]) {
+    imp::upsample_rows(light, heavy, d0, out)
 }
 
 /// `round(v / 255)` for `v` at most 255 * 255.
@@ -238,70 +232,80 @@ mod imp {
         i16x8_mul(v, i16x8_splat(3))
     }
 
-    /// [`super::mix_rows`], two cells at a time (the rows are even in length).
-    pub(super) fn mix_rows(x: &[super::Q4], y: &[super::Q4], out: &mut [super::Q4]) {
-        let k34 = i16x8_splat(34);
-        let (o2, _) = out.as_chunks_mut::<2>();
-        for ((o, x), y) in o2
-            .iter_mut()
-            .zip(x.as_chunks::<2>().0)
-            .zip(y.as_chunks::<2>().0)
-        {
-            // SAFETY: each is two cells, 16 bytes; wasm loads and stores need no alignment.
-            unsafe {
-                let xv = v128_load(x.as_ptr() as *const v128);
-                let yv = v128_load(y.as_ptr() as *const v128);
-                let s = i16x8_add_sat(i16x8_add_sat(three(yv), xv), k34);
-                v128_store(o.as_mut_ptr() as *mut v128, i16x8_shr(s, 2));
-            }
-        }
-    }
-
-    /// [`super::upsample_row`], four pixels at a time: the cells `L = [v[k - 1], v[k]]`, `M =
-    /// [v[k], v[k + 1]]` and `R = [v[k + 1], v[k + 2]]` give pixels 0 and 2 in one vector and 1
-    /// and 3 in another (`L + 3 M` and `3 M + R` when `d` is even, `3 M + R` and `M + 3 R` when
-    /// odd), which the narrow packs as pixels 0, 2, 1, 3 and one swizzle puts in order. The last
-    /// few pixels (fewer than four) are made as four, from the padding cells, and cut.
-    pub(super) fn upsample_row(v: &[super::Q4], d0: usize, out: &mut [u8]) {
+    /// [`super::upsample_rows`], four pixels at a time, mixing each two cells along y as it
+    /// first needs them, so the mixed row is never stored. The mixed cells `L = [v[k - 1],
+    /// v[k]]`, `M = [v[k], v[k + 1]]` and `R = [v[k + 1], v[k + 2]]` give pixels 0 and 2 in one
+    /// vector and 1 and 3 in another (`L + 3 M` and `3 M + R` when `d` is even, `3 M + R` and
+    /// `M + 3 R` when odd), which the narrow packs as pixels 0, 2, 1, 3 and one swizzle puts in
+    /// order. The pairs mixed are those an even number of cells from the first (`L` and `R`
+    /// when `d` is even, `M` and the pair after `R` when odd); the pair between two of them is
+    /// their middle halves, and the last of one pass is the first of the next. The last few
+    /// pixels (fewer than four) are made as four, from the padding cells, and cut.
+    pub(super) fn upsample_rows(
+        light: &[super::Q4],
+        heavy: &[super::Q4],
+        d0: usize,
+        out: &mut [u8],
+    ) {
         let (o16, tail) = out.as_chunks_mut::<16>();
         let n = o16.len() + usize::from(tail.len() >= 4);
         let k0 = d0 >> 1;
-        // Pass `i` loads the pairs from cell `k0 + 2 i - 1` (`d0` even, so at least 2) to `k0 +
-        // 2 i + 1`, the last of which ends at `k0 + 2 i + 2`.
-        assert!(d0 >= 1 && k0 + 2 * n < v.len());
+        let even = d0 & 1 == 0;
+        // The pairs mixed start at cell `j0 + 2 i`, `i` from 0 to `n`: `j0` is `k0 - 1` (`d0`
+        // even, so at least 2) or `k0`, and the last pair ends at `j0 + 2 n + 1`.
+        let j0 = if even { k0 - 1 } else { k0 };
+        assert!(d0 >= 1 && j0 + 2 * n + 1 < light.len().min(heavy.len()));
         // Hidden from LLVM, so V8 keeps them in registers (see `consts`).
         let (alpha, order) = core::hint::black_box((spread(), reorder()));
-        let p = v.as_ptr();
-        // SAFETY: cells `j` and `j + 1` lie in `v` for every `j` loaded (asserted above).
-        let pair = |j: usize| unsafe { v128_load(p.add(j) as *const v128) };
+        let k34 = i16x8_splat(34);
+        let (pl, ph) = (light.as_ptr(), heavy.as_ptr());
+        // The two cells from cell `j`, mixed along y.
+        // SAFETY: cells `j` and `j + 1` lie in both rows for every `j` loaded (asserted above).
+        let mixed = |j: usize| unsafe {
+            let x = v128_load(pl.add(j) as *const v128);
+            let y = v128_load(ph.add(j) as *const v128);
+            i16x8_shr(i16x8_add_sat(i16x8_add_sat(three(y), x), k34), 2)
+        };
         let pack = |e: v128, o: v128| {
             let (e, o) = (i16x8_shr(e, 6), i16x8_shr(o, 6));
             let b = i8x16_swizzle(u8x16_narrow_i16x8(e, o), order);
             u8x16_min(b, i8x16_swizzle(b, alpha))
         };
-        let even = d0 & 1 == 0;
-        let four = |i: usize| {
-            let k = k0 + 2 * i;
-            if even {
-                let (l, m, r) = (pair(k - 1), pair(k), pair(k + 1));
-                let m3 = three(m);
-                pack(i16x8_add_sat(l, m3), i16x8_add_sat(m3, r))
-            } else {
-                let (m, r) = (pair(k), pair(k + 1));
-                pack(i16x8_add_sat(three(m), r), i16x8_add_sat(m, three(r)))
-            }
-        };
         let store = |o: &mut [u8; 16], b: v128| {
             // SAFETY: `o` is 16 bytes; wasm stores need no alignment.
             unsafe { v128_store(o.as_mut_ptr() as *mut v128, b) }
         };
-        for (i, o) in o16.iter_mut().enumerate() {
-            store(o, four(i));
+        // Pass `i`'s pixels 0 and 2, and 1 and 3, `even` as `d0` is (a constant in each loop
+        // below, so neither tests it per pass).
+        let mut first = mixed(j0);
+        let mut four = |i: usize, even: bool| {
+            let next = mixed(j0 + 2 * i + 2);
+            let mid = i64x2_shuffle::<1, 2>(first, next);
+            let l = first;
+            first = next;
+            if even {
+                let m3 = three(mid);
+                (i16x8_add_sat(l, m3), i16x8_add_sat(m3, next))
+            } else {
+                (i16x8_add_sat(three(l), mid), i16x8_add_sat(l, three(mid)))
+            }
+        };
+        if even {
+            for (i, o) in o16.iter_mut().enumerate() {
+                let (e, od) = four(i, true);
+                store(o, pack(e, od));
+            }
+        } else {
+            for (i, o) in o16.iter_mut().enumerate() {
+                let (e, od) = four(i, false);
+                store(o, pack(e, od));
+            }
         }
         let rest = tail.len() & !3;
         if rest > 0 {
             let mut t = [0u8; 16];
-            store(&mut t, four(o16.len()));
+            let (e, od) = four(o16.len(), even);
+            store(&mut t, pack(e, od));
             tail[..rest].copy_from_slice(&t[..rest]);
         }
     }
@@ -373,22 +377,21 @@ mod imp {
         [q(a), q(b)]
     }
 
-    /// [`super::mix_rows`], a cell at a time.
-    pub(super) fn mix_rows(x: &[super::Q4], y: &[super::Q4], out: &mut [super::Q4]) {
-        for ((o, x), y) in out.iter_mut().zip(x).zip(y) {
-            *o = super::mix(x, y);
-        }
-    }
-
-    /// [`super::upsample_row`], a pixel at a time.
-    pub(super) fn upsample_row(v: &[super::Q4], d0: usize, out: &mut [u8]) {
+    /// [`super::upsample_rows`], a pixel at a time.
+    pub(super) fn upsample_rows(
+        light: &[super::Q4],
+        heavy: &[super::Q4],
+        d0: usize,
+        out: &mut [u8],
+    ) {
+        let v = |k: usize| super::mix(&light[k], &heavy[k]);
         for (i, o) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let d = d0 + i;
             let k = d >> 1;
             *o = if d & 1 == 0 {
-                super::pixel(&v[k - 1], &v[k])
+                super::pixel(&v(k - 1), &v(k))
             } else {
-                super::pixel(&v[k + 1], &v[k])
+                super::pixel(&v(k + 1), &v(k))
             };
         }
     }
