@@ -184,6 +184,13 @@ async function main() {
       warmMedian: warmCpu.length ? q(warmCpu, 0.5) : undefined,
       clientMedian: r1(q(ids.map((id) => sent.get(id).clientMs).filter((x) => x !== undefined), 0.5)),
     };
+    // The isolate's first 1920x1080 render (r = 0) against later ones: the cold-code cost.
+    const firstCpu = evs.filter((e, i) => logs[i]?.r === 0 && e.outcome === "ok").map((e) => e.cpuTime);
+    const laterCpu = evs.filter((e, i) => logs[i]?.r > 0 && e.outcome === "ok").map((e) => e.cpuTime);
+    if (ep.k >= 1 && !ep.path.startsWith("/build") && !ep.path.startsWith("/tiny")) {
+      row.firstRender = firstCpu;
+      row.laterMedian = laterCpu.length ? q(laterCpu, 0.5) : undefined;
+    }
     if (ep.k > 1 && okCpu.length) { row.perRenderMedian = r1(row.okMedian / ep.k); row.perRenderMin = r1(Math.min(...okCpu) / ep.k); }
     rows[ep.name] = row;
   }
@@ -194,6 +201,7 @@ async function main() {
   for (const [name, r] of Object.entries(rows)) {
     console.log(`${name.padEnd(20)}${pad(r.n, 4)}${pad(r.min, 6)}${pad(r.median, 6)}${pad(r.p90, 6)}${pad(r.max, 6)}${pad(r.okMedian, 7)}${pad(r.perRenderMedian, 6)}${pad(r.wallMedian, 9)}${pad(r.isolates, 6)}${pad(r.instantiated, 6)}  ${Object.entries(r.outcomes).map(([k, v]) => `${k} ${v}`).join(", ")}`);
   }
+  for (const [name, r] of Object.entries(rows)) if (r.firstRender?.length) console.log(`${name}: isolate's first render ${r.firstRender.join(", ")} ms; later requests median ${r.laterMedian ?? "-"} ms`);
   for (const [name, r] of Object.entries(rows)) for (const [m, c] of Object.entries(r.exceptions)) console.log(`exception x${c} in ${name}: ${m}`);
   console.log("ok med: median cpu of the requests that finished (outcome ok). /K: ok med / renders per request. isol: distinct isolates. inst: requests that instantiated the WASM.");
 

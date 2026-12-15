@@ -20,7 +20,8 @@
 // builds it logs `built: true`.
 //
 // Each request logs one JSON line (visible in `wrangler tail`): the isolate's random id, this
-// request's sequence number in that isolate, and whether the WASM was instantiated by it.
+// request's sequence number in that isolate, whether the WASM was instantiated by it, and how
+// many 1920x1080 renders the isolate had done before it (`r`).
 // Timers are frozen inside a Worker, so all timing comes from the tail's cpuTime/wallTime.
 import wasmModule from "../../packages/render/wasm/web/pigment_wasm_bg.wasm";
 import { PigmentCanvas, loadPigment } from "../../packages/render/src/internal.ts";
@@ -79,6 +80,7 @@ let seq = 0;
 let wasmReady = false;
 let cached: Uint8Array | undefined;
 let tiny: Uint8Array | undefined;
+let renders = 0; // 1920x1080 renders this isolate has done before this request
 
 export default {
   async fetch(req: Request): Promise<Response> {
@@ -95,6 +97,9 @@ export default {
     const n = Math.min(50, Math.max(1, Number(url.searchParams.get("n") ?? 1) | 0));
     const discard = url.searchParams.get("discard") === "1";
     log.inst = !wasmReady;
+    log.r = renders;
+    const big = ["/rgba", "/prebuilt", "/"].includes(url.pathname);
+    if (big) renders += n;
     const api = await loadPigment({ module: wasmModule });
     wasmReady = true;
     const commands = () => {
