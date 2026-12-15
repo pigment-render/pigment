@@ -6,20 +6,21 @@
 // and encodePng (plus profileTake and profileStages in the profile build). Each call copies its
 // inputs into linear memory (pg_alloc), calls the export, copies the output out, and frees it all.
 // A nonzero status means the output is an error message: it is thrown as an Error. A call that
-// does not return (a trap, or the runtime stopping it) marks the instance `broken`; `fresh(module)`
-// binds a new one.
+// does not return (a trap, or the runtime stopping it) marks the instance `broken`; `renew()`
+// replaces it in place with a new instance of the same module.
 
 const QUALITY = { fast: 0, exact: 1, turbo: 2 };
 const ENCODE = { small: 0, speed: 1 };
 const imports = { env: { performance_now: () => performance.now() } };
 const utf8 = new TextDecoder();
 
-function bind(x) {
+// `module`, the compiled .wasm `x` came from, lets `renew` replace a broken instance in place.
+function bind(x, module) {
   // Set for the length of each call into the instance and cleared only when the call returns. Still
   // set on entry means an earlier call never returned: it trapped, or the runtime stopped it mid-way
   // (a Worker killed for CPU time keeps its isolate and this flag). The instance's memory may then
   // be in any state (an allocation half made, the output slot held), so it is not used again:
-  // `broken` tells api.mjs to swap in a fresh instance (`fresh`).
+  // `broken` tells api.mjs to call `renew`.
   let busy = false;
   const mem = () => new Uint8Array(x.memory.buffer);
   const out = () => {
@@ -28,15 +29,24 @@ function bind(x) {
     x.pg_out_free();
     return o;
   };
-  // Copies each input (bytes, or a Uint32Array as its little-endian bytes) into memory, calls
-  // f(ptr, len, ...per input, ...rest), frees the inputs, and returns the output or throws it.
+  // An input as bytes: a Uint8Array as is, a Uint32Array as its little-endian bytes, another typed
+  // array or a plain array converted value by value (as copying it into memory always did).
+  // Anything else is refused here, before the instance is touched, so it stays usable.
+  const bytesOf = (a, i) => {
+    if (a instanceof Uint8Array) return a;
+    if (a instanceof Uint32Array) return new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    if ((ArrayBuffer.isView(a) && !(a instanceof DataView)) || Array.isArray(a)) return Uint8Array.from(a);
+    throw new TypeError(`input ${i} must be a Uint8Array or an array of bytes, got ${a === null ? "null" : Array.isArray(a) ? "an array" : typeof a}`);
+  };
+  // Copies each input into memory, calls f(ptr, len, ...per input, ...rest), frees the inputs,
+  // and returns the output or throws it.
   const call = (f, inputs, ...rest) => {
     if (busy) throw new Error("Pigment: this WASM instance stopped mid-call earlier and cannot be used again");
+    const bytes = inputs.map(bytesOf);
     busy = true;
     const held = [];
     // Anything thrown from here to the frees leaves `busy` set: the instance is not touched again.
-    for (let a of inputs) {
-      if (a instanceof Uint32Array) a = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    for (const a of bytes) {
       const p = x.pg_alloc(a.length) >>> 0;
       held.push(p, a.length);
       mem().set(a, p);
@@ -73,12 +83,20 @@ function bind(x) {
       return call((p, l) => x.pg_encode_png(p, l, +width, +height, +alpha, ec), [rgba]);
     },
   };
-  // True once a call has not returned (see `busy`): use `fresh` instead.
+  // True once a call has not returned (see `busy`).
   Object.defineProperty(api, "broken", { get: () => busy });
-  // A new instance of `module` (the compiled .wasm), bound the same way. Synchronous, so a call that
-  // finds this one broken can replace it on the spot (a compiled Module instantiates synchronously
-  // in Workers, Node and browsers).
-  api.fresh = (module) => bind(new WebAssembly.Instance(module, imports).exports);
+  // Whether `renew` can work: the glue was given the compiled module.
+  Object.defineProperty(api, "renewable", { get: () => module !== undefined });
+  // Replaces the instance in place with a new one of the same module: this object (cached by the
+  // loaders and by callers) keeps working, and nothing refers to the old instance or its memory
+  // any more, so the GC takes it. Synchronous, so a call that finds the instance broken can renew
+  // on the spot (a compiled Module instantiates synchronously in Workers, Node and browsers).
+  // If instantiating throws, the old one stays marked broken and the next call tries again.
+  api.renew = () => {
+    if (module === undefined) throw new Error("Pigment: this WASM instance stopped mid-call earlier and cannot be used again");
+    x = new WebAssembly.Instance(module, imports).exports;
+    busy = false;
+  };
   if (x.pg_profile_take) {
     api.profileTake = () => (x.pg_profile_take(), new Float64Array(out().buffer));
     api.profileStages = () => (x.pg_profile_stages(), utf8.decode(out()));

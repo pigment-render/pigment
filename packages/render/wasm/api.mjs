@@ -5,14 +5,13 @@ import { flattenExternals } from "./externals.mjs";
 const qualityName = (q) => (q === true ? "exact" : q === false || q === undefined ? "fast" : q);
 
 /**
- * `renew` (optional) returns a fresh bound instance. Before each call, an instance the glue marks
- * `broken` (an earlier call trapped, or was stopped mid-way, as when a Worker request is killed for
- * CPU time) is replaced with `renew()`, so the isolate's next request works. Without `renew`, the
- * glue's own error says the instance cannot be used again.
+ * Before each call, an instance the glue marks `broken` (an earlier call trapped, or was stopped
+ * mid-way, as when a Worker request is killed for CPU time) is renewed in place (`wasm.renew()`),
+ * so the isolate's next request works. A glue without a module to renew from throws its own error.
  */
-export function bindApi(wasm, renew) {
+export function bindApi(wasm) {
   const live = () => {
-    if (wasm.broken && renew) wasm = renew();
+    if (wasm.broken && wasm.renewable) wasm.renew();
     return wasm;
   };
   return {
