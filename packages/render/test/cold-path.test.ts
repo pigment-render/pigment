@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { checkColor, parseColor, parseRgb } from "../src/color";
 import { parsePath } from "../src/path";
 import { PigmentCanvas } from "../src/pigment-canvas";
+import { CommandWriter } from "../src/writer";
 import type { Paint, Shape } from "../src/canvas";
 
 // ---- the replaced code, verbatim apart from names ----
@@ -191,5 +192,59 @@ describe("the solid fill fast path", () => {
     for (let i = 0; i < 5000; i++) c.fill(i % 2 ? { kind: "rect", x: i, y: -i, w: 1, h: 1 } : { kind: "ellipse", cx: i, cy: i, rx: 1, ry: 1 }, { kind: "solid", color: "#fff" });
     // Header 20, End 1.
     expect(c.finish().cmds.length).toBe(20 + 2500 * 40 + 2500 * 44 + 1);
+  });
+});
+
+describe("the writer's buffer, reused across scenes", () => {
+  const scene = (c: PigmentCanvas, k: number) => {
+    for (let i = 0; i < 300; i++) c.fill({ kind: "ellipse", cx: i + k, cy: i, rx: 1, ry: 1 }, { kind: "solid", color: "#fff" }, { opacity: 0.5 });
+  };
+  const alone = (k: number) => {
+    const c = new PigmentCanvas(64, 64);
+    scene(c, k);
+    return [...c.finish().cmds];
+  };
+  it("a scene built after a bigger one gives the same bytes as built alone, and earlier outputs are not touched", () => {
+    const big = new PigmentCanvas(64, 64);
+    for (let i = 0; i < 5000; i++) big.fill({ kind: "rect", x: i, y: 0, w: 1, h: 1 }, { kind: "solid", color: "#123" });
+    const bigOut = big.finish().cmds;
+    const bigCopy = [...bigOut];
+    const want = alone(1);
+    for (let k = 0; k < 3; k++) expect(alone(1)).toEqual(want);
+    expect([...bigOut]).toEqual(bigCopy);
+  });
+  it("writers in progress at the same time do not share a buffer", () => {
+    const a = new PigmentCanvas(64, 64), b = new PigmentCanvas(64, 64);
+    for (let i = 0; i < 300; i++) {
+      a.fill({ kind: "ellipse", cx: i + 1, cy: i, rx: 1, ry: 1 }, { kind: "solid", color: "#fff" }, { opacity: 0.5 });
+      b.fill({ kind: "ellipse", cx: i + 2, cy: i, rx: 1, ry: 1 }, { kind: "solid", color: "#fff" }, { opacity: 0.5 });
+    }
+    const outA = [...a.finish().cmds];
+    // b is still writing when a gives its buffer back, and a new canvas takes it.
+    const c = new PigmentCanvas(64, 64);
+    scene(c, 3);
+    expect([...b.finish().cmds]).toEqual(alone(2));
+    expect(outA).toEqual(alone(1));
+    expect([...c.finish().cmds]).toEqual(alone(3));
+  });
+  it("a second finish appends another End without touching the first output or the next scene", () => {
+    const w = new CommandWriter(4, 4);
+    w.fill({ kind: "rect", x: 0, y: 0, w: 4, h: 4, rx: 0 }, { kind: "solid", color: [1, 1, 1, 1] }, 1);
+    const first = w.finish();
+    const firstCopy = [...first];
+    const next = new PigmentCanvas(64, 64); // takes the buffer w gave back
+    scene(next, 4);
+    const second = w.finish();
+    expect([...first]).toEqual(firstCopy);
+    expect([...second]).toEqual([...firstCopy, 0]);
+    expect([...next.finish().cmds]).toEqual(alone(4));
+  });
+  it("a scene that throws part way does not leave bytes in the next one", () => {
+    const bad = new PigmentCanvas(64, 64);
+    scene(bad, 9);
+    expect(() => bad.fill({ kind: "ellipse", cx: NaN, cy: 0, rx: 1, ry: 1 }, { kind: "solid", color: "#fff" })).toThrow();
+    expect(alone(5)).toEqual(alone(5));
+    const c = new PigmentCanvas(1, 1);
+    expect([...c.finish().cmds]).toEqual([0x50, 0x47, 0x4d, 0x31, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   });
 });

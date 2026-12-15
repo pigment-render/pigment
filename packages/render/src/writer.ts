@@ -44,15 +44,29 @@ const COORDS = [2, 2, 4, 6, 0];
 
 type Open = "group" | "mask" | "shape";
 
+/**
+ * The buffer the last finished writer grew to, kept for the next one, so a scene built again (each
+ * request of a Worker) does not grow a fresh buffer from 1 KB by doubling, allocating and copying
+ * each step. A writer takes it at construction and gives it back at `finish` (after copying its
+ * bytes out); a writer made while another holds it allocates its own, so writers in progress at
+ * the same time never share one.
+ */
+let spare: Uint8Array | undefined;
+/** The largest buffer kept for reuse (16 MiB): past it, a big scene's buffer goes to the GC. */
+const SPARE_MAX = 16 << 20;
+
 export class CommandWriter {
-  private buf = new Uint8Array(1024);
-  private view = new DataView(this.buf.buffer);
+  private buf: Uint8Array;
+  private view: DataView;
   private len = 0;
   private nextSlot = 0;
   private open: Open[] = [];
   private depth = 0;
 
   constructor(readonly width: number, readonly height: number, viewX = 0, viewY = 0) {
+    this.buf = spare ?? new Uint8Array(1024);
+    spare = undefined;
+    this.view = new DataView(this.buf.buffer);
     this.u8(0x50); this.u8(0x47); this.u8(0x4d); this.u8(0x31);
     this.u32(width);
     this.u32(height);
@@ -194,7 +208,14 @@ export class CommandWriter {
   finish(): Uint8Array {
     if (this.open.length) throw new Error(`command buffer: ${this.open.length} container(s) still open`);
     this.u8(OP.END);
-    return this.buf.slice(0, this.len);
+    const out = this.buf.slice(0, this.len);
+    // Bytes past `len` are never read (every write reserves first), so the buffer goes back as is.
+    if (this.buf.length <= SPARE_MAX && (spare === undefined || spare.length < this.buf.length)) spare = this.buf;
+    // This writer no longer holds the buffer it gave back: anything written after (a second
+    // `finish`) goes past the end of `out`, so it grows into a new buffer and `out` is untouched.
+    this.buf = out;
+    this.view = new DataView(out.buffer);
+    return out;
   }
 
   private push(kind: Open): void {
