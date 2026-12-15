@@ -18,4 +18,5 @@ export interface PigmentApi {
   encodePng(rgba: Uint8Array, width: number, height: number, alpha: boolean, encode: "small" | "speed"): Uint8Array;
 }
 
-export function bindApi(wasm: unknown): PigmentApi;
+/** `renew`, if given, returns a fresh bound instance; it replaces one the glue marks `broken` (a call that trapped or was stopped mid-way) before the next call. */
+export function bindApi(wasm: unknown, renew?: () => unknown): PigmentApi;

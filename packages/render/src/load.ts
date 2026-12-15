@@ -11,6 +11,13 @@
 //
 // Both builds come from `scripts/build-wasm.sh`. The result is cached per build: later calls get
 // the same instance (a `module` passed after the web build is loaded is ignored).
+//
+// An instance whose call never returned (a trap, or a Worker request killed for CPU time part way
+// through a render: the isolate lives on with the instance's memory in any state) is replaced on
+// the next call with a fresh instance of the same compiled module (api.mjs, `renew`). That needs
+// the module: the Node build reads its .wasm again; the web build keeps the `module` it was given
+// (bytes are compiled here first). The web build fetched by URL has no module to hand, so there a
+// broken instance throws instead.
 
 import { bindApi, type ExternalImage, type PigmentApi } from "../wasm/api.mjs";
 
@@ -54,8 +61,9 @@ function retryable(p: Promise<PigmentApi>, forget: () => void): Promise<PigmentA
 
 async function loadNode(): Promise<PigmentApi> {
   // A computed specifier keeps browser bundlers from pulling in a Node builtin.
-  const builtin = "node:module";
-  const { createRequire } = (await import(builtin)) as { createRequire(from: string): (id: string) => unknown };
+  const builtin = "node:module", fsName = "node:fs";
+  const { createRequire } = (await import(builtin)) as { createRequire(from: string): ((id: string) => unknown) & { resolve(id: string): string } };
+  const { readFileSync } = (await import(fsName)) as { readFileSync(path: string): Uint8Array };
   const require = createRequire(import.meta.url);
   let wasm: unknown;
   try {
@@ -63,8 +71,14 @@ async function loadNode(): Promise<PigmentApi> {
   } catch (e) {
     throw loadError(e, (e as { code?: string }).code === "MODULE_NOT_FOUND");
   }
-  return bindApi(wasm);
+  // Compiled only if an instance ever breaks.
+  let module: WebAssembly.Module | undefined;
+  const renew = () => (wasm as Fresh).fresh((module ??= new WebAssembly.Module(readFileSync(require.resolve("../wasm/node/pigment_wasm_bg.wasm")) as BufferSource)));
+  return bindApi(wasm, renew);
 }
+
+/** The glue's `fresh`: a new instance of the compiled module, bound. */
+interface Fresh { fresh(module: WebAssembly.Module): unknown }
 
 interface WebGlue {
   /** Instantiates the web build once (from `module`, or by fetching it) and returns its functions. */
@@ -80,5 +94,9 @@ async function loadWeb(module?: WebAssembly.Module | BufferSource): Promise<Pigm
     const code = (e as { code?: string }).code;
     throw loadError(e, code === "ERR_MODULE_NOT_FOUND" || /Cannot find module|Failed to fetch dynamically imported module/.test(String(e)));
   }
-  return bindApi(await glue.default(module));
+  // Keep a compiled module, to replace a broken instance with (bytes are compiled once, here).
+  if (module !== undefined && !(module instanceof WebAssembly.Module)) module = await WebAssembly.compile(module);
+  const wasm = await glue.default(module);
+  const compiled = module;
+  return bindApi(wasm, compiled ? () => (wasm as Fresh).fresh(compiled) : undefined);
 }
