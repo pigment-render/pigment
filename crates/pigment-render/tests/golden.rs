@@ -138,8 +138,10 @@ fn fast_and_exact_match_their_pins() {
 /// one level and reads the same against resvg: 53.56 dB, 99.736% within 2, max 4 (0xc3a16f51f09b744d
 /// at f4acee9). Round 19 T1 (the sky and the core shaded from a table, the core's coverage from
 /// the true circle: `crate::turbo_raster`) reads 53.55 dB, 99.737% within 2, max 4
-/// (0x11204ab4872f51b5 at c5362bf).
-const TURBO_NEBULA_1080P: u64 = 0x297fa18b9ab33f80;
+/// (0x11204ab4872f51b5 at c5362bf; 0x297fa18b9ab33f80 at a40510c). Round 20 U3 (the glows
+/// shaded from one table of their paint at opacity 1, the core's table made from it) reads the
+/// same: 53.55 dB, 99.737% within 2, max 4.
+const TURBO_NEBULA_1080P: u64 = 0xfea6155a311fc239;
 
 #[test]
 fn turbo_nebula_matches_its_pin_and_is_deterministic() {
