@@ -1185,11 +1185,11 @@ impl Inside {
     /// inside cells, at the sides of its box, are clear at 1080p, 4K and on the phone.
     fn partial_cells_empty(&self, alpha: &[f32], gw: usize) -> bool {
         let part = |f: f32| f > 0.0 && f < 1.0;
+        // Partly inside cells are at most a column or row past each end: only those are read.
+        let cols: Vec<usize> = (0..self.x.len()).filter(|&i| part(self.x[i])).collect();
         let rows = alpha.chunks(gw);
-        let cols_clear = rows
-            .clone()
-            .all(|row| row.iter().zip(&self.x).all(|(&a, &f)| !part(f) || a == 0.0));
-        cols_clear
+        rows.clone()
+            .all(|row| cols.iter().all(|&i| row.get(i).is_none_or(|&a| a == 0.0)))
             && rows
                 .zip(&self.y)
                 .all(|(row, &f)| !part(f) || row.iter().all(|&a| a == 0.0))
