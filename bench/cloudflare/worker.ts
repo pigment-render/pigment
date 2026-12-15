@@ -12,6 +12,8 @@
 //   /rgba?n=K           render only (no encode) of the cached command buffer, K times
 //   /prebuilt?n=K       renderPng of the cached command buffer, K times (render + encode)
 //   /                   build + renderPng, returns the PNG (the real request)
+//   /calib?kind=sha     SHA-256 of 16 MiB in native code (BoringSSL): CPU speed with no JIT involved
+//   /calib?kind=js      a 5M-step xorshift loop in JS (optimised on-stack within the request)
 //
 // `discard=1` returns the PNG (or RGBA) length instead of the body, keeping the 6.2 MB response
 // out of the request. The command buffer is built once per isolate and cached; the request that
@@ -56,6 +58,21 @@ function buildTiny(): Uint8Array {
   return c.finish().cmds;
 }
 
+// Calibration work with a fixed size, also timed on the Mac (README.md): its cpuTime ratio is the
+// machine's speed alone, with no WASM tiering in it.
+const SHA_BYTES = 16 << 20;
+let shaInput: Uint8Array | undefined;
+async function calib(kind: string): Promise<string> {
+  if (kind === "sha") {
+    shaInput ??= new Uint8Array(SHA_BYTES).fill(7);
+    const d = new Uint8Array(await crypto.subtle.digest("SHA-256", shaInput));
+    return String(d[0]);
+  }
+  let x = 2463534242 | 0;
+  for (let i = 0; i < 5_000_000; i++) { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; }
+  return String(x);
+}
+
 // Per-isolate state. Random values are not allowed in global scope, so the id is made lazily.
 let iso: string | undefined;
 let seq = 0;
@@ -74,6 +91,7 @@ export default {
       return new Response(body, { status, headers });
     };
     if (url.pathname === "/noop") return done("ok");
+    if (url.pathname === "/calib") return done(await calib(url.searchParams.get("kind") ?? "js"));
     const n = Math.min(50, Math.max(1, Number(url.searchParams.get("n") ?? 1) | 0));
     const discard = url.searchParams.get("discard") === "1";
     log.inst = !wasmReady;

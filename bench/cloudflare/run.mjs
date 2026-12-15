@@ -32,18 +32,22 @@ const GAP_MS = Number(opt("--gap", 250));
 const ONLY = opt("--only", undefined)?.split(",");
 
 // name, path, renders (or builds) per request: cpu/K is the per-render cost.
+// Order matters on the Free plan: once a Worker overruns 10 ms consistently, Cloudflare starts
+// stopping its requests (exceededCpu), so the real request goes before the heavy K-render probes.
 const ALL = [
   { name: "noop", path: "/noop", k: 0 },
   { name: "init", path: "/init", k: 0 },
   { name: "tiny", path: "/tiny?discard=1", k: 1 },
+  { name: "calib sha", path: "/calib?kind=sha", k: 0 },
+  { name: "calib js", path: "/calib?kind=js", k: 0 },
   { name: "build", path: "/build", k: 1 },
-  { name: "build n=10", path: "/build?n=10", k: 10 },
+  { name: "full discard", path: "/?discard=1", k: 1 },
+  { name: "full (PNG body)", path: "/", k: 1 },
   { name: "rgba (render only)", path: "/rgba?discard=1", k: 1 },
   { name: "prebuilt n=1", path: "/prebuilt?discard=1", k: 1 },
   { name: "prebuilt n=3", path: "/prebuilt?discard=1&n=3", k: 3 },
   { name: "prebuilt n=10", path: "/prebuilt?discard=1&n=10", k: 10 },
-  { name: "full discard", path: "/?discard=1", k: 1 },
-  { name: "full (PNG body)", path: "/", k: 1 },
+  { name: "build n=10", path: "/build?n=10", k: 10 },
 ];
 const ENDPOINTS = ONLY ? ALL.filter((e) => ONLY.includes(e.name)) : ALL;
 
@@ -155,8 +159,11 @@ async function main() {
     const ids = [...sent].filter(([, s]) => s.ep === ep).map(([id]) => id);
     const evs = ids.map((id) => events.get(id)).filter(Boolean);
     const cpu = evs.map((e) => e.cpuTime), wall = evs.map((e) => e.wallTime);
-    const outcomes = {};
-    for (const e of evs) outcomes[e.outcome] = (outcomes[e.outcome] ?? 0) + 1;
+    const outcomes = {}, exceptions = {};
+    for (const e of evs) {
+      outcomes[e.outcome] = (outcomes[e.outcome] ?? 0) + 1;
+      for (const x of e.exceptions ?? []) { const m = `${x.name}: ${x.message}`.slice(0, 120); exceptions[m] = (exceptions[m] ?? 0) + 1; }
+    }
     for (const id of ids.filter((x) => !events.has(x))) {
       const s = sent.get(id);
       const k = s.error ? "no event (fetch failed)" : s.status === 200 ? "no event" : `no event (HTTP ${s.status})`;
@@ -172,7 +179,7 @@ async function main() {
     const row = {
       path: ep.path, k: ep.k, n: cpu.length,
       min: cpu.length ? Math.min(...cpu) : undefined, median: cpu.length ? q(cpu, 0.5) : undefined, p90: cpu.length ? q(cpu, 0.9) : undefined,
-      max: cpu.length ? Math.max(...cpu) : undefined, wallMedian: wall.length ? q(wall, 0.5) : undefined, outcomes, isolates, instantiated: inst,
+      max: cpu.length ? Math.max(...cpu) : undefined, exceptions, wallMedian: wall.length ? q(wall, 0.5) : undefined, outcomes, isolates, instantiated: inst,
       okN: okCpu.length, okMedian: okCpu.length ? q(okCpu, 0.5) : undefined, okP90: okCpu.length ? q(okCpu, 0.9) : undefined,
       warmMedian: warmCpu.length ? q(warmCpu, 0.5) : undefined,
       clientMedian: r1(q(ids.map((id) => sent.get(id).clientMs).filter((x) => x !== undefined), 0.5)),
@@ -187,6 +194,7 @@ async function main() {
   for (const [name, r] of Object.entries(rows)) {
     console.log(`${name.padEnd(20)}${pad(r.n, 4)}${pad(r.min, 6)}${pad(r.median, 6)}${pad(r.p90, 6)}${pad(r.max, 6)}${pad(r.okMedian, 7)}${pad(r.perRenderMedian, 6)}${pad(r.wallMedian, 9)}${pad(r.isolates, 6)}${pad(r.instantiated, 6)}  ${Object.entries(r.outcomes).map(([k, v]) => `${k} ${v}`).join(", ")}`);
   }
+  for (const [name, r] of Object.entries(rows)) for (const [m, c] of Object.entries(r.exceptions)) console.log(`exception x${c} in ${name}: ${m}`);
   console.log("ok med: median cpu of the requests that finished (outcome ok). /K: ok med / renders per request. isol: distinct isolates. inst: requests that instantiated the WASM.");
 
   const allIsolates = new Set([...events.values()].map((e) => { try { return JSON.parse(e.logs?.[0]?.message?.[0]).iso; } catch { return undefined; } }).filter(Boolean)).size;
