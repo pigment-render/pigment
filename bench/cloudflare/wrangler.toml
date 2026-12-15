@@ -1,0 +1,9 @@
+# Pigment's Cloudflare CPU bench Worker. Deploy with `node bench/cloudflare/deploy.mjs` (it builds
+# the WASM and aliases `seedwall` to the Seedwall checkout); see README.md.
+# workers.dev only: no routes, custom domains, KV, R2 or secrets. The account comes from the
+# logged-in wrangler (or CLOUDFLARE_ACCOUNT_ID), never from this file.
+name = "pigment-cpu-test"
+main = "worker.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+# No nodejs_compat: the scene builder and @pigment/render's web path need no Node APIs.

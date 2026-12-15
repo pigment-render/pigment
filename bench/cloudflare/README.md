@@ -1,0 +1,111 @@
+# Cloudflare CPU bench
+
+Measures how much Cloudflare Workers CPU a fresh Seedwall wallpaper render costs: nebula violet
+1920x1080, Pigment WASM Turbo, PNG with `encode: "speed"`. The target is the Workers Free plan's
+10 ms of CPU per request. The numbers are Cloudflare's own `cpuTime` and `wallTime` per request,
+read from `wrangler tail`. The Worker cannot time itself: timers are frozen while it runs.
+
+The Worker, `pigment-cpu-test`, runs on workers.dev only. It has no routes, custom domains,
+storage or secrets. It bundles this repo's `packages/render` source and the web WASM build,
+plus Seedwall's real `nebula.draw`, so each round measures the current code.
+
+## Run
+
+```sh
+cd bench && npm install                      # wrangler is a bench devDependency
+npx wrangler login                           # once, as the account owner
+node cloudflare/run.mjs --deploy             # build the WASM, deploy, measure 40 requests per endpoint
+node cloudflare/run.mjs --requests 40        # measure the Worker as deployed
+node cloudflare/deploy.mjs                   # deploy only
+```
+
+Options for `run.mjs`:
+
+| option | meaning |
+|---|---|
+| `--requests N` | requests per endpoint (default 40) |
+| `--gap MS` | pause between requests (default 250) |
+| `--deploy` | run `deploy.mjs` first |
+| `--no-build` | with `--deploy`: skip `scripts/build-wasm.sh`, but fail if the WASM is older than the sources |
+| `--only a,b` | only these endpoints, by name |
+| `--no-save` | do not append to `results.jsonl` |
+
+Environment:
+
+- `SEEDWALL_DIR` is the Seedwall checkout whose `src/generators/nebula.ts` is bundled. The default is
+  `seedwall-pigment-nebula` next to this repo's main checkout.
+- `PIGMENT_CF_URL` is the Worker's URL. Without it, `run.mjs` reads `.local.json`, which `deploy.mjs` writes.
+
+`.local.json` and `.wrangler/` are git-ignored. The workers.dev URL contains the account's
+subdomain: never commit it, or an account ID, or an email. `results.jsonl` stores none of these.
+
+## What it does
+
+`run.mjs` works in these steps:
+
+1. Starts `wrangler tail pigment-cpu-test --format json`.
+2. Sends the requests for each endpoint, one at a time, a fixed gap apart. Each request has a unique `?id=` and opens its own connection.
+3. Stops the tail.
+4. Keeps only the events whose `id` this run sent, so any other traffic is ignored.
+5. Prints a table and appends one JSON line, with the git SHA and the date, to `results.jsonl`.
+
+The Worker logs one line per request, which the tail picks up. The line gives the isolate's
+random id, the request's sequence number in that isolate, and `inst` when the request
+instantiated the WASM. From these lines, the table counts how many isolates served each endpoint.
+
+| endpoint | path | measures |
+|---|---|---|
+| noop | `/noop` | the request baseline |
+| init | `/init` | `loadPigment` only: WASM instantiation on a fresh isolate, otherwise nothing |
+| tiny | `/tiny?discard=1` | a 64x64 render and encode: one cheap WASM call |
+| calib sha | `/calib?kind=sha` | SHA-256 of 16 MiB in native code: the machine's speed with no JIT in it |
+| calib js | `/calib?kind=js` | a 5M-step xorshift loop in JS, optimised within the request |
+| build | `/build` | scene building in JS (`PigmentCanvas` plus `nebula.draw`) |
+| build n=10 | `/build?n=10` | the scene built 10 times in one request (a JS JIT probe) |
+| rgba (render only) | `/rgba?discard=1` | `api.render` without encode, from a cached command buffer |
+| prebuilt n=1, 3, 10 | `/prebuilt?discard=1&n=K` | render and encode K times in one request (the WASM JIT probe) |
+| full discard | `/?discard=1` | build, render and encode, without the body |
+| full (PNG body) | `/` | the real request, returning a 6.2 MB PNG |
+
+The command buffer for `rgba` and `prebuilt` is built once per isolate and then cached. The
+request that builds it pays for the build and logs `built: true`.
+
+The endpoints run in the order above. On the Free plan, the heavy K-render probes push the Worker
+into consistent `exceededCpu`, so they go last, after the real request.
+
+The Worker also logs `r`, the number of 1920x1080 renders its isolate did before the request.
+`run.mjs` prints the cpu of each isolate's first render (`r = 0`) next to the median of later ones.
+That is the cold-code cost. A run started with `--deploy` begins on fresh isolates.
+
+Mac reference for the calibration work (Apple M4, Node 22): SHA-256 of 16 MiB takes 6 to 8 ms, and
+the JS loop takes 7.7 to 8.5 ms.
+
+Columns:
+
+- `min`, `med`, `p90` and `max` cover every request that has an event, including the ones stopped
+  for `exceededCpu`. Percentiles are nearest rank over the sorted values: the value at index
+  `round(p x (n - 1))`.
+- `ok med` is the median over requests that finished.
+- `/K` is `ok med` divided by the number of renders.
+
+If `/K` falls sharply as K grows, warm-up (tier-up) dominates a single render.
+
+## Caveats
+
+- **Plan.** On the Free plan, a request over 10 ms usually still finishes: each isolate has
+  "some built-in flexibility". A Worker that overruns consistently gets `exceededCpu` (error
+  1102), and that request's `cpuTime` stops at the cut-off. The table counts those requests
+  under outcomes, and the per-render figures leave them out. A paid plan, with a 30 s default,
+  gives full numbers for every request.
+- **Isolate spread.** Requests land on whichever isolate Cloudflare picks, often a new one,
+  so many requests run cold, unoptimised code. The `isol` and `inst` columns show how much
+  of a run was cold. The spread depends on traffic and placement, which you do not control.
+- **Noise.** The machines are shared, and the CPU type varies from one colo and server
+  generation to another. `cpuTime` comes in whole milliseconds. Compare medians over at least
+  40 requests, run a few minutes apart. Compare a single run only with a run from the same
+  colo and the same time of day.
+- **Body size.** `full (PNG body)` also moves 6.2 MB per request, so it is slow on a slow
+  link. Its `wallTime` includes streaming the body to the client. Its `cpuTime` does not
+  measurably include the body: it matches `full discard`.
+- **Connections.** Each request opens its own connection. On one kept-alive connection, the
+  tail stopped delivering most events after about ten requests.
