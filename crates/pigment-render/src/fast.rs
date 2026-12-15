@@ -842,19 +842,56 @@ fn bilinear(p: &[f32], from: &Grid, to: &Grid) -> Result<Vec<f32>, Error> {
     let ty = taps(to.y0, to.gh, from.y0, from.gh);
     // Along x, every row of `from`, then along y.
     let mut rows = zeros::<f32>(from.gh * to.gw)?;
+    let lerp = |src: &[f32], (k0, k1, w): (usize, usize, f32)| src[k0] + (src[k1] - src[k0]) * w;
+    let (tx4, txr) = tx.as_chunks::<4>();
     for (src, dst) in p.chunks_exact(from.gw).zip(rows.chunks_exact_mut(to.gw)) {
-        for (o, &(k0, k1, w)) in dst.iter_mut().zip(&tx) {
-            *o = src[k0] + (src[k1] - src[k0]) * w;
+        // Four values per loop step (constant offsets into the taps), for V8's baseline
+        // compiler (Liftoff), which does not unroll.
+        let (d4, dr) = dst.as_chunks_mut::<4>();
+        for (o, t) in d4.iter_mut().zip(tx4) {
+            *o = [
+                lerp(src, t[0]),
+                lerp(src, t[1]),
+                lerp(src, t[2]),
+                lerp(src, t[3]),
+            ];
+        }
+        for (o, &t) in dr.iter_mut().zip(txr) {
+            *o = lerp(src, t);
         }
     }
     let mut out = zeros::<f32>(to.len())?;
     for (dst, &(k0, k1, w)) in out.chunks_exact_mut(to.gw).zip(&ty) {
         let (a, b) = (&rows[k0 * to.gw..][..to.gw], &rows[k1 * to.gw..][..to.gw]);
-        for ((o, &a), &b) in dst.iter_mut().zip(a).zip(b) {
-            *o = a + (b - a) * w;
-        }
+        lerp_rows(dst, a, b, w);
     }
     Ok(out)
+}
+
+/// `dst = a + (b - a) w`, value by value: sixteen values per step, as four vectors of the same
+/// lane-wise sums (so V8's baseline compiler, Liftoff, runs a quarter of the loop steps), then
+/// the rest one at a time.
+fn lerp_rows(dst: &mut [f32], a: &[f32], b: &[f32], w: f32) {
+    let n = dst.len();
+    let (a, b) = (&a[..n], &b[..n]);
+    let wv = F4::splat(w);
+    let (d16, dt) = dst.as_chunks_mut::<16>();
+    let (a16, at) = a.as_chunks::<16>();
+    let (b16, bt) = b.as_chunks::<16>();
+    for ((o, a), b) in d16.iter_mut().zip(a16).zip(b16) {
+        let (o, a, b) = (
+            o.as_chunks_mut::<4>().0,
+            a.as_chunks::<4>().0,
+            b.as_chunks::<4>().0,
+        );
+        for i in 0..4 {
+            let (a, b) = (F4::load(&a[i]), F4::load(&b[i]));
+            o[i] = a.add(b.sub(a).mul(wv)).to_array();
+        }
+    }
+    for ((o, &a), &b) in dt.iter_mut().zip(at).zip(bt) {
+        *o = a + (b - a) * w;
+    }
 }
 
 /// Whether the blur of `buf` (on `g`) by `sigma` (Turbo's passes with `turbo`) reaches the
@@ -1919,14 +1956,32 @@ impl XRows {
         for (pi, u) in up.iter_mut().enumerate() {
             let [r0, r1, r2, r3] = ks.map(|k| &self.planes[k][pi].as_chunks::<4>().0[g0..g1]);
             let out = &mut u.as_chunks_mut::<4>().0[g0..g1];
-            // Zipped, so the loop indexes nothing (one bounds check per access in wasm).
-            for ((((o, a), b), c), d) in out.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3) {
-                *o = F4::load(a)
+            let sum = |a: &[f32; 4], b: &[f32; 4], c: &[f32; 4], d: &[f32; 4]| {
+                F4::load(a)
                     .mul(w[0])
                     .add(F4::load(b).mul(w[1]))
                     .add(F4::load(c).mul(w[2]))
                     .add(F4::load(d).mul(w[3]))
-                    .to_array();
+                    .to_array()
+            };
+            // Sixteen pixels per step, then the rest four at a time: a step's loads are constant
+            // offsets from one pointer per row, so V8's baseline compiler (Liftoff, which does
+            // not unroll) pays its per-iteration cost a quarter as often. Zipped, so the loops
+            // index nothing (one bounds check per access in wasm).
+            let n = out.len();
+            let (o16, ot) = out.as_chunks_mut::<4>();
+            fn q(r: &[[f32; 4]], n: usize) -> (&[[[f32; 4]; 4]], &[[f32; 4]]) {
+                r[..n].as_chunks::<4>()
+            }
+            let ((a16, at), (b16, bt)) = (q(r0, n), q(r1, n));
+            let ((c16, ct), (d16, dt)) = (q(r2, n), q(r3, n));
+            for ((((o, a), b), c), d) in o16.iter_mut().zip(a16).zip(b16).zip(c16).zip(d16) {
+                for i in 0..4 {
+                    o[i] = sum(&a[i], &b[i], &c[i], &d[i]);
+                }
+            }
+            for ((((o, a), b), c), d) in ot.iter_mut().zip(at).zip(bt).zip(ct).zip(dt) {
+                *o = sum(a, b, c, d);
             }
         }
         (s0, s1)
@@ -2044,8 +2099,15 @@ fn each_block<const N: usize>(
     if f0 < f1 {
         let n = f1 - f0;
         let ins = srcs.map(|v| &v[f0 * 4 - s0..][..n * 4].as_chunks::<4>().0[..n]);
-        for (j, blk) in blocks[f0..f1].iter_mut().enumerate() {
-            *blk = kernel(load(blk), ins.map(|v| F4::load(&v[j]))).map(F4::to_array);
+        // Two blocks per step (see `XRows::row`), then the odd one.
+        let (pairs, odd) = blocks[f0..f1].as_chunks_mut::<2>();
+        for (j, blk) in pairs.iter_mut().enumerate() {
+            for (h, blk) in blk.iter_mut().enumerate() {
+                *blk = kernel(load(blk), ins.map(|v| F4::load(&v[2 * j + h]))).map(F4::to_array);
+            }
+        }
+        if let [blk] = odd {
+            *blk = kernel(load(blk), ins.map(|v| F4::load(&v[n - 1]))).map(F4::to_array);
         }
     }
     // The blocks the span only partly covers, at its ends (one when it is inside a block).
@@ -4408,6 +4470,102 @@ mod tests {
                         merge(o, ua);
                     }
                 }
+            }
+        }
+    }
+
+    /// `lerp_rows` (sixteen values per step as vectors, then one at a time) gives each value as
+    /// the scalar `a + (b - a) w` does, bit for bit, at every length from 0 to 70 (empty, under
+    /// one step, whole steps, and steps plus a rest), with zeros, negative zeros and weights 0
+    /// and 1 among the values.
+    #[test]
+    fn lerp_rows_matches_the_scalar_lerp() {
+        let mut rng = crate::rng::Rng::new(5.0);
+        let mut v = |lo: f32, hi: f32| -> f32 {
+            match (rng.next() * 8.0) as u32 {
+                0 => 0.0,
+                1 => -0.0,
+                _ => lo + rng.next() as f32 * (hi - lo),
+            }
+        };
+        for n in 0..=70 {
+            for w in [0.0, 1.0, 0.25, v(0.0, 1.0)] {
+                let a: Vec<f32> = (0..n).map(|_| v(-3.0, 3.0)).collect();
+                let b: Vec<f32> = (0..n).map(|_| v(-3.0, 3.0)).collect();
+                let mut got = vec![f32::NAN; n];
+                lerp_rows(&mut got, &a, &b, w);
+                for i in 0..n {
+                    let want = a[i] + (b[i] - a[i]) * w;
+                    assert_eq!(got[i].to_bits(), want.to_bits(), "n {n} w {w} i {i}");
+                }
+            }
+        }
+    }
+
+    /// `bilinear` (its x pass four values per step, its y pass through `lerp_rows`) gives the
+    /// same bits as the one-value-at-a-time form, on grids 1 to 23 cells wide and 1 to 5 high,
+    /// to grids of every width from 1 to 23 (whole steps and rests, one cell, a grid to itself).
+    #[test]
+    fn bilinear_matches_the_value_at_a_time_form() {
+        let mut rng = crate::rng::Rng::new(9.0);
+        let reference = |p: &[f32], from: &Grid, to: &Grid| -> Vec<f32> {
+            let taps =
+                |o_to: f64, n_to: usize, o_from: f64, n_from: usize| -> Vec<(usize, usize, f32)> {
+                    (0..n_to)
+                        .map(|i| {
+                            let c = o_to + (i as f64 + 0.5) * to.s as f64;
+                            let pos = ((c - o_from) / from.s as f64 - 0.5)
+                                .clamp(0.0, (n_from - 1) as f64);
+                            let k = (pos.floor() as usize).min(n_from.saturating_sub(2));
+                            let k1 = (k + 1).min(n_from - 1);
+                            (k, k1, (pos - k as f64).clamp(0.0, 1.0) as f32)
+                        })
+                        .collect()
+                };
+            let tx = taps(to.x0, to.gw, from.x0, from.gw);
+            let ty = taps(to.y0, to.gh, from.y0, from.gh);
+            let mut rows = vec![0f32; from.gh * to.gw];
+            for (src, dst) in p.chunks_exact(from.gw).zip(rows.chunks_exact_mut(to.gw)) {
+                for (o, &(k0, k1, w)) in dst.iter_mut().zip(&tx) {
+                    *o = src[k0] + (src[k1] - src[k0]) * w;
+                }
+            }
+            let mut out = vec![0f32; to.gw * to.gh];
+            for (dst, &(k0, k1, w)) in out.chunks_exact_mut(to.gw).zip(&ty) {
+                let (a, b) = (&rows[k0 * to.gw..][..to.gw], &rows[k1 * to.gw..][..to.gw]);
+                for ((o, &a), &b) in dst.iter_mut().zip(a).zip(b) {
+                    *o = a + (b - a) * w;
+                }
+            }
+            out
+        };
+        for case in 0..400 {
+            let (fw, fh) = (1 + case % 23, 1 + case % 5);
+            let tw = 1 + (case * 7) % 23;
+            let th = 1 + (case * 3) % 6;
+            let from = Grid {
+                x0: -3.0,
+                y0: 2.0,
+                s: 6,
+                gw: fw,
+                gh: fh,
+            };
+            let s = [2, 3, 6][case % 3];
+            let to = Grid {
+                x0: -3.0 + rng.next() * 4.0,
+                y0: 2.0 - rng.next() * 4.0,
+                s,
+                gw: tw,
+                gh: th,
+            };
+            let p: Vec<f32> = (0..fw * fh)
+                .map(|_| rng.next() as f32 * 2.0 - 0.5)
+                .collect();
+            let got = bilinear(&p, &from, &to).unwrap();
+            let want = reference(&p, &from, &to);
+            assert_eq!(got.len(), want.len());
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "case {case} at {i}");
             }
         }
     }
