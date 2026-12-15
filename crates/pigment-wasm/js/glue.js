@@ -75,12 +75,17 @@ function bind(x, module) {
     renderPngFlat(cmds, q, extRgba, extMeta, encode, alpha) {
       const ec = encoding(encode);
       const qc = quality(q);
-      const fn = (cp, cl, ap, al, bp, bl) => x.pg_render_png(cp, cl, qc, ap, al, bp, bl, ec, +alpha);
+      // Scalars are coerced here, before `call` marks the instance busy: a value whose coercion
+      // throws (a BigInt, a Symbol, a throwing valueOf) is a plain error, not a broken instance.
+      const af = +alpha;
+      const fn = (cp, cl, ap, al, bp, bl) => x.pg_render_png(cp, cl, qc, ap, al, bp, bl, ec, af);
       return call(fn, [cmds, extRgba, meta32(extMeta)]);
     },
     encodePng(rgba, width, height, alpha, encode) {
       const ec = encoding(encode);
-      return call((p, l) => x.pg_encode_png(p, l, +width, +height, +alpha, ec), [rgba]);
+      // As in renderPngFlat: coerced before the call.
+      const w = +width, h = +height, af = +alpha;
+      return call((p, l) => x.pg_encode_png(p, l, w, h, af, ec), [rgba]);
     },
   };
   // True once a call has not returned (see `busy`).

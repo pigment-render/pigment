@@ -105,6 +105,23 @@ describe("glue.js: wrong inputs are refused before the instance is touched", () 
     }
     expect(api.renderPng(smoke(), "turbo", [], "speed", false)).toEqual(ref.png);
   });
+  it("scalars whose coercion throws (BigInt, Symbol, a throwing valueOf) give a clean error and leave it usable", () => {
+    const g = bind(fresh().x, module);
+    const renew = vi.spyOn(g, "renew");
+    const throwing = { valueOf() { throw new Error("valueOf threw"); } };
+    const scalars: [string, unknown, RegExp | ErrorConstructor][] = [["a BigInt", 64n, TypeError], ["a Symbol", Symbol("w"), TypeError], ["a throwing valueOf", throwing, /valueOf threw/]];
+    for (const [what, v, err] of scalars) {
+      expect(() => g.encodePng(ref.rgba, v as number, 48, true, "speed"), `width ${what}`).toThrow(err);
+      expect(() => g.encodePng(ref.rgba, 64, v as number, true, "speed"), `height ${what}`).toThrow(err);
+      expect(() => g.encodePng(ref.rgba, 64, 48, v as boolean, "speed"), `alpha ${what}`).toThrow(err);
+      expect(() => g.renderPngFlat(smoke(), "turbo", ...none(), "speed", v as boolean), `renderPng alpha ${what}`).toThrow(err);
+      expect(g.broken, what).toBe(false);
+    }
+    expect(g.encodePng(ref.rgba, 64, 48, true, "speed")).toEqual(ref.enc);
+    expect(g.renderPngFlat(smoke(), "turbo", ...none(), "speed", false)).toEqual(ref.png);
+    expect(renew).not.toHaveBeenCalled();
+  });
+
   it("still takes plain arrays and other typed arrays of bytes, as before", () => {
     const g = bind(fresh().x, module);
     const rgba = ref.rgba;
