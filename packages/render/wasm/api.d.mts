@@ -18,4 +18,5 @@ export interface PigmentApi {
   encodePng(rgba: Uint8Array, width: number, height: number, alpha: boolean, encode: "small" | "speed"): Uint8Array;
 }
 
+/** Renews (in place) an instance the glue marks `broken` (a call that trapped or was stopped mid-way) before the next call. */
 export function bindApi(wasm: unknown): PigmentApi;

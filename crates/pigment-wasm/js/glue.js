@@ -5,14 +5,23 @@
 // bind(exports) gives the functions packages/render/wasm/api.mjs calls: renderFlat, renderPngFlat
 // and encodePng (plus profileTake and profileStages in the profile build). Each call copies its
 // inputs into linear memory (pg_alloc), calls the export, copies the output out, and frees it all.
-// A nonzero status means the output is an error message: it is thrown as an Error.
+// A nonzero status means the output is an error message: it is thrown as an Error. A call that
+// does not return (a trap, or the runtime stopping it) marks the instance `broken`; `renew()`
+// replaces it in place with a new instance of the same module.
 
 const QUALITY = { fast: 0, exact: 1, turbo: 2 };
 const ENCODE = { small: 0, speed: 1 };
 const imports = { env: { performance_now: () => performance.now() } };
 const utf8 = new TextDecoder();
 
-function bind(x) {
+// `module`, the compiled .wasm `x` came from, lets `renew` replace a broken instance in place.
+function bind(x, module) {
+  // Set for the length of each call into the instance and cleared only when the call returns. Still
+  // set on entry means an earlier call never returned: it trapped, or the runtime stopped it mid-way
+  // (a Worker killed for CPU time keeps its isolate and this flag). The instance's memory may then
+  // be in any state (an allocation half made, the output slot held), so it is not used again:
+  // `broken` tells api.mjs to call `renew`.
+  let busy = false;
   const mem = () => new Uint8Array(x.memory.buffer);
   const out = () => {
     const p = x.pg_out_ptr() >>> 0;
@@ -20,24 +29,34 @@ function bind(x) {
     x.pg_out_free();
     return o;
   };
-  // Copies each input (bytes, or a Uint32Array as its little-endian bytes) into memory, calls
-  // f(ptr, len, ...per input, ...rest), frees the inputs, and returns the output or throws it.
+  // An input as bytes: a Uint8Array as is, a Uint32Array as its little-endian bytes, another typed
+  // array or a plain array converted value by value (as copying it into memory always did).
+  // Anything else is refused here, before the instance is touched, so it stays usable.
+  const bytesOf = (a, i) => {
+    if (a instanceof Uint8Array) return a;
+    if (a instanceof Uint32Array) return new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    if ((ArrayBuffer.isView(a) && !(a instanceof DataView)) || Array.isArray(a)) return Uint8Array.from(a);
+    throw new TypeError(`input ${i} must be a Uint8Array or an array of bytes, got ${a === null ? "null" : Array.isArray(a) ? "an array" : typeof a}`);
+  };
+  // Copies each input into memory, calls f(ptr, len, ...per input, ...rest), frees the inputs,
+  // and returns the output or throws it.
   const call = (f, inputs, ...rest) => {
+    if (busy) throw new Error("Pigment: this WASM instance stopped mid-call earlier and cannot be used again");
+    const bytes = inputs.map(bytesOf);
+    busy = true;
     const held = [];
-    try {
-      for (let a of inputs) {
-        if (a instanceof Uint32Array) a = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-        const p = x.pg_alloc(a.length) >>> 0;
-        held.push(p, a.length);
-        mem().set(a, p);
-      }
-      const status = f(...held, ...rest);
-      const o = out();
-      if (status) throw new Error(utf8.decode(o));
-      return o;
-    } finally {
-      for (let i = 0; i < held.length; i += 2) x.pg_free(held[i], held[i + 1]);
+    // Anything thrown from here to the frees leaves `busy` set: the instance is not touched again.
+    for (const a of bytes) {
+      const p = x.pg_alloc(a.length) >>> 0;
+      held.push(p, a.length);
+      mem().set(a, p);
     }
+    const status = f(...held, ...rest);
+    const o = out();
+    for (let i = 0; i < held.length; i += 2) x.pg_free(held[i], held[i + 1]);
+    busy = false;
+    if (status) throw new Error(utf8.decode(o));
+    return o;
   };
   const code = (table, v, what) => {
     const c = Object.hasOwn(table, v) ? table[v] : undefined;
@@ -56,13 +75,32 @@ function bind(x) {
     renderPngFlat(cmds, q, extRgba, extMeta, encode, alpha) {
       const ec = encoding(encode);
       const qc = quality(q);
-      const fn = (cp, cl, ap, al, bp, bl) => x.pg_render_png(cp, cl, qc, ap, al, bp, bl, ec, +alpha);
+      // Scalars are coerced here, before `call` marks the instance busy: a value whose coercion
+      // throws (a BigInt, a Symbol, a throwing valueOf) is a plain error, not a broken instance.
+      const af = +alpha;
+      const fn = (cp, cl, ap, al, bp, bl) => x.pg_render_png(cp, cl, qc, ap, al, bp, bl, ec, af);
       return call(fn, [cmds, extRgba, meta32(extMeta)]);
     },
     encodePng(rgba, width, height, alpha, encode) {
       const ec = encoding(encode);
-      return call((p, l) => x.pg_encode_png(p, l, +width, +height, +alpha, ec), [rgba]);
+      // As in renderPngFlat: coerced before the call.
+      const w = +width, h = +height, af = +alpha;
+      return call((p, l) => x.pg_encode_png(p, l, w, h, af, ec), [rgba]);
     },
+  };
+  // True once a call has not returned (see `busy`).
+  Object.defineProperty(api, "broken", { get: () => busy });
+  // Whether `renew` can work: the glue was given the compiled module.
+  Object.defineProperty(api, "renewable", { get: () => module !== undefined });
+  // Replaces the instance in place with a new one of the same module: this object (cached by the
+  // loaders and by callers) keeps working, and nothing refers to the old instance or its memory
+  // any more, so the GC takes it. Synchronous, so a call that finds the instance broken can renew
+  // on the spot (a compiled Module instantiates synchronously in Workers, Node and browsers).
+  // If instantiating throws, the old one stays marked broken and the next call tries again.
+  api.renew = () => {
+    if (module === undefined) throw new Error("Pigment: this WASM instance stopped mid-call earlier and cannot be used again");
+    x = new WebAssembly.Instance(module, imports).exports;
+    busy = false;
   };
   if (x.pg_profile_take) {
     api.profileTake = () => (x.pg_profile_take(), new Float64Array(out().buffer));

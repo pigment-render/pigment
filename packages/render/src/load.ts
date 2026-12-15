@@ -11,6 +11,11 @@
 //
 // Both builds come from `scripts/build-wasm.sh`. The result is cached per build: later calls get
 // the same instance (a `module` passed after the web build is loaded is ignored).
+//
+// An instance whose call never returned (a trap, or a Worker request killed for CPU time part way
+// through a render: the isolate lives on with the instance's memory in any state) is replaced in
+// place on the next call with a new instance of the same compiled module, which both builds' glue
+// keeps (crates/pigment-wasm/js/glue.js `renew`, api.mjs).
 
 import { bindApi, type ExternalImage, type PigmentApi } from "../wasm/api.mjs";
 
