@@ -57,13 +57,25 @@ const soft: Draw = (c) => {
   c.grain({ source: { type: "fractalNoise", baseFrequency: 0.85, octaves: 2, seed: 3, stitch: true }, matrix: [2.4, 0, 0, 0, -0.7, 2.4, 0, 0, 0, -0.7, 2.4, 0, 0, 0, -0.7, 0, 0, 0, 0, 0.5], tile: { w: 64, h: 64 } });
 };
 
-const cases: [string, Draw, number, number, Quality[]][] = [
+// The violet scene two pixels larger, seen through a view one pixel in on each axis (pass the
+// view to the canvas): a crop whose anchor is odd, so the cell grid's origin sits three pixels
+// before pixel 0 (`coarse::Cells::new`: `ox = oy = -3`) and Turbo's final pass runs its odd phase
+// (`d0 = 3`) along x, and its rows' other weighting along y; every other case has view (0, 0),
+// `d0 = 2`. The scene is larger so its backdrop still covers the canvas and the frame stays on
+// the cell grid (at view (1, 1) on its own size it does not).
+const violetCrop: Draw = (c) => {
+  const p = resolveParams(nebula, "violet") as Parameters<typeof nebulaDraw>[0];
+  nebulaDraw(p, { w: c.width + 2, h: c.height + 2 }, createRng(p.seed), c);
+};
+
+const cases: [string, Draw, number, number, Quality[], { x: number; y: number }?][] = [
   ["violet", violet, 480, 270, ["fast", "turbo", "exact"]],
   ["violet", violet, 1001, 667, ["fast", "turbo", "exact"]],
   ["violet", violet, 1920, 1080, ["fast", "turbo"]],
   ["violet", violet, 1179, 2556, ["fast", "turbo"]],
   ["soft", soft, 640, 360, ["fast", "turbo", "exact"]],
   ["soft", soft, 333, 190, ["fast", "turbo", "exact"]],
+  ["violet crop 1,1", violetCrop, 481, 271, ["turbo"], { x: 1, y: 1 }],
 ];
 
 const sha = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex").slice(0, 32);
@@ -76,10 +88,10 @@ beforeAll(async () => {
 
 describe("WASM output bytes (pinned in wasm-bytes.json)", () => {
   const seen: Record<string, string> = {};
-  for (const [name, draw, w, h, qualities] of cases)
+  for (const [name, draw, w, h, qualities, view] of cases)
     for (const q of qualities)
       it(`${name} ${w}x${h} ${q}`, { timeout: 60_000 }, () => {
-        const c = new PigmentCanvas(w, h);
+        const c = new PigmentCanvas(w, h, view);
         draw(c);
         const { cmds } = c.finish();
         const outputs: [string, Uint8Array][] = [
