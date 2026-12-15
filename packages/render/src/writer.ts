@@ -44,15 +44,29 @@ const COORDS = [2, 2, 4, 6, 0];
 
 type Open = "group" | "mask" | "shape";
 
+/**
+ * The buffer the last finished writer grew to, kept for the next one, so a scene built again (each
+ * request of a Worker) does not grow a fresh buffer from 1 KB by doubling, allocating and copying
+ * each step. A writer takes it at construction and gives it back at `finish` (after copying its
+ * bytes out); a writer made while another holds it allocates its own, so writers in progress at
+ * the same time never share one.
+ */
+let spare: Uint8Array | undefined;
+/** The largest buffer kept for reuse (16 MiB): past it, a big scene's buffer goes to the GC. */
+const SPARE_MAX = 16 << 20;
+
 export class CommandWriter {
-  private buf = new Uint8Array(1024);
-  private view = new DataView(this.buf.buffer);
+  private buf: Uint8Array;
+  private view: DataView;
   private len = 0;
   private nextSlot = 0;
   private open: Open[] = [];
   private depth = 0;
 
   constructor(readonly width: number, readonly height: number, viewX = 0, viewY = 0) {
+    this.buf = spare ?? new Uint8Array(1024);
+    spare = undefined;
+    this.view = new DataView(this.buf.buffer);
     this.u8(0x50); this.u8(0x47); this.u8(0x4d); this.u8(0x31);
     this.u32(width);
     this.u32(height);
@@ -74,14 +88,15 @@ export class CommandWriter {
    * A number that is not finite goes through `fill`, which throws part way as it always has.
    */
   fillSolid(kind: 1 | 2, a: number, b: number, c: number, d: number, e: number, r: number, g: number, bl: number, alpha: number): void {
-    if (!(Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c) && Number.isFinite(d) && Number.isFinite(e) && Number.isFinite(alpha))) {
+    // `v - v === 0` is Number.isFinite for a number, without a call (cold code is interpreted).
+    if (!(a - a === 0 && b - b === 0 && c - c === 0 && d - d === 0 && e - e === 0 && alpha - alpha === 0)) {
       const shape: WShape = kind === 1 ? { kind: "rect", x: a, y: b, w: c, h: d, rx: e } : { kind: "ellipse", cx: a, cy: b, rx: c, ry: d };
       this.fill(shape, { kind: "solid", color: [r, g, bl, alpha] }, 1);
       return;
     }
     // Op, shape kind, 4 or 5 numbers, paint kind, 4 channels, opacity, no transform.
     const n = kind === 1 ? 44 : 40;
-    this.reserve(n);
+    if (this.len + n > this.buf.length) this.reserve(n);
     const v = this.view;
     let at = this.len;
     this.buf[at] = OP.FILL;
@@ -109,8 +124,9 @@ export class CommandWriter {
     this.f32(style.width);
     this.u8(style.cap);
     this.u8(style.join);
-    this.u32(style.dash.length);
-    for (const d of style.dash) this.f32(d);
+    const dash = style.dash;
+    this.u32(dash.length);
+    for (let i = 0; i < dash.length; i++) this.f32(dash[i]!);
     this.f32(style.dashOffset);
     this.f32(opacity);
     this.optMatrix(transform);
@@ -148,10 +164,12 @@ export class CommandWriter {
   beginNoiseLayers(o: WNoise): void {
     this.push("shape");
     this.u8(OP.NOISE_LAYERS);
-    this.u32(o.sources.length);
-    for (const s of o.sources) this.source(s);
-    this.u32(o.layers.length);
-    for (const l of o.layers) {
+    const { sources, layers } = o;
+    this.u32(sources.length);
+    for (let i = 0; i < sources.length; i++) this.source(sources[i]!);
+    this.u32(layers.length);
+    for (let i = 0; i < layers.length; i++) {
+      const l = layers[i]!;
       this.u32(l.source);
       this.colorMatrix(l.matrix);
       this.f32(l.opacity);
@@ -190,7 +208,14 @@ export class CommandWriter {
   finish(): Uint8Array {
     if (this.open.length) throw new Error(`command buffer: ${this.open.length} container(s) still open`);
     this.u8(OP.END);
-    return this.buf.slice(0, this.len);
+    const out = this.buf.slice(0, this.len);
+    // Bytes past `len` are never read (every write reserves first), so the buffer goes back as is.
+    if (this.buf.length <= SPARE_MAX && (spare === undefined || spare.length < this.buf.length)) spare = this.buf;
+    // This writer no longer holds the buffer it gave back: anything written after (a second
+    // `finish`) goes past the end of `out`, so it grows into a new buffer and `out` is untouched.
+    this.buf = out;
+    this.view = new DataView(out.buffer);
+    return out;
   }
 
   private push(kind: Open): void {
@@ -249,16 +274,16 @@ export class CommandWriter {
   private optMatrix(m?: Matrix): void {
     if (!m) { this.u8(0); return; }
     this.u8(1);
-    for (const v of m) this.f32(v);
+    for (let i = 0; i < m.length; i++) this.f32(m[i]!);
   }
 
   private colorMatrix(m: readonly number[]): void {
     if (m.length !== 20) throw new Error(`colour matrix: needs 20 numbers, got ${m.length}`);
-    for (const v of m) this.f32(v);
+    for (let i = 0; i < 20; i++) this.f32(m[i]!);
   }
 
   private color(c: Rgba): void {
-    for (const v of c) this.f32(v);
+    for (let i = 0; i < c.length; i++) this.f32(c[i]!);
   }
 
   private source(s: WSource): void {
@@ -286,7 +311,8 @@ export class CommandWriter {
         const { verbs, coords } = s.path;
         this.u32(verbs.length);
         let k = 0;
-        for (const v of verbs) {
+        for (let j = 0; j < verbs.length; j++) {
+          const v = verbs[j]!;
           this.u8(v);
           const n = COORDS[v];
           if (n === undefined) throw new Error(`path: unknown verb ${v}`);
@@ -301,7 +327,8 @@ export class CommandWriter {
     this.u8(spread);
     this.optMatrix(transform);
     this.u32(stops.length);
-    for (const s of stops) {
+    for (let i = 0; i < stops.length; i++) {
+      const s = stops[i]!;
       this.f32(s.offset);
       this.color(s.color);
     }

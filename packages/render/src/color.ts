@@ -1,10 +1,26 @@
 // Colour strings of the contract: "#rgb" or "#rrggbb".
+//
+// Parsed by character code, without a regular expression: a fresh request runs this cold, and a
+// regex is compiled on its first use.
 
-const HEX = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+/** The value of hex digit `c` (a char code), or -1 for anything else: the class [0-9a-fA-F]. */
+function hexDigit(c: number): number {
+  if (c >= 48 && c <= 57) return c - 48;
+  if (c >= 97 && c <= 102) return c - 87;
+  if (c >= 65 && c <= 70) return c - 55;
+  return -1;
+}
+
+/** "#" then 3 or 6 hex digits, nothing else (the old /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/). */
+function isHex(c: unknown): c is string {
+  if (typeof c !== "string" || (c.length !== 4 && c.length !== 7) || c.charCodeAt(0) !== 35) return false;
+  for (let i = 1; i < c.length; i++) if (hexDigit(c.charCodeAt(i)) < 0) return false;
+  return true;
+}
 
 /** Throws unless `c` is "#rgb" or "#rrggbb". Returns it unchanged. */
 export function checkColor(c: string): string {
-  if (typeof c !== "string" || !HEX.test(c)) throw new Error(`colour must be "#rgb" or "#rrggbb", got ${JSON.stringify(c)}`);
+  if (!isHex(c)) throw new Error(`colour must be "#rgb" or "#rrggbb", got ${JSON.stringify(c)}`);
   return c;
 }
 
@@ -19,8 +35,9 @@ export function parseRgb(c: string): readonly [number, number, number] {
   if (rgb === undefined) {
     // Only a valid colour gets in.
     checkColor(c);
-    const h = c.length === 4 ? [...c.slice(1)].map((d) => d + d).join("") : c.slice(1);
-    rgb = [parseInt(h.slice(0, 2), 16) / 255, parseInt(h.slice(2, 4), 16) / 255, parseInt(h.slice(4, 6), 16) / 255];
+    // A channel is its two digits (or one digit twice, for "#rgb") as a byte.
+    const ch = (i: number): number => (c.length === 4 ? hexDigit(c.charCodeAt(i + 1)) * 17 : hexDigit(c.charCodeAt(2 * i + 1)) * 16 + hexDigit(c.charCodeAt(2 * i + 2)));
+    rgb = [ch(0) / 255, ch(1) / 255, ch(2) / 255];
     if (parsed.size >= PARSED_MAX) parsed.clear();
     parsed.set(c, rgb);
   }

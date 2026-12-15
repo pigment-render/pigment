@@ -115,7 +115,7 @@ export function parsePath(d: string): PathData {
     s.skipSpace();
     if (s.done()) break;
     const ch = s.peek();
-    if (/[A-Za-z]/.test(ch)) { cmd = ch; s.next(); }
+    if (isLetter(ch.charCodeAt(0))) { cmd = ch; s.next(); }
     else if (!cmd) s.fail("expected a command");
     else if (cmd === "Z" || cmd === "z") s.fail("expected a command after Z");
     else if (cmd === "M") cmd = "L"; // pairs after a moveto are linetos
@@ -165,6 +165,20 @@ export function parsePath(d: string): PathData {
   return rec.data();
 }
 
+// Characters by code, without regular expressions: a fresh request runs the parser cold, and a
+// regex is compiled on its first use.
+
+/** [A-Za-z]. */
+const isLetter = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+/** \d (ASCII digits only, as in a regex). */
+const isDigit = (c: number): boolean => c >= 48 && c <= 57;
+/** [\s,]: a comma, or a regex's \s (ASCII whitespace, NBSP, the Unicode spaces, line and paragraph separators, BOM). */
+function isSpaceOrComma(c: number): boolean {
+  if (c === 32 || c === 44 || (c >= 9 && c <= 13)) return true;
+  if (c < 0xa0) return false;
+  return c === 0xa0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff;
+}
+
 class Scanner {
   private i = 0;
   constructor(private readonly d: string) {}
@@ -172,13 +186,34 @@ class Scanner {
   peek(): string { return this.d[this.i]!; }
   next(): void { this.i++; }
   fail(why: string): never { throw new Error(`path: ${why} at ${this.i} in "${this.d.length > 60 ? this.d.slice(0, 60) + "..." : this.d}"`); }
-  skipSpace(): void { while (this.i < this.d.length && /[\s,]/.test(this.d[this.i]!)) this.i++; }
+  skipSpace(): void { while (this.i < this.d.length && isSpaceOrComma(this.d.charCodeAt(this.i))) this.i++; }
+  /** A number as /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?/ matches it (the longest such prefix). */
   num(): number {
     this.skipSpace();
-    const m = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?/.exec(this.d.slice(this.i));
-    if (!m) this.fail("expected a number");
-    this.i += m[0].length;
-    return Number(m[0]);
+    const d = this.d, start = this.i;
+    // charCodeAt past the end is NaN, which no test below accepts.
+    let i = start;
+    let c = d.charCodeAt(i);
+    if (c === 43 || c === 45) c = d.charCodeAt(++i);
+    if (isDigit(c)) {
+      do c = d.charCodeAt(++i); while (isDigit(c));
+      if (c === 46) do c = d.charCodeAt(++i); while (isDigit(c));
+    } else if (c === 46 && isDigit(d.charCodeAt(i + 1))) {
+      i++;
+      do c = d.charCodeAt(++i); while (isDigit(c));
+    } else this.fail("expected a number");
+    // An exponent counts only with at least one digit.
+    if (c === 101 || c === 69) {
+      let j = i + 1;
+      const s = d.charCodeAt(j);
+      if (s === 43 || s === 45) j++;
+      if (isDigit(d.charCodeAt(j))) {
+        do j++; while (isDigit(d.charCodeAt(j)));
+        i = j;
+      }
+    }
+    this.i = i;
+    return Number(d.slice(start, i));
   }
   flag(): boolean {
     this.skipSpace();
