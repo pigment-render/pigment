@@ -1175,6 +1175,25 @@ impl Inside {
             y_hi,
         }
     }
+
+    /// Whether `alpha` (on a grid `gw` cells wide) is 0 in every cell partly inside the box.
+    /// Turbo's fewer blur passes ([`blur::turbo_passes`]) need that: a cell partly inside is
+    /// scaled by its share after each pass, and with two passes instead of five, content in
+    /// such a cell came out up to 14 levels off at the edge (Task 11 round 20 U1: the bench
+    /// noise texture at 1280 x 1040, opaque to its box, whose last row of step 3 cells is two
+    /// thirds inside, against 6 with five passes). The nebula's gas has none there: its partly
+    /// inside cells, at the sides of its box, are clear at 1080p, 4K and on the phone.
+    fn partial_cells_empty(&self, alpha: &[f32], gw: usize) -> bool {
+        let part = |f: f32| f > 0.0 && f < 1.0;
+        let rows = alpha.chunks(gw);
+        let cols_clear = rows
+            .clone()
+            .all(|row| row.iter().zip(&self.x).all(|(&a, &f)| !part(f) || a == 0.0));
+        cols_clear
+            && rows
+                .zip(&self.y)
+                .all(|(row, &f)| !part(f) || row.iter().all(|&a| a == 0.0))
+    }
 }
 
 /// A Fast group layer (see the module docs). With `direct` set (no mask follows) and one flat
@@ -2642,11 +2661,15 @@ fn turbo_holds_edges(turbo: bool, s: usize, sigma: f32) -> bool {
 /// 46.9 dB at step 3; the nebula's makes 0.05).
 ///
 /// Step 2 becomes 4 (twice as coarse) where the blur `sigma` is at least
-/// [`TURBO_STEP4_SIGMA`], 0.6 deviations per cell (Task 11 round 19, T4: the nebula's filaments
-/// at 1080p, sigma 2.7). Round 14 measured 12 levels off at the nebula's canvas edge for that,
-/// before Turbo held the coarser layers' edge cells ([`turbo_holds_edges`]); held, the worst
-/// is 10 (Milky Way 1080p, which reads 9 at step 3) and the phone nebula 9. The bench noise
-/// texture at 4K (sigma 2, 0.5 deviations per cell) read 14 at step 4, so it stays at 3.
+/// [`TURBO_STEP4_SIGMA`], about 0.66 deviations per cell (Task 11 round 19, T4: the nebula's
+/// filaments at 1080p, sigma 2.7). Round 14 measured 12 levels off at the nebula's canvas edge
+/// for that, before Turbo held the coarser layers' edge cells ([`turbo_holds_edges`]); held, the
+/// worst is 10 (Milky Way 1080p, which reads 9 at step 3) and the phone nebula 9. The bench
+/// noise texture at 4K (sigma 2, 0.5 deviations per cell) read 14 at step 4, so it stays at 3.
+/// Round 20 U1's margin check: from sigma 2.4, Milky Way at 1366 x 1024 (sigma 2.56) read 11
+/// against 10 at step 3 and at 1706 x 960 (sigma 2.4) 13 against 12; from 2.6, at 1680 x 1050
+/// (sigma 2.625) 11 against 10. From 2.65 (a short side of 1060 for the nebula) every size
+/// measured, 1060 to 1200 short, reads 10 or below.
 fn turbo_step(s: usize, src: &NoiseSource, user: geom::Transform, sigma: f32) -> usize {
     let (sx, sy) = user.get_scale();
     let f = (src.base_frequency[0] / sx)
@@ -2670,7 +2693,7 @@ const TURBO_COARSEN_MAX: usize = 4;
 const TURBO_CYCLES: f32 = 0.25;
 
 /// See [`turbo_step`]: the least blur (device pixels) for step 4 in place of 2.
-const TURBO_STEP4_SIGMA: f32 = 2.4;
+const TURBO_STEP4_SIGMA: f32 = 2.65;
 
 /// The grid step of a noise layer blurred by `blur` (1 when it is not blurred).
 fn layer_step(blur: f32) -> usize {
@@ -2902,14 +2925,18 @@ pub(crate) fn noise_layers(
         if l.blur >= blur::MIN_SIGMA {
             let hold = turbo_holds_edges(ctx.turbo, s, l.blur);
             let inside = Inside::new(g, b);
+            let few = ctx.turbo
+                && planes
+                    .last()
+                    .is_some_and(|a| inside.partial_cells_empty(a, g.gw));
             let cut = planes
                 .last()
-                .is_some_and(|a| touches(a, g, l.blur, &inside, ctx.turbo));
+                .is_some_and(|a| touches(a, g, l.blur, &inside, few));
             for p in planes.iter_mut() {
-                grid_blur(p, g, l.blur, &inside, &mut tmp, ctx.turbo);
+                grid_blur(p, g, l.blur, &inside, &mut tmp, few);
             }
             if cut {
-                edge = normalise_edges(&mut planes, g, l.blur, &inside, b, (hold, ctx.turbo));
+                edge = normalise_edges(&mut planes, g, l.blur, &inside, b, (hold, few));
             } else {
                 for p in planes.iter_mut() {
                     extend_edges(p, g, &inside, hold);
@@ -3886,6 +3913,12 @@ mod tests {
             turbo_step(2, &src(0.003, 3), id.own(), TURBO_STEP4_SIGMA),
             4
         );
+        // The nebula's filaments with a short side of 1050 (sigma 2.625), 1024 (2.56) and 960
+        // (2.4) stay on step 3 (round 20 U1's margin check); 1060 (2.65) goes to step 4.
+        assert_eq!(turbo_step(2, &src(0.006173, 4), id.own(), 2.625), 3);
+        assert_eq!(turbo_step(2, &src(0.006173, 4), id.own(), 2.56), 3);
+        assert_eq!(turbo_step(2, &src(0.006173, 4), id.own(), 2.4), 3);
+        assert_eq!(turbo_step(2, &src(0.006173, 4), id.own(), 2.65), 4);
         // The effects tests' gas: 0.3 cycles a pixel in its finest octave.
         assert_eq!(turbo_step(2, &src(0.037, 4), id.own(), 2.7), 2);
         // Frequencies are in user units: a scene drawn at twice the size has noise half as fast.
@@ -3917,6 +3950,33 @@ mod tests {
             ),
             2
         );
+    }
+
+    /// Turbo's fewer blur passes need every cell partly inside the box clear (round 20 U1): a
+    /// box ending two thirds of the way into a step 3 cell, with content there or not.
+    #[test]
+    fn fewer_passes_only_with_clear_partial_cells() {
+        let b = Bounds {
+            x0: 0,
+            y0: 0,
+            x1: 30,
+            y1: 29,
+        };
+        let g = Grid::covering(b, 3, (0.0, 0.0));
+        let inside = Inside::new(&g, b);
+        assert!(inside.y.iter().any(|&f| f > 0.0 && f < 1.0));
+        assert!(inside.x.iter().all(|&f| f <= 0.0 || f >= 1.0));
+        let row_of = |j: usize| (0..g.gw).map(move |i| j * g.gw + i);
+        let last = inside.y.iter().rposition(|&f| f > 0.0).unwrap();
+        // Content only in whole cells: fewer passes.
+        let mut a = vec![0f32; g.len()];
+        for k in row_of(last - 1) {
+            a[k] = 0.5;
+        }
+        assert!(inside.partial_cells_empty(&a, g.gw));
+        // One cell of the partial row with content: Fast's five.
+        a[row_of(last).nth(4).unwrap()] = 0.01;
+        assert!(!inside.partial_cells_empty(&a, g.gw));
     }
 
     /// Turbo's pass kernels (round 19, T4): the nebula's filament blur at 1080p (sigma 2.7 on
