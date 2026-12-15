@@ -597,8 +597,6 @@ pub(crate) struct Upsampler<'a> {
     turbo: bool,
     /// Turbo: `hs` in [`fixed::Q`]ths of a level, by row index modulo 2.
     hq: [(usize, Vec<Q4>); 2],
-    /// Turbo: the two cell rows an output row reads, mixed along y.
-    mixed: Vec<Q4>,
 }
 
 impl<'a> Upsampler<'a> {
@@ -620,7 +618,6 @@ impl<'a> Upsampler<'a> {
         Upsampler {
             turbo,
             hq: [qrow(), qrow()],
-            mixed: vec![[0; 4]; q],
             cells,
             gw: g.gw,
             gh: g.gh,
@@ -725,8 +722,12 @@ impl<'a> Upsampler<'a> {
         let (a, b) = (&self.hq[ka % 2].1, &self.hq[kb % 2].1);
         // The nearer cell row weighs 3/4.
         let (light, heavy) = if wa < 0.5 { (a, b) } else { (b, a) };
-        fixed::mix_rows(light, heavy, &mut self.mixed);
-        fixed::upsample_row(&self.mixed, (-self.ox) as usize, &mut out[..self.width * 4]);
+        fixed::upsample_rows(
+            light,
+            heavy,
+            (-self.ox) as usize,
+            &mut out[..self.width * 4],
+        );
     }
 
     /// Output row `y` (device) into `out` (`width` premultiplied RGBA8 pixels).
