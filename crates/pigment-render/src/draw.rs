@@ -42,11 +42,38 @@ pub(crate) fn fill(
     let Some(ts) = full_transform(opts, base) else {
         return;
     };
+    let cmd_paint = paint;
     if let &Shape::Ellipse { cx, cy, rx, ry } = shape
         && rx > 0.0
         && ry > 0.0
         && let Some(paint) = raster_paint(paint, opts.opacity, ts)
-        && let Some(o) = raster::Outline::ellipse_within(
+    {
+        // In Turbo a small solid one (a star) goes straight from its arcs to its spans, with
+        // the exact path's bytes, and a radial one fading at its rim (a glow, the core) is
+        // shaded from a table of its paint at opacity 1, scaled per pixel: one table for every
+        // glow (`crate::turbo_raster`).
+        if turbo_raster::on() {
+            let done = match &paint {
+                raster::Paint::Solid(c) => turbo_raster::star(canvas, (cx, cy, rx, ry), ts, *c),
+                raster::Paint::Radial(g) => {
+                    let at_one = || match raster_paint(cmd_paint, 1.0, ts) {
+                        Some(raster::Paint::Radial(g1)) => Some((g1, unit(opts.opacity))),
+                        _ => None,
+                    };
+                    turbo_raster::ellipse(canvas, cx, cy, rx, ry, ts, g, at_one)
+                }
+                raster::Paint::Gradient(_) => false,
+            };
+            if done {
+                // The device area of the ellipse's box, as near as the outline's (rotated or
+                // skewed: the transform's determinant).
+                profile::retag(&p, || {
+                    area_stage((4.0 * rx * ry * (ts.sx * ts.sy - ts.kx * ts.ky)).abs())
+                });
+                return;
+            }
+        }
+        if let Some(o) = raster::Outline::ellipse_within(
             cx,
             cy,
             rx,
@@ -58,24 +85,20 @@ pub(crate) fn fill(
                 raster::Paint::Solid(_) => raster::MAX_SOLID_SIDE,
                 raster::Paint::Radial(_) | raster::Paint::Gradient(_) => raster::MAX_RADIAL_SIDE,
             },
-        )
-    {
-        // An ellipse inside the pixmap with a solid paint, or a small one with a simple radial
-        // paint: tiny-skia's bytes without its general pipeline (`crate::raster`). In Turbo a
-        // radial one fading at its rim is shaded from a table (`crate::turbo_raster`).
-        profile::retag(&p, || area_stage(o.area));
-        if turbo_raster::on() {
-            let done = match &paint {
-                raster::Paint::Solid(c) => turbo_raster::dot(canvas, &o, *c),
-                raster::Paint::Radial(g) => turbo_raster::ellipse(canvas, cx, cy, rx, ry, ts, g),
-                raster::Paint::Gradient(_) => false,
-            };
-            if done {
+        ) {
+            // An ellipse inside the pixmap with a solid paint, or a small one with a simple radial
+            // paint: tiny-skia's bytes without its general pipeline (`crate::raster`). In Turbo a
+            // solid one `star` declined (a degenerate arc) keeps them by `dot`.
+            profile::retag(&p, || area_stage(o.area));
+            if let raster::Paint::Solid(c) = paint
+                && turbo_raster::on()
+                && turbo_raster::dot(canvas, &o, c)
+            {
                 return;
             }
+            raster::fill(canvas, &o, &paint);
+            return;
         }
-        raster::fill(canvas, &o, &paint);
-        return;
     }
     if let &Shape::Rect { x, y, w, h, rx } = shape
         && rx.max(0.0) == 0.0
