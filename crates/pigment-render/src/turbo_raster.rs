@@ -1118,8 +1118,8 @@ mod tests {
                 2 => geom::Transform::from_translate(rng.range(-2.0, 2.0) as f32, 0.37),
                 3 => geom::Transform::from_row(
                     rng.range(0.5, 1.5) as f32,
-                    0.0,
-                    0.0,
+                    rng.range(-0.6, 0.6) as f32,
+                    rng.range(-0.6, 0.6) as f32,
                     rng.range(0.5, 1.5) as f32,
                     rng.range(-3.0, 3.0) as f32,
                     rng.range(-3.0, 3.0) as f32,

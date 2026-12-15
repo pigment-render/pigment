@@ -56,17 +56,20 @@ pub(crate) fn fill(
             let done = match &paint {
                 raster::Paint::Solid(c) => turbo_raster::star(canvas, (cx, cy, rx, ry), ts, *c),
                 raster::Paint::Radial(g) => {
-                    let unit = || match raster_paint(cmd_paint, 1.0, ts) {
+                    let at_one = || match raster_paint(cmd_paint, 1.0, ts) {
                         Some(raster::Paint::Radial(g1)) => Some((g1, unit(opts.opacity))),
                         _ => None,
                     };
-                    turbo_raster::ellipse(canvas, cx, cy, rx, ry, ts, g, unit)
+                    turbo_raster::ellipse(canvas, cx, cy, rx, ry, ts, g, at_one)
                 }
                 raster::Paint::Gradient(_) => false,
             };
             if done {
-                // The device box's area, as near as the outline's.
-                profile::retag(&p, || area_stage((4.0 * rx * ry * ts.sx * ts.sy).abs()));
+                // The device area of the ellipse's box, as near as the outline's (rotated or
+                // skewed: the transform's determinant).
+                profile::retag(&p, || {
+                    area_stage((4.0 * rx * ry * (ts.sx * ts.sy - ts.kx * ts.ky)).abs())
+                });
                 return;
             }
         }
