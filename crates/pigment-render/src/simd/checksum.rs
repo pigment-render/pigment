@@ -182,7 +182,7 @@ mod imp {
             let (mut v1, mut ps) = (u32x4_splat(0), u32x4_splat(0));
             let (mut c0, mut c1) = (u16x8_splat(0), u16x8_splat(0));
             let (mut c2, mut c3) = (u16x8_splat(0), u16x8_splat(0));
-            for [x, y] in run {
+            let mut step = |[x, y]: &[[u8; 16]; 2]| {
                 // SAFETY: `x` and `y` are 16 readable bytes each; wasm loads need no alignment.
                 let (x, y) = unsafe {
                     (
@@ -201,6 +201,18 @@ mod imp {
                 c1 = u16x8_add(c1, u16x8_extend_high_u8x16(x));
                 c2 = u16x8_add(c2, u16x8_extend_low_u8x16(y));
                 c3 = u16x8_add(c3, u16x8_extend_high_u8x16(y));
+            };
+            // Four pairs per loop step: the same sums in the same order, with a quarter of the
+            // loop overhead under V8's baseline compiler (Liftoff), which does not unroll.
+            let (quads, rest) = run.as_chunks::<4>();
+            for q in quads {
+                step(&q[0]);
+                step(&q[1]);
+                step(&q[2]);
+                step(&q[3]);
+            }
+            for p in rest {
+                step(p);
             }
             let cols = u32x4_add(
                 u32x4_add(weigh(c0, w0), weigh(c1, w1)),

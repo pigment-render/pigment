@@ -290,16 +290,28 @@ mod imp {
                 (i16x8_add_sat(three(l), mid), i16x8_add_sat(l, three(mid)))
             }
         };
+        // Two passes per loop step, then the odd one: V8's baseline compiler (Liftoff) does
+        // not unroll, and pays for each step's loop-carried values.
+        let (o32, o16r) = o16.as_chunks_mut::<2>();
+        let m = o32.len() * 2;
         if even {
-            for (i, o) in o16.iter_mut().enumerate() {
-                let (e, od) = four(i, true);
-                store(o, pack(e, od));
+            for (i, o) in o32.iter_mut().enumerate() {
+                let (e, od) = four(2 * i, true);
+                store(&mut o[0], pack(e, od));
+                let (e, od) = four(2 * i + 1, true);
+                store(&mut o[1], pack(e, od));
             }
         } else {
-            for (i, o) in o16.iter_mut().enumerate() {
-                let (e, od) = four(i, false);
-                store(o, pack(e, od));
+            for (i, o) in o32.iter_mut().enumerate() {
+                let (e, od) = four(2 * i, false);
+                store(&mut o[0], pack(e, od));
+                let (e, od) = four(2 * i + 1, false);
+                store(&mut o[1], pack(e, od));
             }
+        }
+        if let [o] = o16r {
+            let (e, od) = four(m, even);
+            store(o, pack(e, od));
         }
         let rest = tail.len() & !3;
         if rest > 0 {

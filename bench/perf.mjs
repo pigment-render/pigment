@@ -5,6 +5,11 @@
 //   node bench/perf.mjs                  per-stage table, total, fidelity against resvg-js
 //   node bench/perf.mjs --gate           also exits 0 only when total <= 5.0 ms AND the bar holds
 //   node bench/perf.mjs --row "1" "PNG"  also prints a docs/perf-log.md row for that round and change
+//   node bench/perf.mjs --liftoff        the same measurement with V8's WASM baseline compiler only:
+//                                        re-runs itself in a child node with `--liftoff-only`
+//                                        (TurboFan never compiles WASM), the tier Cloudflare's
+//                                        Workers appear to run Pigment in (round 21). Combines with
+//                                        the flags above.
 //
 // Total = building the command buffer in JS (PigmentCanvas, as the benchmark's draw time counts
 // it) + `renderPng` (decode, draw, encode, copy out), on the production build (scripts/build-wasm.sh).
@@ -12,6 +17,7 @@
 // add a little time of their own; "boundary" is that call's wall time not inside any stage
 // (Pigment's own JS glue, the copy of the PNG out to JS).
 // Env: SEEDWALL_DIR, as for bench/run.mjs.
+import { spawnSync } from "node:child_process";
 import { readdirSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -21,6 +27,15 @@ import { meetsBar, BAR } from "./check.mjs";
 import { fidelity, median, time } from "./measure.mjs";
 
 const argv = process.argv.slice(2);
+// `--liftoff`: re-run this script in a child node whose WASM never tiers up. `--liftoff-only` is
+// the V8 flag that does it (Node 22's V8); `--liftoff --no-wasm-tier-up` does not, as dynamic
+// tiering still tiers hot functions up.
+const LIFTOFF_FLAG = "--liftoff-only";
+const liftoff = process.execArgv.includes(LIFTOFF_FLAG);
+if (argv.includes("--liftoff") && !liftoff) {
+  const child = spawnSync(process.execPath, [...process.execArgv, LIFTOFF_FLAG, fileURLToPath(import.meta.url), ...argv.filter((a) => a !== "--liftoff")], { stdio: "inherit" });
+  process.exit(child.status ?? 1);
+}
 const gate = argv.includes("--gate");
 const rowAt = argv.indexOf("--row");
 const RUNS = { warmups: 2, runs: 9 };
@@ -113,6 +128,7 @@ function pngMatches(bytes, rgba) {
 const f2 = (v) => v.toFixed(2);
 const NAME = { fast: "Fast", exact: "Exact", turbo: "Turbo" }[QUALITY];
 console.log(`nebula violet ${W}x${H}, Pigment WASM ${NAME}, encode "speed", median of ${RUNS.runs} after ${RUNS.warmups} warm-ups (ms)`);
+console.log(`WASM tier: ${liftoff ? `Liftoff only (node ${LIFTOFF_FLAG})` : "V8 default (Liftoff, then TurboFan for hot functions)"}`);
 console.log("\nper stage (profile build):");
 for (const [n, v] of Object.entries(stageMs)) console.log(`  ${n.padEnd(12)} ${f2(v).padStart(8)}`);
 const stageSum = Object.values(stageMs).reduce((a, b) => a + b, 0);
