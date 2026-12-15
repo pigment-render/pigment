@@ -61,13 +61,25 @@ export class PigmentCanvas implements Canvas {
   }
 
   fill(shape: Shape, paint: Paint, opts?: DrawOpts): void {
-    // The common case (most of a scene's fills: stars, dots), written without its objects.
-    if (paint.kind === "solid" && !opts?.transform && (shape.kind === "ellipse" || shape.kind === "rect")) {
-      const rgb = parseRgb(paint.color);
-      const alpha = solidOpacity(paint.opacity, opts?.opacity);
-      if (shape.kind === "ellipse") this.out.fillSolid(2, q(shape.cx), q(shape.cy), q(shape.rx), q(shape.ry), 0, rgb[0], rgb[1], rgb[2], alpha);
-      else this.out.fillSolid(1, q(shape.x), q(shape.y), q(shape.w), q(shape.h), q(shape.rx ?? 0), rgb[0], rgb[1], rgb[2], alpha);
-      return;
+    // The common case (most of a scene's fills: stars, dots), written without its objects. A fresh
+    // request runs this in V8's interpreter, where each call costs more than its arithmetic, so q()
+    // is written out (the same expression) and solidOpacity is skipped when neither opacity is set
+    // (it gives 1 then).
+    if (paint.kind === "solid" && (opts == null || !opts.transform)) {
+      if (shape.kind === "ellipse") {
+        const rgb = parseRgb(paint.color);
+        const po = paint.opacity, dop = opts == null ? undefined : opts.opacity;
+        const alpha = po === undefined && dop === undefined ? 1 : solidOpacity(po, dop);
+        this.out.fillSolid(2, Math.round(shape.cx * 100) / 100, Math.round(shape.cy * 100) / 100, Math.round(shape.rx * 100) / 100, Math.round(shape.ry * 100) / 100, 0, rgb[0], rgb[1], rgb[2], alpha);
+        return;
+      }
+      if (shape.kind === "rect") {
+        const rgb = parseRgb(paint.color);
+        const po = paint.opacity, dop = opts == null ? undefined : opts.opacity;
+        const alpha = po === undefined && dop === undefined ? 1 : solidOpacity(po, dop);
+        this.out.fillSolid(1, q(shape.x), q(shape.y), q(shape.w), q(shape.h), q(shape.rx ?? 0), rgb[0], rgb[1], rgb[2], alpha);
+        return;
+      }
     }
     const s = this.shape(shape);
     const [p, opacity] = this.paintAndOpacity(paint, s, opts?.opacity);
