@@ -8,11 +8,14 @@
   "scripts": {
     "bench": "node run.mjs",
     "check": "node run.mjs --check",
-    "report": "node report.mjs"
+    "report": "node report.mjs",
+    "cf:deploy": "node cloudflare/deploy.mjs",
+    "cf:run": "node cloudflare/run.mjs"
   },
   "devDependencies": {
     "@resvg/resvg-js": "2.6.2",
     "@resvg/resvg-wasm": "^2.6.2",
-    "tsx": "^4.20.0"
+    "tsx": "^4.20.0",
+    "wrangler": "^4.173.1"
   }
 }
