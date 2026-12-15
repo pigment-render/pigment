@@ -58,6 +58,8 @@ instantiated the WASM. From these lines, the table counts how many isolates serv
 | noop | `/noop` | the request baseline |
 | init | `/init` | `loadPigment` only: WASM instantiation on a fresh isolate, otherwise nothing |
 | tiny | `/tiny?discard=1` | a 64x64 render and encode: one cheap WASM call |
+| calib sha | `/calib?kind=sha` | SHA-256 of 16 MiB in native code: the machine's speed with no JIT in it |
+| calib js | `/calib?kind=js` | a 5M-step xorshift loop in JS, optimised within the request |
 | build | `/build` | scene building in JS (`PigmentCanvas` plus `nebula.draw`) |
 | build n=10 | `/build?n=10` | the scene built 10 times in one request (a JS JIT probe) |
 | rgba (render only) | `/rgba?discard=1` | `api.render` without encode, from a cached command buffer |
@@ -67,6 +69,16 @@ instantiated the WASM. From these lines, the table counts how many isolates serv
 
 The command buffer for `rgba` and `prebuilt` is built once per isolate and then cached. The
 request that builds it pays for the build and logs `built: true`.
+
+The endpoints run in the order above. On the Free plan, the heavy K-render probes push the Worker
+into consistent `exceededCpu`, so they go last, after the real request.
+
+The Worker also logs `r`, the number of 1920x1080 renders its isolate did before the request.
+`run.mjs` prints the cpu of each isolate's first render (`r = 0`) next to the median of later ones.
+That is the cold-code cost. A run started with `--deploy` begins on fresh isolates.
+
+Mac reference for the calibration work (Apple M4, Node 22): SHA-256 of 16 MiB takes 6 to 8 ms, and
+the JS loop takes 7.7 to 8.5 ms.
 
 Columns:
 
@@ -90,4 +102,7 @@ If `/K` falls sharply as K grows, warm-up (tier-up) dominates a single render.
   40 requests, run a few minutes apart. Compare a single run only with a run from the same
   colo and the same time of day.
 - **Body size.** `full (PNG body)` also moves 6.2 MB per request, so it is slow on a slow
-  link. Its `wallTime` includes streaming the body to the client.
+  link. Its `wallTime` includes streaming the body to the client. Its `cpuTime` does not
+  measurably include the body: it matches `full discard`.
+- **Connections.** Each request opens its own connection. On one kept-alive connection, the
+  tail stopped delivering most events after about ten requests.
