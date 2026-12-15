@@ -319,7 +319,7 @@ const PINS: [[u64; 3]; CASES as usize] = [
     [0x81300e2bb66e4459, 0x81300e2bb66e4459, 0xb6dad837a8b41dd2], // 3
     [0x377448f405fdc2b3, 0x377448f405fdc2b3, 0x377448f405fdc2b3], // 4
     [0x391a32a1294b8220, 0x391a32a1294b8220, 0x391a32a1294b8220], // 5
-    [0x4f268e76be1cb890, 0x4f268e76be1cb890, 0x7ef46aa66c7f8d64], // 6
+    [0x4f268e76be1cb890, 0x5124c304b8af406b, 0x7ef46aa66c7f8d64], // 6
     [0xf09adb0e2c84a140, 0xf09adb0e2c84a140, 0xf09adb0e2c84a140], // 7
     [0xb7b6d957b73fa298, 0xb7b6d957b73fa298, 0xb7b6d957b73fa298], // 8
     [0xe142ad5a356ebdb0, 0xe142ad5a356ebdb0, 0xe142ad5a356ebdb0], // 9

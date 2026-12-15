@@ -140,8 +140,10 @@ fn fast_and_exact_match_their_pins() {
 /// the true circle: `crate::turbo_raster`) reads 53.55 dB, 99.737% within 2, max 4
 /// (0x11204ab4872f51b5 at c5362bf; 0x297fa18b9ab33f80 at a40510c). Round 20 U3 (the glows
 /// shaded from one table of their paint at opacity 1, the core's table made from it) reads the
-/// same: 53.55 dB, 99.737% within 2, max 4.
-const TURBO_NEBULA_1080P: u64 = 0xfea6155a311fc239;
+/// same: 53.55 dB, 99.737% within 2, max 4 (0xfea6155a311fc239). Round 20 U1 (Turbo's noise
+/// blurs in fewer three-tap passes, the filaments on step 4) reads 53.48 dB, 99.681% within 2,
+/// max 8 (0xc3557549722d46b8 without U3); with both: 53.48 dB, 99.682% within 2, max 8.
+const TURBO_NEBULA_1080P: u64 = 0xa369715aca5f06cc;
 
 #[test]
 fn turbo_nebula_matches_its_pin_and_is_deterministic() {

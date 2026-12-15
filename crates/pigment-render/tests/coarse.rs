@@ -727,7 +727,8 @@ fn fnv(b: &[u8]) -> u64 {
 /// grid rows while its columns copy grid columns. Fast (`Mode::Every`) gives round 7's bytes
 /// (pinned at e160b50), as at whole and doubly fractional offsets and at a fractional x with a
 /// whole y (pinned in round 9, the same at e160b50). Turbo gave the same until round 14, whose
-/// fixed-point final pass (TC) and coarse blob mask (TN) it is pinned to now.
+/// fixed-point final pass (TC) and coarse blob mask (TN), and since round 20 U1 to Turbo's
+/// fewer noise blur passes and step-4 filaments.
 #[test]
 fn cells_with_rows_off_the_grid_match_round_7() {
     let scene = |b: &mut SceneBuilder| {
@@ -749,10 +750,10 @@ fn cells_with_rows_off_the_grid_match_round_7() {
         });
     };
     let pins: [((f32, f32), u64, u64); 4] = [
-        ((12.0, 7.25), 0x4184f33c4b874d5a, 0x1f438d01ffcb7ae7),
-        ((12.0, 7.0), 0x127a25e4912f3a88, 0xc66a27cc709ff921),
-        ((12.5, 7.25), 0x04ac4ae6a35b42fb, 0xfb94b423f84e06c6),
-        ((12.5, 7.0), 0x043c621f3d84a5ff, 0x4ae033a8ea27b05d),
+        ((12.0, 7.25), 0x4184f33c4b874d5a, 0xf6a7cefcbf7a1d49),
+        ((12.0, 7.0), 0x127a25e4912f3a88, 0x5085671b92acb173),
+        ((12.5, 7.25), 0x04ac4ae6a35b42fb, 0xd36d082ae9b12cc4),
+        ((12.5, 7.0), 0x043c621f3d84a5ff, 0xc96931634a0114ff),
     ];
     let mut bad = Vec::new();
     for (view, fast_pin, turbo_pin) in pins {
