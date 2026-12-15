@@ -94,7 +94,8 @@ export default {
     };
     if (url.pathname === "/noop") return done("ok");
     if (url.pathname === "/calib") return done(await calib(url.searchParams.get("kind") ?? "js"));
-    const n = Math.min(50, Math.max(1, Number(url.searchParams.get("n") ?? 1) | 0));
+    if (!["/init", "/tiny", "/build", "/rgba", "/prebuilt", "/"].includes(url.pathname)) return done("not found", undefined, 404);
+    const n = Math.min(20, Math.max(1, Number(url.searchParams.get("n") ?? 1) | 0));
     const discard = url.searchParams.get("discard") === "1";
     log.inst = !wasmReady;
     log.r = renders;

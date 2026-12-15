@@ -82,6 +82,9 @@ the JS loop takes 7.7 to 8.5 ms.
 
 Columns:
 
+- `min`, `med`, `p90` and `max` cover every request that has an event, including the ones stopped
+  for `exceededCpu`. Percentiles are nearest rank over the sorted values: the value at index
+  `round(p x (n - 1))`.
 - `ok med` is the median over requests that finished.
 - `/K` is `ok med` divided by the number of renders.
 

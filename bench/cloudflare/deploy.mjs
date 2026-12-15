@@ -71,9 +71,11 @@ export function deploy({ noBuild = false } = {}) {
   const r = spawnSync(WRANGLER, ["deploy", "--config", join(HERE, "wrangler.toml"),
     "--alias", `seedwall-nebula:${join(gens, "nebula.ts")}`, "--alias", `seedwall-rng:${join(gens, "shared/rng.ts")}`],
   { cwd: HERE, encoding: "utf8", env: { ...process.env, WRANGLER_HIDE_BANNER: "true", WRANGLER_SEND_METRICS: "false" } });
-  // Echo wrangler's output with the subdomain masked, so logs can be pasted safely.
+  // Echo wrangler's output with the subdomain, anything like an email and 32-hex ids (account
+  // ids) masked.
   const out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
-  console.error(out.replace(/https:\/\/[^\s]+\.workers\.dev/g, "https://pigment-cpu-test.<subdomain>.workers.dev"));
+  console.error(out.replace(/https:\/\/[^\s]+\.workers\.dev/g, "https://pigment-cpu-test.<subdomain>.workers.dev")
+    .replace(/[^\s@]+@[^\s@]+\.[^\s@]+/g, "<email>").replace(/\b[0-9a-f]{32}\b/gi, "<id>"));
   if (r.status !== 0) throw new Error("wrangler deploy failed");
   const url = out.match(/https:\/\/pigment-cpu-test\.[a-z0-9-]+\.workers\.dev/)?.[0];
   if (!url) throw new Error("no workers.dev URL in wrangler's output: set PIGMENT_CF_URL");

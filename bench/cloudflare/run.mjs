@@ -81,6 +81,7 @@ function jsonStream(onObject) {
 // The tail writes to a temp file, not a pipe (piped, wrangler stopped emitting events mid-run);
 // poll() parses what has arrived so far.
 function startTail(onEvent) {
+  if (!existsSync(WRANGLER)) throw new Error("wrangler is missing: run npm install in bench/");
   const dir = mkdtempSync(join(tmpdir(), "pigment-cf-tail-"));
   const file = join(dir, "tail.jsonl");
   const fd = openSync(file, "w");
@@ -94,19 +95,29 @@ function startTail(onEvent) {
     const buf = readFileSync(file);
     if (buf.length > read) { parse(buf.subarray(read).toString("utf8")); read = buf.length; }
   };
-  let exited = false;
+  let exited = false, spawnError;
   child.on("exit", () => { exited = true; });
+  child.on("error", (e) => { exited = true; spawnError = e; });
+  // The temp file holds raw tail events (client IPs, headers): remove it and the tail on any exit.
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (!exited) { try { child.kill("SIGKILL"); } catch { /* gone */ } }
+    if (!process.env.TAIL_KEEP) rmSync(dir, { recursive: true, force: true });
+    else console.error(`tail output kept in ${file}`);
+  };
+  process.on("exit", cleanup);
   const ready = (async () => {
     // wrangler prints nothing in JSON mode once connected: give the websocket time to open.
-    for (let t = 0; t < 10; t++) { await sleep(1000); if (exited) throw new Error(`wrangler tail exited: ${readFileSync(file, "utf8").replace(/https:\/\/[^\s]+\.workers\.dev/g, "<url>").slice(0, 2000)}`); }
+    for (let t = 0; t < 10; t++) { await sleep(1000); if (spawnError) throw new Error(`wrangler tail could not start: ${spawnError.message}`); if (exited) throw new Error(`wrangler tail exited: ${readFileSync(file, "utf8").replace(/https:\/\/[^\s]+\.workers\.dev/g, "<url>").slice(0, 2000)}`); }
   })();
   const stop = async () => {
     child.kill("SIGINT");
     for (let t = 0; t < 20 && !exited; t++) await sleep(100);
     if (!exited) child.kill("SIGKILL");
-    poll();
-    if (!process.env.TAIL_KEEP) rmSync(dir, { recursive: true, force: true });
-    else console.error(`tail output kept in ${file}`);
+    if (!cleaned) poll();
+    cleanup();
   };
   return { ready, poll, stop };
 }
@@ -126,6 +137,10 @@ async function main() {
     const id = new URL(u).searchParams.get("id");
     if (id && sent.has(id)) events.set(id, ev);
   });
+  // Ctrl-C, a closed terminal or a kill: stop the tail and remove its temp file, then exit.
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.once(sig, () => { console.error(`${sig}: stopping the tail`); tail.stop().finally(() => process.exit(130)); });
+  }
   try {
     await tail.ready;
     console.error(`run ${tag}: ${REQUESTS} requests x ${ENDPOINTS.length} endpoints, ${GAP_MS} ms apart`);
@@ -148,8 +163,10 @@ async function main() {
       }
       process.stderr.write(`  ${ep.name}: sent\n`);
     }
-    // Events arrive a few seconds late; wait for all of them (at most 60 s).
-    for (let t = 0; t < 60 && events.size < sent.size; t++) { await sleep(1000); tail.poll(); }
+    // Events arrive a few seconds late; wait for those still expected (requests that reached the
+    // Worker), at most 60 s.
+    const expected = [...sent].filter(([, s]) => !s.error).map(([id]) => id);
+    for (let t = 0; t < 60 && expected.some((id) => !events.has(id)); t++) { await sleep(1000); tail.poll(); }
   } finally {
     await tail.stop();
   }
@@ -203,11 +220,12 @@ async function main() {
   }
   for (const [name, r] of Object.entries(rows)) if (r.firstRender?.length) console.log(`${name}: isolate's first render ${r.firstRender.join(", ")} ms; later requests median ${r.laterMedian ?? "-"} ms`);
   for (const [name, r] of Object.entries(rows)) for (const [m, c] of Object.entries(r.exceptions)) console.log(`exception x${c} in ${name}: ${m}`);
+  console.log("n, min, med, p90, max: every request with an event, killed (exceededCpu) ones included; percentiles are nearest rank.");
   console.log("ok med: median cpu of the requests that finished (outcome ok). /K: ok med / renders per request. isol: distinct isolates. inst: requests that instantiated the WASM.");
 
   const allIsolates = new Set([...events.values()].map((e) => { try { return JSON.parse(e.logs?.[0]?.message?.[0]).iso; } catch { return undefined; } }).filter(Boolean)).size;
   const line = {
-    date: new Date().toISOString(), sha: git("rev-parse", "HEAD"), dirty: Boolean(git("status", "--porcelain", "--untracked-files=no")),
+    date: new Date().toISOString(), sha: git("rev-parse", "HEAD"), dirty: Boolean(git("status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude)bench/cloudflare/results.jsonl")),
     wrangler: execFileSync(WRANGLER, ["--version"], { encoding: "utf8" }).trim().split("\n").pop(),
     requests: REQUESTS, gapMs: GAP_MS, run: tag, isolates: allIsolates, endpoints: rows,
   };
