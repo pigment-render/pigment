@@ -60,6 +60,9 @@ export function loadedOr(kind: "node" | "web", make: () => PigmentApi): PigmentA
 /** The web build when it is loaded, as `loadPigment` prefers it (internal, for prepare.ts). */
 export const loadedWeb = (): PigmentApi | undefined => loaded.web;
 
+/** The Node build when it is loaded (internal, for prepare.ts). */
+export const loadedNode = (): PigmentApi | undefined => loaded.node;
+
 const isNode = (): boolean => {
   const p = (globalThis as { process?: { versions?: { node?: string } } }).process;
   return typeof p?.versions?.node === "string";
