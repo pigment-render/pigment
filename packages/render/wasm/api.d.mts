@@ -27,6 +27,11 @@ export interface PigmentApi {
    * Only the strips' 40-byte headers cross into WASM.
    */
   stitchParts(strips: Uint8Array[]): { head: Uint8Array; tail: Uint8Array; bodies: Uint8Array[] };
+  /**
+   * The PNG's head and tail from the strips' 40-byte headers alone (row order): the PNG is the head, each strip's
+   * blocks (the bytes after its header), the tail. For a caller that streams the blocks without holding them.
+   */
+  stitchHeads(headers: Uint8Array[]): { head: Uint8Array; tail: Uint8Array };
 }
 
 /** Renews (in place) an instance the glue marks `broken` (a call that trapped or was stopped mid-way) before the next call. */

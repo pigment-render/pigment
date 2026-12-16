@@ -46,9 +46,15 @@ export function bindApi(wasm) {
       for (const s of list)
         if (new DataView(s.buffer, s.byteOffset, STRIP_HEADER).getUint32(36, true) !== s.length - STRIP_HEADER)
           throw new Error("strip: not a Pigment strip, or cut short");
-      const out = live().stitchParts(joinBytes(list.map((s) => s.subarray(0, STRIP_HEADER))));
+      return { ...this.stitchHeads(list.map((s) => s.subarray(0, STRIP_HEADER))), bodies: list.map((s) => s.subarray(STRIP_HEADER)) };
+    },
+    stitchHeads(headers) {
+      if (!Array.isArray(headers) || headers.length === 0) throw new Error("strips: give a non-empty array of strip headers");
+      for (const h of headers)
+        if (!(h instanceof Uint8Array) || h.length !== STRIP_HEADER) throw new Error(`strips: each header must be a Uint8Array of ${STRIP_HEADER} bytes`);
+      const out = live().stitchParts(joinBytes(headers));
       const n = new DataView(out.buffer, out.byteOffset, out.byteLength).getUint32(0, true);
-      return { head: out.subarray(4, 4 + n), tail: out.subarray(4 + n), bodies: list.map((s) => s.subarray(STRIP_HEADER)) };
+      return { head: out.subarray(4, 4 + n), tail: out.subarray(4 + n) };
     },
   };
 }

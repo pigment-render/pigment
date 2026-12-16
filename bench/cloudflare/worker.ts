@@ -16,12 +16,18 @@
 //                       package's optional `prepare()` ran at global scope (see below)
 //   /calib?kind=sha     SHA-256 of 16 MiB in native code (BoringSSL): CPU speed with no JIT involved
 //   /calib?kind=js      a 5M-step xorshift loop in JS (optimised on-stack within the request)
-//   /strips?n=6         the picture in n horizontal strips (2 to 16): the parent calls the `Strip`
-//                       entrypoint n times at once through `ctx.exports` (loopback service bindings,
-//                       each call its own invocation), each child builds the scene and renders and
-//                       encodes its rows as a strip, and the parent stitches the PNG from them
-//                       without re-encoding. Each child's request carries `?id=<parent id>.c<k>`, so
-//                       run.mjs matches the children's tail events (their own cpuTime) to the parent.
+//   /strips?n=6         the picture in n horizontal strips (2 to 16, else 400): the parent calls the
+//                       `Strip` entrypoint n times at once through `ctx.exports` (loopback service
+//                       bindings, each call its own invocation), each child builds the scene and
+//                       renders and encodes its rows as a strip, and the parent streams the PNG
+//                       stitched from them without re-encoding (always the body: no `discard`).
+//                       `child=cached` or `noop` measure the transfer or the fan-out alone. Each
+//                       child's request carries `?id=<parent id>.c<k>`, so run.mjs matches the
+//                       children's tail events (their own cpuTime) to the parent; failed children
+//                       are logged by the parent as `failed: [{ k, status, error }]`.
+//
+// Every response carries `x-pigment-build` and every invocation logs `build`: the deploy's id
+// (deploy.mjs), so a run can tell an old version answering during a rollout.
 //
 // `discard=1` returns the PNG (or RGBA) length instead of the body, keeping the 6.2 MB response
 // out of the request. The command buffer is built once per isolate and cached; the request that
@@ -109,31 +115,109 @@ let renders = 0; // 1920x1080 renders this isolate has done before this request
 /** The most strips one request may ask for: each is an invocation, and a request may make 32. */
 const MAX_STRIPS = 16;
 
-/** `ctx.exports` (compatibility date 2025-11-17 or later turns it on): the loopback bindings. */
-type Loopback = { exports?: { Strip?: { fetch: (r: Request) => Promise<Response> } } };
+/** A deploy's id (deploy.mjs passes `--define BUILD:...`); "dev" under `wrangler dev`. Logged by every
+ * invocation and sent as `x-pigment-build`, so a run can tell which version answered. */
+declare const BUILD: string | undefined;
+const build_id: string = typeof BUILD === "string" ? BUILD : "dev";
 
-/** The parent: n children at once, then the PNG stitched from their strips. */
+/** `ctx` with `ctx.exports` (compatibility date 2025-11-17 or later turns it on): the loopback bindings. */
+type Loopback = {
+  exports?: { Strip?: { fetch: (r: Request) => Promise<Response> } };
+  waitUntil?: (p: Promise<unknown>) => void;
+};
+
+/** The strip header a child sends in `x-pigment-strip` (hex), its body being the strip's blocks. */
+const STRIP_HEADER_NAME = "x-pigment-strip";
+const hex = (b: Uint8Array) => Array.from(b, (v) => v.toString(16).padStart(2, "0")).join("");
+function unhex(s: string | null): Uint8Array | undefined {
+  if (!s || s.length !== 80 || !/^[0-9a-f]+$/.test(s)) return undefined;
+  return Uint8Array.from({ length: 40 }, (_, i) => parseInt(s.slice(2 * i, 2 * i + 2), 16));
+}
+
+/** `?n`: a whole number from 2 to MAX_STRIPS, else undefined (the request gets 400). */
+function stripCount(v: string | null): number | undefined {
+  if (v === null) return 6;
+  if (!/^[0-9]{1,3}$/.test(v)) return undefined;
+  const n = Number(v);
+  return n >= 2 && n <= MAX_STRIPS ? n : undefined;
+}
+
+/**
+ * The parent: n children at once, then the PNG streamed from their parts. The parent never holds the
+ * strips' blocks: each child sends its 40-byte strip header in `x-pigment-strip` and only its blocks as
+ * the body; the parent stitches the PNG's head and tail from the headers (WASM, 40 bytes each) and pipes
+ * head, each child's body and tail into a FixedLengthStream (native pipes: no JS per chunk, no 6 MB copy
+ * or Blob). `?child=` picks what the children do, to place the parent's cost on Cloudflare: `render` (the
+ * real request), `cached` (a strip rendered once per isolate: transfer and stitch only), `noop` (empty
+ * strips' worth of nothing: the fan-out alone, answered as text).
+ */
 async function strips(url: URL, ctx: Loopback, log: Record<string, unknown>): Promise<Response> {
-  const n = Math.min(MAX_STRIPS, Math.max(2, Number(url.searchParams.get("n") ?? 6) | 0));
+  const n = stripCount(url.searchParams.get("n"));
+  const child = url.searchParams.get("child") ?? "render";
+  if (n === undefined) return new Response(`n must be a whole number from 2 to ${MAX_STRIPS}`, { status: 400 });
+  if (!["render", "cached", "noop"].includes(child)) return new Response("child must be render, cached or noop", { status: 400 });
   const id = url.searchParams.get("id") ?? "";
   const binding = ctx.exports?.Strip;
   if (!binding) return new Response("ctx.exports is off (compatibility_date before 2025-11-17?)", { status: 500 });
   const rows = splitRows(H, n);
   log.role = "parent";
   log.n = rows.length;
-  // The host is not looked up: a service binding delivers the request to the entrypoint.
-  const parts = await Promise.all(rows.map(async ([y0, y1], k) => {
-    const r = await binding.fetch(new Request(`https://strip.invalid/strip?id=${encodeURIComponent(id)}.c${k}&y0=${y0}&y1=${y1}`));
-    if (!r.ok) throw new Error(`strip ${k} (${y0}-${y1}): HTTP ${r.status} ${(await r.text()).slice(0, 120)}`);
-    return new Uint8Array(await r.arrayBuffer());
-  }));
+  log.child = child;
+  // Loaded before the fan-out: children that run in this isolate find the WASM ready.
   const api = await loadPigment({ module: wasmModule });
-  const { head, tail, bodies } = api.stitchParts(parts);
-  const length = head.length + tail.length + bodies.reduce((a, b) => a + b.length, 0);
+  wasmReady = true;
+  // The host is not looked up: a service binding delivers the request to the entrypoint.
+  const settled = await Promise.allSettled(rows.map(([y0, y1], k) =>
+    binding.fetch(new Request(`https://strip.invalid/strip?id=${encodeURIComponent(id)}.c${k}&pid=${encodeURIComponent(id)}&k=${k}&y0=${y0}&y1=${y1}&child=${child}`))));
+  const failed: { k: number; status: number; error: string }[] = [];
+  const heads: Uint8Array[] = [];
+  const bodies: ReadableStream<Uint8Array>[] = [];
+  for (const [k, s] of settled.entries()) {
+    if (s.status === "rejected") { failed.push({ k, status: 0, error: String(s.reason).slice(0, 160) }); continue; }
+    const r = s.value;
+    if (!r.ok) { failed.push({ k, status: r.status, error: (await r.text()).slice(0, 160) }); continue; }
+    if (child === "noop") { await r.body?.cancel(); continue; }
+    const head = unhex(r.headers.get(STRIP_HEADER_NAME));
+    if (!head || !r.body) { failed.push({ k, status: r.status, error: "no strip header or body" }); await r.body?.cancel(); continue; }
+    heads.push(head);
+    bodies.push(r.body);
+  }
+  const fail = (status: number, msg: string) => {
+    log.failed = failed;
+    for (const b of bodies) b.cancel().catch(() => {});
+    return new Response(msg, { status });
+  };
+  if (failed.length) return fail(502, `children failed: ${JSON.stringify(failed)}`);
+  if (child === "noop") return new Response(`${rows.length} children`);
+  let head: Uint8Array, tail: Uint8Array;
+  try {
+    ({ head, tail } = api.stitchHeads(heads));
+  } catch (e) {
+    failed.push({ k: -1, status: 0, error: `stitch: ${String(e).slice(0, 160)}` });
+    return fail(502, "the strips do not stitch");
+  }
+  const blocks = heads.reduce((a, h) => a + new DataView(h.buffer, h.byteOffset, 40).getUint32(36, true), 0);
+  const length = head.length + blocks + tail.length;
   log.png = length;
-  if (url.searchParams.get("discard") === "1") return new Response(String(length));
-  return new Response(new Blob([head, ...bodies, tail]), { headers: { "content-type": "image/png" } });
+  const { readable, writable } = new FixedLengthStream(length);
+  const pump = (async () => {
+    let w = writable.getWriter();
+    await w.write(head);
+    w.releaseLock();
+    for (const b of bodies) await b.pipeTo(writable, { preventClose: true });
+    w = writable.getWriter();
+    await w.write(tail);
+    await w.close();
+  })().catch((e) => {
+    // A child's body that is not the length its header says ends the stream with an error.
+    console.log(JSON.stringify({ role: "parent", streamError: String(e).slice(0, 160) }));
+  });
+  ctx.waitUntil?.(pump);
+  return new Response(readable, { headers: { "content-type": "image/png" } });
 }
+
+/** Strips rendered once per isolate, for `child=cached`, by rows. */
+const cachedStrips = new Map<string, Uint8Array>();
 
 /** A child: builds the scene (JS, as a fresh request does) and renders rows y0..y1 as a strip. */
 export class Strip extends WorkerEntrypoint {
@@ -141,13 +225,22 @@ export class Strip extends WorkerEntrypoint {
     const url = new URL(req.url);
     iso ??= crypto.randomUUID().slice(0, 8);
     seq++;
-    const y0 = Number(url.searchParams.get("y0")), y1 = Number(url.searchParams.get("y1"));
-    console.log(JSON.stringify({ iso, seq, first: seq === 1, role: "child", y0, y1, inst: !wasmReady }));
+    const q = url.searchParams;
+    const y0 = Number(q.get("y0")), y1 = Number(q.get("y1")), child = q.get("child") ?? "render";
+    console.log(JSON.stringify({ iso, seq, first: seq === 1, build: build_id, role: "child", pid: q.get("pid"), k: Number(q.get("k")), y0, y1, child, inst: !wasmReady }));
     if (!Number.isInteger(y0) || !Number.isInteger(y1) || !(y0 >= 0 && y0 < y1 && y1 <= H)) return new Response("bad rows", { status: 400 });
+    if (child === "noop") return new Response(null, { status: 200 });
     const api = await loadPigment({ module: wasmModule });
     wasmReady = true;
-    const strip = api.renderPngStrip(build(), "turbo", [], "speed", false, y0, y1);
-    return new Response(strip, { headers: { "content-type": "application/octet-stream" } });
+    const key = `${y0}-${y1}`;
+    let strip = child === "cached" ? cachedStrips.get(key) : undefined;
+    if (!strip) {
+      strip = api.renderPngStrip(build(), "turbo", [], "speed", false, y0, y1);
+      if (child === "cached") { cachedStrips.set(key, strip); console.log(JSON.stringify({ built: true })); }
+    }
+    return new Response(strip.subarray(40), {
+      headers: { "content-type": "application/octet-stream", [STRIP_HEADER_NAME]: hex(strip.subarray(0, 40)) },
+    });
   }
 }
 
@@ -158,23 +251,26 @@ export default {
     seq++;
     // Logged before any work, so a request the platform stops (exceededCpu) still tells the tail
     // which isolate it ran in and whether it was the isolate's first. run.mjs merges the lines.
-    console.log(JSON.stringify({ iso, seq, first: seq === 1, prep: prepState }));
+    console.log(JSON.stringify({ iso, seq, first: seq === 1, prep: prepState, build: build_id }));
     const log: Record<string, unknown> = {};
     const done = (body: BodyInit, headers?: HeadersInit, status = 200) => {
       if (Object.keys(log).length) console.log(JSON.stringify(log));
-      return new Response(body, { status, headers });
+      const h = new Headers(headers);
+      h.set("x-pigment-build", build_id);
+      return new Response(body, { status, headers: h });
     };
     if (url.pathname === "/noop") return done("ok");
-    if (url.pathname === "/warm") return done(JSON.stringify({ iso, seq, first: seq === 1, prep: prepState, wasmReady }), { "content-type": "application/json" });
+    if (url.pathname === "/warm") return done(JSON.stringify({ iso, seq, first: seq === 1, prep: prepState, wasmReady, build: build_id }), { "content-type": "application/json" });
     if (url.pathname === "/calib") return done(await calib(url.searchParams.get("kind") ?? "js"));
     if (url.pathname === "/strips") {
       console.log(JSON.stringify({ inst: !wasmReady }));
       try {
         const r = await strips(url, ctx, log);
-        wasmReady = true;
         if (Object.keys(log).length) console.log(JSON.stringify(log));
+        r.headers.set("x-pigment-build", build_id);
         return r;
       } catch (e) {
+        log.error = String(e).slice(0, 200);
         return done(String(e).slice(0, 200), undefined, 500);
       }
     }

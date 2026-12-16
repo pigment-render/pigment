@@ -25,8 +25,8 @@ import { appendFileSync, closeSync, existsSync, mkdtempSync, openSync, readFileS
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deploy, LOCAL } from "./deploy.mjs";
-import { buildRow, buildStripRow, childId, compareWarnings, diffRows, mergeLogs } from "./stats.mjs";
+import { buildId, deploy, LOCAL } from "./deploy.mjs";
+import { buildRow, buildStripRow, childId, compareWarnings, diffRows, httpErrors, mergeLogs } from "./stats.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "../..");
@@ -69,11 +69,14 @@ const ALL = [
   { name: "prebuilt n=10", path: "/prebuilt?discard=1&n=10", k: 10 },
   { name: "build n=10", path: "/build?n=10", k: 10 },
   // One picture in strips (round 23 X2): the parent fans out `strips` child invocations through
-  // ctx.exports; each child's tail event is matched to it and reported on its own (`printStrips`).
-  { name: "strips n=4", path: "/strips?discard=1&n=4", k: 1, strips: 4 },
-  { name: "strips n=6", path: "/strips?discard=1&n=6", k: 1, strips: 6 },
-  { name: "strips n=8", path: "/strips?discard=1&n=8", k: 1, strips: 8 },
-  { name: "strips n=6 (PNG body)", path: "/strips?n=6", k: 1, strips: 6 },
+  // ctx.exports and streams the stitched PNG (always the body); each child's tail event is matched
+  // to it and reported on its own (`printStrips`). `child=cached` (each isolate renders a strip
+  // once, then only sends it) and `child=noop` (empty children) place the parent's own cost.
+  { name: "strips n=4", path: "/strips?n=4", k: 1, strips: 4 },
+  { name: "strips n=6", path: "/strips?n=6", k: 1, strips: 6 },
+  { name: "strips n=8", path: "/strips?n=8", k: 1, strips: 8 },
+  { name: "strips n=6 cached", path: "/strips?n=6&child=cached", k: 1, strips: 6 },
+  { name: "strips n=6 fanout", path: "/strips?n=6&child=noop", k: 1, strips: 6 },
 ];
 const ENDPOINTS = ONLY ? ALL.filter((e) => ONLY.includes(e.name)) : ALL;
 
@@ -164,6 +167,25 @@ function startTail(onEvent) {
   return { ready, poll, stop, cleanup };
 }
 
+/**
+ * After a deploy, the new version reaches the edge gradually: until it does, an old version answers
+ * (round 23's run h8ucze got HTTP 404 from it on /strips, which it did not have). Waits until /warm
+ * reports `build` on five requests in a row, at most 90 s.
+ */
+async function waitForBuild(url, build) {
+  let inRow = 0, seen = "-";
+  for (let t = 0; t < 90 && inRow < 5; t++) {
+    try {
+      const r = await fetch(`${url}/warm`, { headers: { connection: "close" } });
+      seen = (await r.json()).build ?? "none";
+    } catch { seen = "no answer"; }
+    inRow = seen === build ? inRow + 1 : 0;
+    if (inRow < 5) await sleep(1000);
+  }
+  if (inRow < 5) throw new Error(`build ${build} not live after 90 s (last /warm said ${seen})`);
+  console.error(`build ${build} is live`);
+}
+
 /** The strips endpoints: the parent's cpu, every child's, and the costliest child per request. */
 function printStrips(rows) {
   const st = Object.entries(rows).filter(([, r]) => r.strips);
@@ -174,6 +196,7 @@ function printStrips(rows) {
     const s = r.strips;
     console.log(`${name}: parent ${f(s.parent)}; parent wall med ${s.parentWallMedian ?? "-"}`);
     console.log(`${"".padEnd(name.length)}  child ${f(s.child)}; costliest child per request med ${s.maxChildMedian ?? "-"}`);
+    if (s.failedChildren) console.log(`${"".padEnd(name.length)}  failed children (the parents' logs) ${s.failedChildren}: ${Object.entries(s.failReasons).map(([k, v]) => `${k} x${v}`).join("; ")}`);
     console.log(`${"".padEnd(name.length)}  children over 10 ms ${s.over10}, killed (exceededCpu) ${s.childKilled}, parents killed ${s.parentKilled}, missing child events ${s.missingChildren}, children in the parent's isolate ${s.childSameIsolate} of ${s.child.n}, child isolates ${s.childIsolates}`);
   }
 }
@@ -190,9 +213,14 @@ async function main() {
   const baseRun = COMPARE ? latestWithLabel(COMPARE) : undefined;
   if (COMPARE && !baseRun) throw new Error(`--compare ${COMPARE}: no run with that label in results.jsonl (save one with --label ${COMPARE})`);
   let url = process.env.PIGMENT_CF_URL;
-  if (argv.includes("--deploy")) url = deploy({ noBuild: argv.includes("--no-build") });
+  let build;
+  if (argv.includes("--deploy")) {
+    build = buildId();
+    url = deploy({ noBuild: argv.includes("--no-build"), build });
+  }
   url ??= existsSync(LOCAL) ? JSON.parse(readFileSync(LOCAL, "utf8")).url : undefined;
   if (!url) throw new Error("no Worker URL: run with --deploy, or set PIGMENT_CF_URL");
+  if (build) await waitForBuild(url, build);
 
   const tag = Math.random().toString(36).slice(2, 8);
   const sent = new Map(); // id -> { ep, clientMs, status, bytes }
@@ -227,14 +255,15 @@ async function main() {
     for (const [ep, i] of order) {
       const id = `${tag}-${ALL.indexOf(ep)}-${i}`;
       const sep = ep.path.includes("?") ? "&" : "?";
-      sent.set(id, { ep });
+      sent.set(id, { ep, round: i });
       const t0 = performance.now();
       try {
         // A new connection per request: on one kept-alive connection the tail stopped reporting
         // most events after about ten requests. Real visitors arrive on their own connections too.
         const r = await fetch(`${url}${ep.path}${sep}id=${id}`, { headers: { connection: "close" } });
         const body = await r.arrayBuffer();
-        Object.assign(sent.get(id), { clientMs: performance.now() - t0, status: r.status, bytes: body.byteLength });
+        Object.assign(sent.get(id), { clientMs: performance.now() - t0, status: r.status, bytes: body.byteLength, build: r.headers.get("x-pigment-build") ?? undefined });
+        if (r.status !== 200) sent.get(id).note = new TextDecoder().decode(body.slice(0, 60)).replace(/\s+/g, " ");
       } catch (e) {
         Object.assign(sent.get(id), { error: String(e) });
       }
@@ -255,6 +284,7 @@ async function main() {
   for (const ep of ENDPOINTS) {
     const items = [...sent].filter(([, x]) => x.ep === ep).map(([id, x]) => ({ ...x, ev: events.get(id), children: childEvents.get(id) ?? [] }));
     rows[ep.name] = buildRow(ep, items);
+    rows[ep.name].httpErrors = httpErrors(items);
     if (ep.strips) rows[ep.name].strips = buildStripRow(items, ep.strips);
   }
 
@@ -270,6 +300,7 @@ async function main() {
   console.log("n, min, p25, med, trim, p90, max: every request with an event, killed (exceededCpu) ones included; percentiles are nearest rank; trim is the mean without the lowest and highest 10%. kill: requests whose event says exceededCpu. kill?: requests with no event and a non-200 answer (probably stopped too; their cpuTime is not in the statistics).");
   console.log("ok med: median cpu of the requests that finished (outcome ok). /K: ok med / renders per request. isol: distinct isolates. inst: requests that instantiated the WASM.");
   printStrips(rows);
+  for (const [name, r] of Object.entries(rows)) for (const e of r.httpErrors) console.log(`not 200 in ${name}: ${e.key} x${e.count}, rounds ${e.rounds.join(",")}`);
 
   const allIsolates = new Set([...events.values()].map((e) => { try { return mergeLogs(e.logs)?.iso; } catch { return undefined; } }).filter(Boolean)).size;
   const line = {

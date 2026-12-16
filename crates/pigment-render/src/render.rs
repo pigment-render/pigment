@@ -257,7 +257,8 @@ pub fn render_png_strip(
             strip: None,
         };
         coarse::frame(cmds, quality, externals, &mut sink, Some((y0, y1)))?;
-        return sink.strip.map(SpeedStrip::finish).ok_or(Error::Size);
+        let strip = sink.strip.ok_or(Error::Size)?;
+        return strip.finish().map_err(Error::Strip);
     }
     // "small": the row above too, for the first row's filter.
     let from = y0.saturating_sub(1);

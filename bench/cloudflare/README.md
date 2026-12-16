@@ -42,6 +42,13 @@ Environment:
   `seedwall-pigment-nebula` next to this repo's main checkout.
 - `PIGMENT_CF_URL` is the Worker's URL. Without it, `run.mjs` reads `.local.json`, which `deploy.mjs` writes.
 
+Each deploy gets a build id (`deploy.mjs`: commit, `+` if dirty, time), compiled in as `BUILD`. Every
+invocation logs it and every response carries it as `x-pigment-build`. After `--deploy`, `run.mjs`
+waits until `/warm` reports the new build five times in a row before it measures: during a rollout an
+old version answers some requests (run h8ucze got HTTP 404s on `/strips` that way: the old version
+did not have it). Answers other than 200 are printed with their status, the start of their body,
+their build and the rounds they came in.
+
 `.local.json` and `.wrangler/` are git-ignored. The workers.dev URL contains the account's
 subdomain: never commit it, or an account ID, or an email. `results.jsonl` stores none of these.
 
@@ -73,8 +80,9 @@ instantiated the WASM. From these lines, the table counts how many isolates serv
 | warm | `/warm` | no work: reports whether this was the isolate's first request and whether the package's optional `prepare()` ran |
 | full discard | `/?discard=1` | build, render and encode, without the body |
 | full (PNG body) | `/` | the real request, returning a 6.2 MB PNG |
-| strips n=4, 6, 8 | `/strips?discard=1&n=K` | the picture in K strips: a parent and K child invocations (below) |
-| strips n=6 (PNG body) | `/strips?n=6` | the same, returning the stitched PNG |
+| strips n=4, 6, 8 | `/strips?n=K` | the picture in K strips: a parent and K child invocations, returning the stitched PNG (below) |
+| strips n=6 cached | `/strips?n=6&child=cached` | the children send a strip their isolate rendered once: the transfer and stitch alone |
+| strips n=6 fanout | `/strips?n=6&child=noop` | the children do nothing: the fan-out alone |
 
 The command buffer for `rgba` and `prebuilt` is built once per isolate and then cached. The
 request that builds it pays for the build and logs `built: true`.
@@ -108,14 +116,23 @@ If `/K` falls sharply as K grows, warm-up (tier-up) dominates a single render.
 
 ## Strips
 
-`/strips?n=K` renders one picture in K horizontal strips (`splitRows` in
+`/strips?n=K` (K from 2 to 16; anything else is a 400) renders one picture in K horizontal strips (`splitRows` in
 `packages/render/src/strips.ts`: whole multiples of 32 rows) so that no single invocation does the
 whole render. The parent calls the Worker's own `Strip` entrypoint K times at once through
 `ctx.exports` (a loopback service binding: on by default from compatibility date 2025-11-17; this
 Worker's is 2026-12-01). Each call is its own invocation. Each child builds the scene in JS, then
-renders and encodes only its rows (`renderPngStrip`). The parent stitches the PNG from the strips
-(`stitchParts`: a new IHDR, the strips' deflate blocks as they are, combined Adler-32 and CRC-32)
-and answers with `new Blob([head, ...bodies, tail])`.
+renders and encodes only its rows (`renderPngStrip`). Each child answers with its 40-byte strip
+header in `x-pigment-strip` (hex) and only its deflate blocks as the body. The parent never holds
+the blocks: it makes the PNG's head and tail from the headers (`stitchHeads`: a new IHDR, combined
+Adler-32 and CRC-32) and pipes head, each child's body and tail into a `FixedLengthStream`, which it
+returns. The WASM is loaded before the fan-out, so children in the parent's isolate find it ready.
+A child that fails (an exception, a status other than 200, no header) is logged by the parent as
+`failed: [{ k, status, error }]`, and the request answers 502; `run.mjs` prints them.
+
+In run h8ucze (round 23, the first deploy) the parent cost 8 to 14 ms. That parent read every
+strip into its own memory (`arrayBuffer`, 6.2 MB) and, without `discard`, built a Blob of them.
+The `cached` and `fanout` endpoints split what is left of the parent's cost on Cloudflare: the
+transfer and stitch, and the fan-out alone.
 
 Each child's request carries `?id=<parent id>.c<k>`. `run.mjs` matches the children's tail events
 to their parent and prints, per strips endpoint, the parent's cpuTime, every child's, the

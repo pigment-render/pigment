@@ -2,7 +2,10 @@
 // budget) and stitched into one PNG without re-encoding (Task 11 round 23).
 //
 // Each strip draws the whole scene (the same command buffer as renderToPng) and renders only its rows,
-// which come out exactly as those rows of the whole render. It returns them as a strip: the rows' part of
+// which come out exactly as those rows of the whole render. That saves work in Turbo and Fast only,
+// whose coarse frame draws just what the strip's rows need (still with a fixed cost per strip: the
+// coarse grid's prefix and the noise mask are made whole). Exact, and any scene without a coarse plan,
+// renders the whole frame in every strip and cuts it: n strips then cost n full renders. It returns them as a strip: the rows' part of
 // the PNG's zlib stream (deflate blocks, none final) with their checksums. `stitchStrips` joins strips, in
 // row order, into the PNG; `stitchStripParts` gives the PNG as parts without copying the strips' blocks
 // (for a Worker that answers with `new Response(new Blob([head, ...bodies, tail]))`).
@@ -66,7 +69,8 @@ export interface RenderStripOptions extends RenderPngOptions {
 
 /**
  * Draws the scene (as `renderToPng` does) and renders rows `y0..y1` as a strip of its PNG. Each strip of
- * one picture must use the same draw, size and options apart from `rows`.
+ * one picture must use the same draw, size and options apart from `rows`. With `quality: "exact"` (or a
+ * scene without a coarse plan) each strip renders the whole frame: n strips cost n full renders.
  */
 export async function renderStripPng(draw: (c: Canvas) => void, size: { width: number; height: number }, opts: RenderStripOptions): Promise<Uint8Array> {
   const [y0, y1] = opts.rows;
@@ -95,4 +99,14 @@ export async function stitchStrips(strips: Uint8Array[]): Promise<Uint8Array> {
  */
 export async function stitchStripParts(strips: Uint8Array[]): Promise<{ head: Uint8Array; tail: Uint8Array; bodies: Uint8Array[] }> {
   return (await loadPigment()).stitchParts(strips);
+}
+
+/**
+ * The PNG's `head` and `tail` from the strips' 40-byte headers alone, in row order: the PNG is `head`, each
+ * strip's blocks (its bytes after the header), `tail`. For a Worker that pipes the blocks from where they
+ * arrive into the response without holding them (bench/cloudflare/worker.ts). A strip whose blocks are not
+ * the length its header says makes a broken PNG: check the lengths, or use a fixed-length stream.
+ */
+export async function stitchStripHeads(headers: Uint8Array[]): Promise<{ head: Uint8Array; tail: Uint8Array }> {
+  return (await loadPigment()).stitchHeads(headers);
 }

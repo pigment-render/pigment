@@ -11,8 +11,11 @@ import type { Canvas } from "../src/canvas";
 import { loadPigment } from "../src/load";
 import { PigmentCanvas } from "../src/pigment-canvas";
 import { renderToPng } from "../src/render";
-import { readStripHeader, renderStripPng, splitRows, stitchStripParts, stitchStrips, STRIP_HEADER } from "../src/strips";
+import { readStripHeader, renderStripPng, splitRows, stitchStripHeads, stitchStripParts, stitchStrips, STRIP_HEADER } from "../src/strips";
 import { requireWasm } from "./helpers";
+import { gradient } from "../../../bench/scenes/gradient";
+import { noise } from "../../../bench/scenes/noise";
+import { ogCard } from "../../../bench/scenes/og-card";
 
 beforeAll(requireWasm);
 
@@ -117,6 +120,9 @@ describe.each([
       expect(got.raw.equals(whole.raw), encode).toBe(true);
       const { head, tail, bodies } = await stitchStripParts(strips);
       expect(Buffer.concat([head, ...bodies, tail]).equals(Buffer.from(png))).toBe(true);
+      // From the headers alone, the blocks streamed between (the Worker's path).
+      const hs = await stitchStripHeads(strips.map((st) => st.subarray(0, STRIP_HEADER)));
+      expect(Buffer.concat([hs.head, ...strips.map((st) => st.subarray(STRIP_HEADER)), hs.tail]).equals(Buffer.from(png))).toBe(true);
     }
   }, 120_000);
 });
@@ -147,7 +153,63 @@ describe("strips without Seedwall", () => {
     expect(() => api.stitchParts([a, b.subarray(0, STRIP_HEADER - 1)])).toThrow();
     expect(() => readStripHeader(new Uint8Array(40))).toThrow();
     expect(() => api.stitchPng([a, new Uint8Array(b.length)])).toThrow();
+    expect(() => api.stitchHeads([])).toThrow();
+    expect(() => api.stitchHeads([a.subarray(0, 39)])).toThrow();
+    expect(() => api.stitchHeads([b.subarray(0, STRIP_HEADER), a.subarray(0, STRIP_HEADER)])).toThrow();
+    expect(api.stitchHeads([a.subarray(0, STRIP_HEADER), b.subarray(0, STRIP_HEADER)]).head.length).toBeGreaterThan(40);
     // The instance still works after the errors.
     expect(api.stitchPng([a, b]).length).toBeGreaterThan(0);
   });
+});
+
+// Every bench scene (bench/scenes: the gradient, noise and OG card sketches, and Seedwall's nebula in
+// all its presets), at the bench's 1080p and 4K, a phone and an odd size: every strip's rows are the
+// whole render's, in Turbo and Fast (and Exact at the odd size), for even and uneven splits.
+const PRESETS = ["violet", "veil", "ember", "milky-way", "oled-quote"];
+const SIZES: [number, number, number[]][] = [[1920, 1080, [2, 3, 6, 8]], [3840, 2160, [5]], [1179, 2556, [4, 7]], [333, 191, [1, 2, 3, 5, 8]]];
+
+/** The scene's command buffer and an image for each external slot (text): premultiplied, a pattern with
+ * transparent and partly transparent pixels, so the strips composite it too. */
+function withExternals(draw: Draw, w: number, h: number) {
+  const c = new PigmentCanvas(w, h);
+  draw(c);
+  const { cmds, externals } = c.finish();
+  const images = externals.map(({ bounds }) => {
+    const rgba = new Uint8Array(bounds.w * bounds.h * 4);
+    for (let i = 0; i < bounds.w * bounds.h; i++) {
+      const a = (i * 37) % 256;
+      rgba.set([(a * 3) >> 2, a >> 1, a, a], i * 4);
+    }
+    return { rgba, ...bounds };
+  });
+  return { cmds, images };
+}
+
+async function checkScene(name: string, draw: Draw) {
+  const api = await loadPigment();
+  for (const [w, h, ns] of SIZES) {
+    const { cmds, images } = withExternals(draw, w, h);
+    const qualities = w === 333 ? (["turbo", "fast", "exact"] as const) : (["turbo", "fast"] as const);
+    for (const quality of qualities) {
+      const full = api.render(cmds, quality, images);
+      const splits: [number, number][][] = ns.map((n) => splitRows(h, n, 1 + (n % 3) * 15));
+      splits.push([[0, 1], [1, 33], [33, Math.floor(h / 2) + 3], [Math.floor(h / 2) + 3, h - 1], [h - 1, h]]);
+      for (const split of splits) {
+        for (const [y0, y1] of split) {
+          const rows = api.renderRows(cmds, quality, images, y0, y1);
+          const same = Buffer.from(rows).equals(Buffer.from(full.buffer, full.byteOffset + y0 * w * 4, (y1 - y0) * w * 4));
+          expect(same, `${name} ${w}x${h} ${quality} rows ${y0}-${y1}`).toBe(true);
+        }
+      }
+    }
+  }
+}
+
+describe("every bench scene in strips", () => {
+  it.each([["gradient", gradient.draw], ["noise", noise.draw], ["og-card", ogCard.draw]] as const)("%s", async (name, draw) => {
+    await checkScene(name, draw);
+  }, 300_000);
+  it.skipIf(!hasSeedwall).each(PRESETS)("Seedwall nebula %s", async (preset) => {
+    await checkScene(`nebula ${preset}`, await seedwall(preset));
+  }, 300_000);
 });

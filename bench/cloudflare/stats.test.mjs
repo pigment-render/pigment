@@ -1,7 +1,7 @@
 // node --test bench/cloudflare/stats.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildRow, buildStripRow, childId, compareWarnings, countSuspectKilled, diffRows, mergeLogs, percentile, summarize, trimmedMean, DIFF_FIELDS } from "./stats.mjs";
+import { buildRow, buildStripRow, childId, httpErrors, compareWarnings, countSuspectKilled, diffRows, mergeLogs, percentile, summarize, trimmedMean, DIFF_FIELDS } from "./stats.mjs";
 
 test("percentile: nearest rank over the sorted values", () => {
   const xs = [5, 1, 3, 2, 4];
@@ -181,4 +181,31 @@ test("buildStripRow: no events at all", () => {
   assert.equal(r.child.n, 0);
   assert.deepEqual(r.maxChild, []);
   assert.equal(r.missingChildren, 6);
+});
+
+test("buildStripRow: failed children from the parents' logs", () => {
+  const items = [
+    { ev: ev(3, "ok", [{ iso: "p", role: "parent", failed: [{ k: 1, status: 500, error: "boom" }, { k: 4, status: 0, error: "Error: gone" }] }]), children: [] },
+    { ev: ev(2, "ok", [{ iso: "p", role: "parent", failed: [{ k: 0, status: 500, error: "boom" }] }]), children: [] },
+    { ev: ev(2, "ok", [{ iso: "p", role: "parent" }]), children: [] },
+  ];
+  const r = buildStripRow(items, 6);
+  assert.equal(r.failedChildren, 3);
+  assert.deepEqual(r.failReasons, { "500 boom": 2, "0 Error: gone": 1 });
+});
+
+test("httpErrors: answers other than 200 grouped by status, body and build, with their rounds", () => {
+  const items = [
+    { status: 200, round: 0 },
+    { status: 404, round: 0, note: "not found", build: "old" },
+    { status: 404, round: 1, note: "not found", build: "old" },
+    { status: 502, round: 7, note: "children failed", build: "new" },
+    { error: "TypeError: fetch failed", round: 9 },
+  ];
+  assert.deepEqual(httpErrors(items), [
+    { key: '404 "not found" build old', count: 2, rounds: [0, 1] },
+    { key: '502 "children failed" build new', count: 1, rounds: [7] },
+    { key: "fetch failed: TypeError: fetch failed", count: 1, rounds: [9] },
+  ]);
+  assert.deepEqual(httpErrors([]), []);
 });

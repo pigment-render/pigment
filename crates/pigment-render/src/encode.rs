@@ -609,6 +609,8 @@ pub enum StripError {
     Mismatch,
     /// No strips.
     Empty,
+    /// The stitched IDAT would be longer than a PNG chunk may be (2^31 - 1 bytes).
+    TooLarge,
 }
 
 impl std::fmt::Display for StripError {
@@ -623,6 +625,7 @@ impl std::fmt::Display for StripError {
                 "strips: not one image (sizes, alpha or mode differ, or rows are not 0..height in order)"
             }
             StripError::Empty => "strips: none given",
+            StripError::TooLarge => "strips: the stitched IDAT would pass the PNG chunk limit (2^31 - 1 bytes)",
         })
     }
 }
@@ -802,8 +805,14 @@ impl SpeedStrip {
     }
 
     /// The strip, once every row is in.
-    pub(crate) fn finish(mut self) -> Vec<u8> {
+    ///
+    /// # Errors
+    /// [`StripError::Length`] when fewer rows than the strip's came in.
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>, StripError> {
         let _p = profile::span(Stage::Encode);
+        if self.y != self.rows {
+            return Err(StripError::Length);
+        }
         if self.per == 0 {
             self.long_rows();
         }
@@ -812,7 +821,7 @@ impl SpeedStrip {
         self.info.crc = crc32(0, &self.out[STRIP_HEADER..]);
         drop(crc_span);
         self.out[..STRIP_HEADER].copy_from_slice(&strip_header(&self.info));
-        self.out
+        Ok(self.out)
     }
 
     /// Rows longer than a stored block run across 65535-byte blocks, none final.
@@ -869,7 +878,7 @@ pub fn encode_strip(
             for r in rgba.chunks_exact(stride) {
                 s.row(r);
             }
-            Ok(s.finish())
+            s.finish()
         }
         EncodeMode::Small => {
             let above = match (y0, above) {
@@ -956,7 +965,12 @@ pub fn stitch_parts(strips: &[StripInfo]) -> Result<(Vec<u8>, Vec<u8>), StripErr
     // zlib header, the blocks, the final empty stored block, the Adler-32.
     const END: [u8; 5] = [1, 0, 0, 0xFF, 0xFF];
     let zlen = 2 + body + END.len() as u64 + 4;
-    let zlen = u32::try_from(zlen).map_err(|_| StripError::Mismatch)?;
+    // One IDAT holds the whole stream (the strips' blocks are not copied, so it cannot be split
+    // between them): PNG caps a chunk's length at 2^31 - 1.
+    let zlen = u32::try_from(zlen)
+        .ok()
+        .filter(|&n| n <= i32::MAX as u32)
+        .ok_or(StripError::TooLarge)?;
     let mut head = Vec::with_capacity(8 + 25 + 10);
     head.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     let mut ihdr = [0u8; 13];
@@ -1075,6 +1089,53 @@ pub fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    /// A speed strip finished before every row is in is an error, not a strip of short blocks;
+    /// so is one given too many rows (they are ignored, and the strip is whole).
+    #[test]
+    fn speed_strip_needs_every_row() {
+        let row = [7u8; 3 * 4];
+        for per_wide in [3u32, 40_000] {
+            let mut s = SpeedStrip::new(per_wide, 9, (2, 6), false);
+            let r = vec![9u8; per_wide as usize * 4];
+            for _ in 0..3 {
+                s.row(&r);
+            }
+            assert_eq!(s.finish().unwrap_err(), StripError::Length, "{per_wide}");
+        }
+        let mut s = SpeedStrip::new(3, 9, (2, 6), false);
+        for _ in 0..5 {
+            s.row(&row);
+        }
+        assert!(strip_info(&s.finish().unwrap()).is_ok());
+    }
+
+    /// The IDAT length must fit a PNG chunk (2^31 - 1): strips adding up to more are an error.
+    #[test]
+    fn stitch_caps_the_idat_length() {
+        let info = |y0, y1, body_len| StripInfo {
+            width: 8192,
+            height: 8192,
+            y0,
+            y1,
+            alpha: true,
+            small: false,
+            raw_len: 0,
+            adler: 1,
+            crc: 0,
+            body_len,
+        };
+        let max = i32::MAX as u32 - 2 - 5 - 4;
+        assert!(stitch_parts(&[info(0, 4096, max / 2), info(4096, 8192, max - max / 2)]).is_ok());
+        assert_eq!(
+            stitch_parts(&[info(0, 4096, max / 2), info(4096, 8192, max - max / 2 + 1)]),
+            Err(StripError::TooLarge)
+        );
+        assert_eq!(
+            stitch_parts(&[info(0, 4096, u32::MAX), info(4096, 8192, u32::MAX)]),
+            Err(StripError::TooLarge)
+        );
+    }
+
     use super::*;
 
     /// Bit-at-a-time CRC-32 (reflected, polynomial 0xEDB88320), zlib's `crc32(crc, data)`.
