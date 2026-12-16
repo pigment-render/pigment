@@ -390,85 +390,140 @@ pub(crate) fn ellipse(
             lut: (0..n).map(|i| table.shade(i, op)).collect(),
             scale: table.scale,
         });
-        let one = |t: f32| match &baked {
-            Some(baked) => baked.one(t),
-            None => table.shade(table.index(t), op),
-        };
         let shape = Shape {
             ex: ex - l as f32,
             ey,
             ax,
             inv_ay: 1.0 / ay,
         };
-        let stride = w as usize;
-        let px = pm.data_mut().as_chunks_mut::<4>().0;
-        let mut small = [0u8; SMALL_RUNS];
-        let mut large;
-        let runs = if bw + 2 <= SMALL_RUNS {
-            &mut small[..]
-        } else {
-            large = vec![0u8; bw + 2];
-            &mut large[..]
-        };
-        let m = &g.ts;
-        let (sx, ky) = (F4::splat(m.sx), F4::splat(m.ky));
-        for py in t..b {
-            let spans = shape.spans(py as u32);
-            let full = full_range(&spans);
-            let row_px = &mut px[py * stride + l..][..bw];
-            let y = py as f32 + 0.5;
-            let (row_x, row_y) = (y * m.kx + m.tx, y * m.sy + m.ty);
-            let (lo, hi) = accumulate(runs, &spans, full);
-            let hi = hi.min(bw);
-            for (k, (p, a)) in row_px[lo..hi].iter_mut().zip(&mut runs[lo..hi]).enumerate() {
-                if *a != 0 {
-                    let x = (l + lo + k) as f32 + 0.5;
-                    let (nx, ny) = (x * m.sx + row_x, x * m.ky + row_y);
-                    let s = one((nx * nx + ny * ny).sqrt());
-                    raster::blend(p, s.to_le_bytes().map(u16::from), false, *a);
-                    *a = 0;
-                }
-            }
-            runs[bw] = 0;
-            runs[bw + 1] = 0;
-            let (fl, fr) = full;
-            if fl >= fr {
-                continue;
-            }
-            if let Some(baked) = &baked {
-                shade_span(&mut row_px[fl..fr], l + fl, y, g, baked, false);
-                continue;
-            }
-            // Full coverage, four pixels at a time (as `shade_span`).
-            let x = (l + fl) as f32;
-            let mut xs = F4::load(&[x + 0.5, x + 1.5, x + 2.5, x + 3.5]);
-            let (rx4, ry4) = (F4::splat(row_x), F4::splat(row_y));
-            let (quads, rest) = row_px[fl..fr].as_chunks_mut::<4>();
-            let done = fl + quads.len() * 4;
-            for q in quads {
-                let (nx, ny) = (xs.mul(sx).add(rx4), xs.mul(ky).add(ry4));
-                let i = nx
-                    .mul(nx)
-                    .add(ny.mul(ny))
-                    .sqrt()
-                    .min_num(F4::splat(1.0))
-                    .mul(F4::splat(table.scale))
-                    .add(F4::splat(0.5))
-                    .to_array();
-                for (p, i) in q.iter_mut().zip(i) {
-                    let i = (i as i32 as usize).min(table.lut.len() - 1);
-                    *p = over(table.shade(i, op), u32::from_le_bytes(*p)).to_le_bytes();
-                }
-                xs = xs.add(F4::splat(4.0));
-            }
-            for (k, p) in rest.iter_mut().enumerate() {
-                let x = (l + done + k) as f32 + 0.5;
-                let (nx, ny) = (x * m.sx + row_x, x * m.ky + row_y);
-                *p = over(one((nx * nx + ny * ny).sqrt()), u32::from_le_bytes(*p)).to_le_bytes();
-            }
-        }
+        rows(pm, (l, t, bw, b), &shape, g, table, baked.as_ref(), op);
         true
     })
+}
+
+/// [`ellipse`]'s rows `t..b` of the box from pixel column `l`, `bw` wide: the coverage of
+/// `shape` (box coordinates), shaded from `table` at opacity `op` (or from `baked`, the table
+/// made at that opacity), source-over. Out of line, with its values in arguments: inside
+/// [`ellipse`]'s closure they were read back from memory on every pixel.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn rows(
+    pm: &mut geom::PixmapMut,
+    (l, t, bw, b): (usize, usize, usize, usize),
+    shape: &Shape,
+    g: &Radial,
+    table: &Unit,
+    baked: Option<&Table>,
+    op: u32,
+) {
+    let one = |t: f32| match baked {
+        Some(baked) => baked.one(t),
+        None => table.shade(table.index(t), op),
+    };
+    let stride = pm.width() as usize;
+    let px = pm.data_mut().as_chunks_mut::<4>().0;
+    let mut small = [0u8; SMALL_RUNS];
+    let mut large;
+    let runs = if bw + 2 <= SMALL_RUNS {
+        &mut small[..]
+    } else {
+        large = vec![0u8; bw + 2];
+        &mut large[..]
+    };
+    let m = &g.ts;
+    for py in t..b {
+        let spans = shape.spans(py as u32);
+        let full = full_range(&spans);
+        let row_px = &mut px[py * stride + l..][..bw];
+        let y = py as f32 + 0.5;
+        let (row_x, row_y) = (y * m.kx + m.tx, y * m.sy + m.ty);
+        let (lo, hi) = accumulate(runs, &spans, full);
+        let hi = hi.min(bw);
+        for (k, (p, a)) in row_px[lo..hi].iter_mut().zip(&mut runs[lo..hi]).enumerate() {
+            if *a != 0 {
+                let x = (l + lo + k) as f32 + 0.5;
+                let (nx, ny) = (x * m.sx + row_x, x * m.ky + row_y);
+                let s = one((nx * nx + ny * ny).sqrt());
+                *p = blend_solid(u32::from_le_bytes(*p), s, false, u32::from(*a)).to_le_bytes();
+                *a = 0;
+            }
+        }
+        runs[bw] = 0;
+        runs[bw + 1] = 0;
+        let (fl, fr) = full;
+        if fl >= fr {
+            continue;
+        }
+        if let Some(baked) = baked {
+            shade_span(&mut row_px[fl..fr], l + fl, y, g, baked, false);
+            continue;
+        }
+        // Full coverage, four pixels at a time (as `shade_span`).
+        let done = fl + (fr - fl) / 4 * 4;
+        unit_span(
+            &mut row_px[fl..done],
+            l + fl,
+            (row_x, row_y),
+            m,
+            &table.lut,
+            table.scale,
+            op,
+        );
+        let rest = &mut row_px[done..fr];
+        for (k, p) in rest.iter_mut().enumerate() {
+            let x = (l + done + k) as f32 + 0.5;
+            let (nx, ny) = (x * m.sx + row_x, x * m.ky + row_y);
+            *p = over(one((nx * nx + ny * ny).sqrt()), u32::from_le_bytes(*p)).to_le_bytes();
+        }
+    }
+}
+
+/// [`ellipse`]'s pixels at full coverage, four at a time (`px` a whole number of fours from
+/// device pixel `x0`, on the row where the gradient's `m` gives `row_x`, `row_y` at x = 0):
+/// each [`Unit::shade`] of `lut` (`scale` its `n - 1`) at opacity `op`, then [`over`], the
+/// two fused (the same integers).
+#[inline(never)]
+fn unit_span(
+    px: &mut [[u8; 4]],
+    x0: usize,
+    (row_x, row_y): (f32, f32),
+    m: &geom::Transform,
+    lut: &[(u32, u32)],
+    scale: f32,
+    op: u32,
+) {
+    const M: u32 = 0x00ff_00ff;
+    let (sx, ky) = (F4::splat(m.sx), F4::splat(m.ky));
+    let (rx4, ry4) = (F4::splat(row_x), F4::splat(row_y));
+    let x = x0 as f32;
+    let mut xs = F4::load(&[x + 0.5, x + 1.5, x + 2.5, x + 3.5]);
+    let last = lut.len() - 1;
+    for q in px.as_chunks_mut::<4>().0 {
+        let (nx, ny) = (xs.mul(sx).add(rx4), xs.mul(ky).add(ry4));
+        let i = nx
+            .mul(nx)
+            .add(ny.mul(ny))
+            .sqrt()
+            .min_num(F4::splat(1.0))
+            .mul(F4::splat(scale))
+            .add(F4::splat(0.5))
+            .to_array();
+        for (p, i) in q.iter_mut().zip(i) {
+            let (c, a1) = lut[(i as i32 as usize).min(last)];
+            // `Unit::shade`: the alpha, and the colour times it in two lanes.
+            let a = (a1 * op + (1 << 23)) >> 24;
+            let rb = (((c & M) * a + M) >> 8) & M;
+            let g = (((c >> 8) & 0xff) * a + 0xff) >> 8;
+            // `over`: the destination times `255 - a`, plus the source.
+            let (d, ia) = (u32::from_le_bytes(*p), 255 - a);
+            let drb = (((d & M) * ia + M) >> 8) & M;
+            let dga = ((((d >> 8) & M) * ia + M) >> 8) & M;
+            let lo = (rb + drb) & M;
+            let hi = ((g | a << 16) + dga) & M;
+            *p = (lo | hi << 8).to_le_bytes();
+        }
+        xs = xs.add(F4::splat(4.0));
+    }
 }
 
 /// Rows up to this long (with the stop and a spare) keep their coverage on the stack.
@@ -522,14 +577,16 @@ fn faint_rim(g: &Radial, ex: f32, ey: f32, ax: f32, ay: f32) -> bool {
 /// most 22 pixels across at 4K), with room.
 const DOT_SIDE: usize = 24;
 
-/// The sub-scanlines of a dot's box and where tiny-skia's line pieces cross each: at most two x
-/// per sub-scanline (16.16 quarter pixels), the sum of their windings and how many.
+/// The sub-scanlines of a dot's box and where tiny-skia's line pieces cross each: the x (16.16
+/// quarter pixels) of the piece going down (winding 1) and of the one going up (-1), and which
+/// of the two each has.
 struct Crossings {
     top: i32,
     rows: usize,
-    xs: [[i32; 2]; DOT_SIDE * 4],
-    wind: [i8; DOT_SIDE * 4],
-    count: [u8; DOT_SIDE * 4],
+    down: [i32; DOT_SIDE * 4],
+    up: [i32; DOT_SIDE * 4],
+    /// Per sub-scanline: bit 0 crossed going down, bit 1 going up.
+    has: [u8; DOT_SIDE * 4],
     ok: bool,
 }
 
@@ -539,26 +596,33 @@ impl Crossings {
         Crossings {
             top: (t as i32) << 2,
             rows: bh * 4,
-            xs: [[0; 2]; DOT_SIDE * 4],
-            wind: [0; DOT_SIDE * 4],
-            count: [0; DOT_SIDE * 4],
+            down: [0; DOT_SIDE * 4],
+            up: [0; DOT_SIDE * 4],
+            has: [0; DOT_SIDE * 4],
             ok: true,
         }
     }
 
     /// A line piece of tiny-skia's walk: `x` on sub-scanline `first_y`, `dx` per sub-scanline,
-    /// through `last_y`. A third crossing, or one past the box, spoils the lot (`ok`).
+    /// through `last_y`. A second crossing of the same winding on a sub-scanline (so a third in
+    /// all, or two of one winding), or one past the box, spoils the lot (`ok`).
     #[inline(always)]
     fn line(&mut self, x: i32, dx: i32, first_y: i32, last_y: i32, winding: i8) {
+        let (bit, xs) = if winding > 0 {
+            (1, &mut self.down)
+        } else {
+            (2, &mut self.up)
+        };
+        let mut x = x;
         for j in first_y..=last_y {
             let k = j.wrapping_sub(self.top) as usize;
-            if k >= self.rows || self.count[k] >= 2 {
+            if k >= self.rows || self.has[k] & bit != 0 {
                 self.ok = false;
                 return;
             }
-            self.xs[k][usize::from(self.count[k])] = x.wrapping_add(dx.wrapping_mul(j - first_y));
-            self.wind[k] += winding;
-            self.count[k] += 1;
+            xs[k] = x;
+            self.has[k] |= bit;
+            x = x.wrapping_add(dx);
         }
     }
 }
@@ -599,10 +663,10 @@ fn spans(
     let right = left + ((bw as i32) << 2);
     let mut span = [(0i32, 0i32); DOT_SIDE * 4];
     for (k, span) in span.iter_mut().enumerate().take(cr.rows) {
-        match cr.count[k] {
+        match cr.has[k] {
             0 => {}
-            2 if cr.wind[k] == 0 => {
-                let [a, b] = cr.xs[k].map(|x| (x + (1 << 15)) >> 16);
+            3 => {
+                let [a, b] = [cr.down[k], cr.up[k]].map(|x| (x + (1 << 15)) >> 16);
                 let (a, b) = (a.min(b), a.max(b));
                 if b > a {
                     if a < left || b > right {
