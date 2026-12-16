@@ -85,6 +85,11 @@ instantiated the WASM. From these lines, the table counts how many isolates serv
 | strips n=6 fanout | `/strips?n=6&child=noop` | the children do nothing: the fan-out alone |
 | strips n=6 cached nocheck | `/strips?n=6&child=cached&check=0` | as `cached`, without the per-body length check (measurement only: the check's cost) |
 
+`/mathprobe` is not one of the measured endpoints: it renders nothing and returns `nebulaMathProbe()`
+(`packages/render/src/nebula-probe.ts`) as JSON. It shows whether this runtime's `Math` (sin, cos, pow, hypot) gives the
+results that the nebula's Rust port is pinned to: `matches` is `fdlibm`, `fdlibm-fma` or `none`, and `differs` names the functions
+that differ from the WASM build's. Use it with `wrangler dev` (`curl localhost:8787/mathprobe`) or on a deployed Worker.
+
 The command buffer for `rgba` and `prebuilt` is built once per isolate and then cached. The
 request that builds it pays for the build and logs `built: true`.
 

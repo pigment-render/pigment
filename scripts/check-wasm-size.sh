@@ -1,5 +1,6 @@
 #!/bin/sh
-# Fails unless the built WASM exists and its gzip -9 size is at most 256000 bytes.
+# Fails unless both built WASMs (default and nebula) exist and each one's gzip -9 size is at most
+# 256000 bytes.
 # Build it first with scripts/build-wasm.sh.
 # Also fails if any crate has a runtime dependency outside the workspace (scripts/check-deps.sh).
 set -e
@@ -12,16 +13,19 @@ if grep -rnE --include='*.rs' 'i32x4_dot_i16x8[[:space:]]*\(' crates >&2; then
   exit 1
 fi
 LIMIT=256000
-WASM=packages/render/wasm/web/pigment_wasm_bg.wasm
-if [ ! -f "$WASM" ]; then
-  echo "FAIL: $WASM not found (run scripts/build-wasm.sh)" >&2
-  exit 1
-fi
-RAW=$(wc -c < "$WASM" | tr -d ' ')
-GZ=$(gzip -9c "$WASM" | wc -c | tr -d ' ')
-echo "raw: $RAW bytes, gzip -9: $GZ bytes (limit $LIMIT)"
-if [ "$GZ" -gt "$LIMIT" ]; then
-  echo "FAIL: gzip size over limit" >&2
-  exit 1
-fi
+# Both builds: the default one and the nebula variant (`@pigment/render/nebula`), each against
+# the limit.
+for WASM in packages/render/wasm/web/pigment_wasm_bg.wasm packages/render/wasm/nebula/web/pigment_wasm_bg.wasm; do
+  if [ ! -f "$WASM" ]; then
+    echo "FAIL: $WASM not found (run scripts/build-wasm.sh)" >&2
+    exit 1
+  fi
+  RAW=$(wc -c < "$WASM" | tr -d ' ')
+  GZ=$(gzip -9c "$WASM" | wc -c | tr -d ' ')
+  echo "$WASM: raw $RAW bytes, gzip -9 $GZ bytes (limit $LIMIT)"
+  if [ "$GZ" -gt "$LIMIT" ]; then
+    echo "FAIL: $WASM gzip size over limit" >&2
+    exit 1
+  fi
+done
 echo "PASS"

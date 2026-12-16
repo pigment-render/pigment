@@ -56,6 +56,10 @@ export function bindApi(wasm) {
       const n = new DataView(out.buffer, out.byteOffset, out.byteLength).getUint32(0, true);
       return { head: out.subarray(4, 4 + n), tail: out.subarray(4 + n) };
     },
+    // Seedwall's nebula built in Rust (track X1): see PigmentApi.nebula.
+    nebula(params, preset, frame, out, quality, encode, alpha) {
+      return live().nebulaFlat(params, preset, frame, out, qualityName(quality), encode, alpha);
+    },
   };
 }
 

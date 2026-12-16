@@ -12,6 +12,13 @@ crate-type = ["cdylib", "rlib"]
 # Exports pg_profile_take/pg_profile_stages (profileTake/profileStages in the glue) for
 # bench/perf.mjs (scripts/build-wasm.sh --profile).
 profile = ["pigment-render/profile"]
+# Seedwall's nebula built in WASM: pg_nebula (nebulaFlat in the glue). The separate nebula build
+# of scripts/build-wasm.sh (packages/render/wasm/nebula/); the default build leaves it out.
+nebula = ["pigment-render/nebula"]
 
 [dependencies]
 pigment-render = { path = "../pigment-render" }
+
+[dev-dependencies]
+# The crate's tests cover the nebula exports too.
+pigment-wasm = { path = ".", features = ["nebula"] }

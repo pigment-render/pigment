@@ -304,6 +304,8 @@ export default {
     };
     if (url.pathname === "/noop") return done("ok");
     if (url.pathname === "/warm") return done(JSON.stringify({ iso, seq, first: seq === 1, prep: prepState, wasmReady, build: build_id }), { "content-type": "application/json" });
+    // The JS engine's Math against the nebula port's (track X1, packages/render/src/nebula-probe.ts).
+    if (url.pathname === "/mathprobe") return done(JSON.stringify(internal.nebulaMathProbe()), { "content-type": "application/json" });
     if (url.pathname === "/calib") return done(await calib(url.searchParams.get("kind") ?? "js"));
     if (url.pathname === "/strips") {
       console.log(JSON.stringify({ inst: !wasmReady }));

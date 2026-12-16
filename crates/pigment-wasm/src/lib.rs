@@ -194,6 +194,101 @@ pub fn stitch_parts_flat(headers: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+// ---------- Seedwall's nebula, built in Rust (track X1; feature `nebula`) ----------
+#[cfg(feature = "nebula")]
+pub use nebula::{NebulaOut, nebula_flat};
+
+#[cfg(feature = "nebula")]
+mod nebula {
+    use super::{mode, quality};
+
+    /// What [`nebula_flat`] returns: the image (PNG or RGBA), or the scene when it has text for the
+    /// host to draw (then the host rasterises the externals and renders the scene itself).
+    pub enum NebulaOut {
+        Image(Vec<u8>),
+        Scene(Vec<u8>),
+    }
+
+    /// A scene in the flat form the glue reads: `u32` command length, the commands, `u32` external
+    /// count, then per external `u32` x, y, w, h, `u32` markup length and the UTF-8 markup (all
+    /// little-endian).
+    fn nebula_scene_bytes(s: &pigment_render::nebula::Scene) -> Vec<u8> {
+        let mut out = Vec::with_capacity(s.cmds.len() + 8);
+        let u32le = |out: &mut Vec<u8>, v: usize| out.extend_from_slice(&(v as u32).to_le_bytes());
+        u32le(&mut out, s.cmds.len());
+        out.extend_from_slice(&s.cmds);
+        u32le(&mut out, s.externals.len());
+        for e in &s.externals {
+            for v in e.bounds {
+                u32le(&mut out, v as usize);
+            }
+            u32le(&mut out, e.svg_markup.len());
+            out.extend_from_slice(e.svg_markup.as_bytes());
+        }
+        out
+    }
+
+    /// Builds Seedwall's nebula from a preset id (empty: the schema defaults) and params in
+    /// `pigment_render::nebula`'s wire form. `frame` is `[width, height, crop x, crop y, crop width,
+    /// crop height]`; `out` 0 the scene, 1 a PNG, 2 RGBA. A scene with text comes back as the scene
+    /// for modes 1 and 2 (the host draws the text and renders it).
+    pub fn nebula_flat(
+        params: &[u8],
+        preset: &[u8],
+        frame: [f64; 6],
+        out: u32,
+        q: u32,
+        encode: u32,
+        alpha: bool,
+    ) -> Result<NebulaOut, String> {
+        use pigment_render::nebula::{Frame, Params, build};
+        fn text<'a>(b: &'a [u8], what: &str) -> Result<&'a str, String> {
+            std::str::from_utf8(b).map_err(|_| ["nebula: ", what, " not UTF-8"].concat())
+        }
+        if out > 2 {
+            return Err("nebula: mode must be 0 (scene), 1 (PNG) or 2 (RGBA)".into());
+        }
+        let q = quality(q)?;
+        let encode = self::mode(encode)?;
+        let preset = text(preset, "the preset is")?;
+        let mut p = if preset.is_empty() {
+            Params::default()
+        } else {
+            Params::preset(preset)?
+        };
+        p.apply(text(params, "the params are")?)?;
+        let int = |v: f64, what: &str| {
+            if v.fract() == 0.0 && (1.0..=8192.0).contains(&v) {
+                Ok(v as u32)
+            } else {
+                Err(["nebula: ", what, " must be an integer 1 to 8192"].concat())
+            }
+        };
+        let [w, h, vx, vy, ow, oh] = frame;
+        let frame = Frame {
+            width: int(w, "width")?,
+            height: int(h, "height")?,
+            out_w: int(ow, "crop width")?,
+            out_h: int(oh, "crop height")?,
+            view_x: vx,
+            view_y: vy,
+        };
+        let scene = build(&p, frame)?;
+        if out == 0 || !scene.externals.is_empty() {
+            return Ok(NebulaOut::Scene(nebula_scene_bytes(&scene)));
+        }
+        if out == 1 {
+            pigment_render::render_png(&scene.cmds, q, &[], alpha, encode)
+                .map(NebulaOut::Image)
+                .map_err(|e| e.to_string())
+        } else {
+            pigment_render::render(&scene.cmds, q, &[])
+                .map(|i| NebulaOut::Image(i.rgba))
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +320,58 @@ mod tests {
             parse_externals(&long, &meta)
                 .unwrap_err()
                 .contains("trailing")
+        );
+    }
+
+    #[cfg(feature = "nebula")]
+    #[test]
+    fn nebula_builds_renders_and_hands_back_text_scenes() {
+        let frame = [64.0, 36.0, 0.0, 0.0, 64.0, 36.0];
+        let png = match nebula_flat(b"", b"violet", frame, 1, 2, 1, false).unwrap() {
+            NebulaOut::Image(b) => b,
+            NebulaOut::Scene(_) => panic!("violet has no text"),
+        };
+        assert_eq!(&png[1..4], b"PNG");
+        let rgba =
+            match nebula_flat(b"seed\0n:4022000000000000", b"", frame, 2, 1, 0, false).unwrap() {
+                NebulaOut::Image(b) => b,
+                NebulaOut::Scene(_) => panic!("no text"),
+            };
+        assert_eq!(rgba.len(), 64 * 36 * 4);
+        let scene = match nebula_flat(b"", b"oled-quote", frame, 1, 2, 1, false).unwrap() {
+            NebulaOut::Scene(b) => b,
+            NebulaOut::Image(_) => panic!("oled-quote has text"),
+        };
+        let n = u32::from_le_bytes(scene[..4].try_into().unwrap()) as usize;
+        assert_eq!(&scene[4..8], b"PGM1");
+        assert_eq!(
+            u32::from_le_bytes(scene[4 + n..8 + n].try_into().unwrap()),
+            1
+        );
+        let err = |r: Result<NebulaOut, String>| r.err().unwrap();
+        assert!(err(nebula_flat(b"", b"x", frame, 1, 2, 1, false)).contains("preset must be"));
+        assert!(
+            err(nebula_flat(b"", &[0xff], frame, 1, 2, 1, false))
+                .contains("the preset is not UTF-8")
+        );
+        assert!(err(nebula_flat(b"", b"oled-quote", frame, 3, 2, 1, false)).contains("mode"));
+        assert!(
+            err(nebula_flat(
+                b"",
+                b"",
+                [0.5, 36.0, 0.0, 0.0, 64.0, 36.0],
+                1,
+                2,
+                1,
+                false
+            ))
+            .contains("width")
+        );
+        assert!(err(nebula_flat(b"", b"", frame, 3, 2, 1, false)).contains("mode"));
+        assert!(err(nebula_flat(b"", b"", frame, 1, 9, 1, false)).contains("quality"));
+        assert!(
+            err(nebula_flat(&[0xff], b"", frame, 1, 2, 1, false))
+                .contains("the params are not UTF-8")
         );
     }
 
