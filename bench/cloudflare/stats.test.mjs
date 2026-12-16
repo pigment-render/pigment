@@ -1,7 +1,7 @@
 // node --test bench/cloudflare/stats.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildRow, compareWarnings, countSuspectKilled, diffRows, mergeLogs, percentile, summarize, trimmedMean, DIFF_FIELDS } from "./stats.mjs";
+import { buildRow, buildStripRow, childId, compareWarnings, countSuspectKilled, diffRows, mergeLogs, percentile, summarize, trimmedMean, DIFF_FIELDS } from "./stats.mjs";
 
 test("percentile: nearest rank over the sorted values", () => {
   const xs = [5, 1, 3, 2, 4];
@@ -146,4 +146,39 @@ test("buildRow: no events, no logs, no items", () => {
 test("buildRow: per-render figures for K > 1", () => {
   const r = buildRow({ name: "k", path: "/prebuilt?discard=1&n=3", k: 3 }, [{ ev: ev(30, "ok", [{ iso: "a", first: true, r: 0 }]), status: 200 }]);
   assert.equal(r.perRenderMedian, 10);
+});
+
+test("childId: a strip child's id names its parent and index; other ids are not children", () => {
+  assert.deepEqual(childId("abc-13-4.c2"), { parent: "abc-13-4", k: 2 });
+  assert.equal(childId("abc-13-4"), undefined);
+  assert.equal(childId("abc.cx"), undefined);
+  assert.equal(childId(undefined), undefined);
+});
+
+test("buildStripRow: parent and child cpu, the costliest child per request, kills and isolates", () => {
+  const child = (cpu, outcome, iso) => ev(cpu, outcome, [{ iso, role: "child" }]);
+  const items = [
+    { ev: ev(3, "ok", [{ iso: "p", role: "parent" }]), children: [child(7, "ok", "p"), child(9, "ok", "p"), child(8, "ok", "q")] },
+    { ev: ev(2, "ok", [{ iso: "p", role: "parent" }]), children: [child(6, "ok", "p"), child(11, "exceededCpu", "p")] },
+    { children: [] },
+  ];
+  const r = buildStripRow(items, 3);
+  assert.equal(r.parent.n, 2);
+  assert.equal(r.parent.median, 3);
+  assert.equal(r.child.n, 5);
+  assert.equal(r.child.max, 11);
+  assert.deepEqual(r.maxChild, [9, 11]);
+  assert.equal(r.childKilled, 1);
+  assert.equal(r.missingChildren, 1 + 3); // one short in request 2, all three in request 3
+  assert.equal(r.childSameIsolate, 4); // children whose isolate is their parent's
+  assert.equal(r.childIsolates, 2);
+  assert.equal(r.over10, 1); // children over the Free plan's 10 ms
+});
+
+test("buildStripRow: no events at all", () => {
+  const r = buildStripRow([{ children: [] }], 6);
+  assert.equal(r.parent.n, 0);
+  assert.equal(r.child.n, 0);
+  assert.deepEqual(r.maxChild, []);
+  assert.equal(r.missingChildren, 6);
 });

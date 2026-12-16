@@ -16,6 +16,12 @@
 //                       package's optional `prepare()` ran at global scope (see below)
 //   /calib?kind=sha     SHA-256 of 16 MiB in native code (BoringSSL): CPU speed with no JIT involved
 //   /calib?kind=js      a 5M-step xorshift loop in JS (optimised on-stack within the request)
+//   /strips?n=6         the picture in n horizontal strips (2 to 16): the parent calls the `Strip`
+//                       entrypoint n times at once through `ctx.exports` (loopback service bindings,
+//                       each call its own invocation), each child builds the scene and renders and
+//                       encodes its rows as a strip, and the parent stitches the PNG from them
+//                       without re-encoding. Each child's request carries `?id=<parent id>.c<k>`, so
+//                       run.mjs matches the children's tail events (their own cpuTime) to the parent.
 //
 // `discard=1` returns the PNG (or RGBA) length instead of the body, keeping the 6.2 MB response
 // out of the request. The command buffer is built once per isolate and cached; the request that
@@ -32,6 +38,8 @@ import { PigmentCanvas, loadPigment } from "../../packages/render/src/internal.t
 // `seedwall-nebula` and `seedwall-rng` are aliased at deploy time to the Seedwall checkout (deploy.mjs, SEEDWALL_DIR).
 import { nebula } from "seedwall-nebula";
 import { createRng } from "seedwall-rng";
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { splitRows } from "../../packages/render/src/strips.ts";
 
 const W = 1920, H = 1080;
 type Params = Record<string, string | number | boolean>;
@@ -96,8 +104,55 @@ let cached: Uint8Array | undefined;
 let tiny: Uint8Array | undefined;
 let renders = 0; // 1920x1080 renders this isolate has done before this request
 
-export default {
+// ---- Strips (Task 11 round 23 X2) ----
+
+/** The most strips one request may ask for: each is an invocation, and a request may make 32. */
+const MAX_STRIPS = 16;
+
+/** `ctx.exports` (compatibility date 2025-11-17 or later turns it on): the loopback bindings. */
+type Loopback = { exports?: { Strip?: { fetch: (r: Request) => Promise<Response> } } };
+
+/** The parent: n children at once, then the PNG stitched from their strips. */
+async function strips(url: URL, ctx: Loopback, log: Record<string, unknown>): Promise<Response> {
+  const n = Math.min(MAX_STRIPS, Math.max(2, Number(url.searchParams.get("n") ?? 6) | 0));
+  const id = url.searchParams.get("id") ?? "";
+  const binding = ctx.exports?.Strip;
+  if (!binding) return new Response("ctx.exports is off (compatibility_date before 2025-11-17?)", { status: 500 });
+  const rows = splitRows(H, n);
+  log.role = "parent";
+  log.n = rows.length;
+  // The host is not looked up: a service binding delivers the request to the entrypoint.
+  const parts = await Promise.all(rows.map(async ([y0, y1], k) => {
+    const r = await binding.fetch(new Request(`https://strip.invalid/strip?id=${encodeURIComponent(id)}.c${k}&y0=${y0}&y1=${y1}`));
+    if (!r.ok) throw new Error(`strip ${k} (${y0}-${y1}): HTTP ${r.status} ${(await r.text()).slice(0, 120)}`);
+    return new Uint8Array(await r.arrayBuffer());
+  }));
+  const api = await loadPigment({ module: wasmModule });
+  const { head, tail, bodies } = api.stitchParts(parts);
+  const length = head.length + tail.length + bodies.reduce((a, b) => a + b.length, 0);
+  log.png = length;
+  if (url.searchParams.get("discard") === "1") return new Response(String(length));
+  return new Response(new Blob([head, ...bodies, tail]), { headers: { "content-type": "image/png" } });
+}
+
+/** A child: builds the scene (JS, as a fresh request does) and renders rows y0..y1 as a strip. */
+export class Strip extends WorkerEntrypoint {
   async fetch(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    iso ??= crypto.randomUUID().slice(0, 8);
+    seq++;
+    const y0 = Number(url.searchParams.get("y0")), y1 = Number(url.searchParams.get("y1"));
+    console.log(JSON.stringify({ iso, seq, first: seq === 1, role: "child", y0, y1, inst: !wasmReady }));
+    if (!Number.isInteger(y0) || !Number.isInteger(y1) || !(y0 >= 0 && y0 < y1 && y1 <= H)) return new Response("bad rows", { status: 400 });
+    const api = await loadPigment({ module: wasmModule });
+    wasmReady = true;
+    const strip = api.renderPngStrip(build(), "turbo", [], "speed", false, y0, y1);
+    return new Response(strip, { headers: { "content-type": "application/octet-stream" } });
+  }
+}
+
+export default {
+  async fetch(req: Request, _env: unknown, ctx: Loopback): Promise<Response> {
     const url = new URL(req.url);
     iso ??= crypto.randomUUID().slice(0, 8);
     seq++;
@@ -112,6 +167,17 @@ export default {
     if (url.pathname === "/noop") return done("ok");
     if (url.pathname === "/warm") return done(JSON.stringify({ iso, seq, first: seq === 1, prep: prepState, wasmReady }), { "content-type": "application/json" });
     if (url.pathname === "/calib") return done(await calib(url.searchParams.get("kind") ?? "js"));
+    if (url.pathname === "/strips") {
+      console.log(JSON.stringify({ inst: !wasmReady }));
+      try {
+        const r = await strips(url, ctx, log);
+        wasmReady = true;
+        if (Object.keys(log).length) console.log(JSON.stringify(log));
+        return r;
+      } catch (e) {
+        return done(String(e).slice(0, 200), undefined, 500);
+      }
+    }
     if (!["/init", "/tiny", "/build", "/rgba", "/prebuilt", "/"].includes(url.pathname)) return done("not found", undefined, 404);
     const n = Math.min(20, Math.max(1, Number(url.searchParams.get("n") ?? 1) | 0));
     const discard = url.searchParams.get("discard") === "1";

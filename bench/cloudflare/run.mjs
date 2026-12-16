@@ -4,6 +4,7 @@
 //   node bench/cloudflare/run.mjs [--requests 40] [--gap 250] [--deploy] [--no-build] [--only a,b] [--no-save]
 //                                 [--sequential] [--label NAME] [--compare LABEL]
 //   node bench/cloudflare/run.mjs --diff LABEL_A LABEL_B     (no requests: diff two saved runs)
+//   node bench/cloudflare/run.mjs --only "strips n=6,strips n=8"   (the strips endpoints: parent and child cpu)
 //
 // 1. --deploy: deploy.mjs first (builds the WASM, deploys, saves the URL).
 // 2. Starts `wrangler tail pigment-cpu-test --format json`.
@@ -25,7 +26,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deploy, LOCAL } from "./deploy.mjs";
-import { buildRow, compareWarnings, diffRows, mergeLogs } from "./stats.mjs";
+import { buildRow, buildStripRow, childId, compareWarnings, diffRows, mergeLogs } from "./stats.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "../..");
@@ -67,6 +68,12 @@ const ALL = [
   { name: "prebuilt n=3", path: "/prebuilt?discard=1&n=3", k: 3 },
   { name: "prebuilt n=10", path: "/prebuilt?discard=1&n=10", k: 10 },
   { name: "build n=10", path: "/build?n=10", k: 10 },
+  // One picture in strips (round 23 X2): the parent fans out `strips` child invocations through
+  // ctx.exports; each child's tail event is matched to it and reported on its own (`printStrips`).
+  { name: "strips n=4", path: "/strips?discard=1&n=4", k: 1, strips: 4 },
+  { name: "strips n=6", path: "/strips?discard=1&n=6", k: 1, strips: 6 },
+  { name: "strips n=8", path: "/strips?discard=1&n=8", k: 1, strips: 8 },
+  { name: "strips n=6 (PNG body)", path: "/strips?n=6", k: 1, strips: 6 },
 ];
 const ENDPOINTS = ONLY ? ALL.filter((e) => ONLY.includes(e.name)) : ALL;
 
@@ -157,6 +164,20 @@ function startTail(onEvent) {
   return { ready, poll, stop, cleanup };
 }
 
+/** The strips endpoints: the parent's cpu, every child's, and the costliest child per request. */
+function printStrips(rows) {
+  const st = Object.entries(rows).filter(([, r]) => r.strips);
+  if (!st.length) return;
+  const f = (s) => (s.n ? `n ${s.n} min ${s.min} p25 ${s.p25} med ${s.median} p90 ${s.p90} max ${s.max}` : "no events");
+  console.log("\nstrips: cpuTime per invocation in ms (the Free plan's 10 ms applies to each, if Cloudflare counts a loopback child on its own)");
+  for (const [name, r] of st) {
+    const s = r.strips;
+    console.log(`${name}: parent ${f(s.parent)}; parent wall med ${s.parentWallMedian ?? "-"}`);
+    console.log(`${"".padEnd(name.length)}  child ${f(s.child)}; costliest child per request med ${s.maxChildMedian ?? "-"}`);
+    console.log(`${"".padEnd(name.length)}  children over 10 ms ${s.over10}, killed (exceededCpu) ${s.childKilled}, parents killed ${s.parentKilled}, missing child events ${s.missingChildren}, children in the parent's isolate ${s.childSameIsolate} of ${s.child.n}, child isolates ${s.childIsolates}`);
+  }
+}
+
 async function main() {
   const diffAt = argv.indexOf("--diff");
   if (diffAt >= 0) {
@@ -176,6 +197,7 @@ async function main() {
   const tag = Math.random().toString(36).slice(2, 8);
   const sent = new Map(); // id -> { ep, clientMs, status, bytes }
   const events = new Map(); // id -> tail event
+  const childEvents = new Map(); // parent id -> its strip children's tail events
   // Ctrl-C, a closed terminal or a kill: stop the tail and remove its temp file, then exit. Registered
   // before the tail starts, and repeated signals are ignored so a second Ctrl-C cannot cut cleanup short.
   let stopping = false, tail;
@@ -192,6 +214,8 @@ async function main() {
     if (!u) return;
     const id = new URL(u).searchParams.get("id");
     if (id && sent.has(id)) events.set(id, ev);
+    const c = childId(id);
+    if (c && sent.has(c.parent)) childEvents.set(c.parent, [...(childEvents.get(c.parent) ?? []), ev]);
   });
   try {
     await tail.ready;
@@ -221,15 +245,17 @@ async function main() {
     // Events arrive a few seconds late; wait for those still expected (requests that reached the
     // Worker), at most 60 s.
     const expected = [...sent].filter(([, s]) => !s.error).map(([id]) => id);
-    for (let t = 0; t < 60 && expected.some((id) => !events.has(id)); t++) { await sleep(1000); tail.poll(); }
+    const childrenIn = (id) => (childEvents.get(id)?.length ?? 0) >= (sent.get(id).ep.strips ?? 0);
+    for (let t = 0; t < 60 && expected.some((id) => !events.has(id) || !childrenIn(id)); t++) { await sleep(1000); tail.poll(); }
   } finally {
     await tail.stop();
   }
 
   const rows = {};
   for (const ep of ENDPOINTS) {
-    const items = [...sent].filter(([, x]) => x.ep === ep).map(([id, x]) => ({ ...x, ev: events.get(id) }));
+    const items = [...sent].filter(([, x]) => x.ep === ep).map(([id, x]) => ({ ...x, ev: events.get(id), children: childEvents.get(id) ?? [] }));
     rows[ep.name] = buildRow(ep, items);
+    if (ep.strips) rows[ep.name].strips = buildStripRow(items, ep.strips);
   }
 
   const pad = (s, n) => String(s ?? "-").padStart(n);
@@ -243,6 +269,7 @@ async function main() {
   for (const [name, r] of Object.entries(rows)) for (const [m, c] of Object.entries(r.exceptions)) console.log(`exception x${c} in ${name}: ${m}`);
   console.log("n, min, p25, med, trim, p90, max: every request with an event, killed (exceededCpu) ones included; percentiles are nearest rank; trim is the mean without the lowest and highest 10%. kill: requests whose event says exceededCpu. kill?: requests with no event and a non-200 answer (probably stopped too; their cpuTime is not in the statistics).");
   console.log("ok med: median cpu of the requests that finished (outcome ok). /K: ok med / renders per request. isol: distinct isolates. inst: requests that instantiated the WASM.");
+  printStrips(rows);
 
   const allIsolates = new Set([...events.values()].map((e) => { try { return mergeLogs(e.logs)?.iso; } catch { return undefined; } }).filter(Boolean)).size;
   const line = {

@@ -122,3 +122,41 @@ export function buildRow(ep, items) {
   if (ep.k > 1 && okCpu.length) { row.perRenderMedian = r1(row.okMedian / ep.k); row.perRenderMin = r1(Math.min(...okCpu) / ep.k); }
   return row;
 }
+
+// ---- Strips (Task 11 round 23 X2) ----
+
+/** A strip child's request id (`<parent id>.c<k>`, as worker.ts's /strips makes it): its parent and index. */
+export function childId(id) {
+  const m = /^(.+)\.c(\d+)$/.exec(id ?? "");
+  return m ? { parent: m[1], k: Number(m[2]) } : undefined;
+}
+
+/**
+ * The strips endpoint's figures. `items`: one per request sent, { ev (the parent's tail event or
+ * undefined), children (the tail events of its child invocations) }; `n` is the strips asked for.
+ * The Free plan's 10 ms applies per invocation, if Cloudflare counts each child on its own: that is
+ * what these figures show (`over10`, `childKilled`).
+ */
+export function buildStripRow(items, n) {
+  const parents = items.map((i) => i.ev).filter(Boolean);
+  const kids = items.flatMap((i) => i.children ?? []);
+  const maxChild = items.filter((i) => i.children?.length).map((i) => Math.max(...i.children.map((e) => e.cpuTime)));
+  let same = 0;
+  for (const i of items) {
+    const p = i.ev && mergeLogs(i.ev.logs)?.iso;
+    for (const c of i.children ?? []) if (p && mergeLogs(c.logs)?.iso === p) same++;
+  }
+  return {
+    parent: summarize(parents.map((e) => e.cpuTime)),
+    child: summarize(kids.map((e) => e.cpuTime)),
+    maxChild,
+    maxChildMedian: percentile(maxChild, 0.5),
+    childKilled: kids.filter((e) => e.outcome === "exceededCpu").length,
+    parentKilled: parents.filter((e) => e.outcome === "exceededCpu").length,
+    over10: kids.filter((e) => e.cpuTime > 10).length,
+    missingChildren: items.reduce((a, i) => a + Math.max(0, n - (i.children?.length ?? 0)), 0),
+    childSameIsolate: same,
+    childIsolates: new Set(kids.map((e) => mergeLogs(e.logs)?.iso).filter(Boolean)).size,
+    parentWallMedian: percentile(parents.map((e) => e.wallTime), 0.5),
+  };
+}

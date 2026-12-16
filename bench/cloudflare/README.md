@@ -73,6 +73,8 @@ instantiated the WASM. From these lines, the table counts how many isolates serv
 | warm | `/warm` | no work: reports whether this was the isolate's first request and whether the package's optional `prepare()` ran |
 | full discard | `/?discard=1` | build, render and encode, without the body |
 | full (PNG body) | `/` | the real request, returning a 6.2 MB PNG |
+| strips n=4, 6, 8 | `/strips?discard=1&n=K` | the picture in K strips: a parent and K child invocations (below) |
+| strips n=6 (PNG body) | `/strips?n=6` | the same, returning the stitched PNG |
 
 The command buffer for `rgba` and `prebuilt` is built once per isolate and then cached. The
 request that builds it pays for the build and logs `built: true`.
@@ -103,6 +105,37 @@ If the package exports `prepare()`, the Worker feature-detects it and calls it o
 with `{ module }` (the WASM module). `/warm` and the request log show `prep`: `absent`, `ok` or `error: ...`.
 
 If `/K` falls sharply as K grows, warm-up (tier-up) dominates a single render.
+
+## Strips
+
+`/strips?n=K` renders one picture in K horizontal strips (`splitRows` in
+`packages/render/src/strips.ts`: whole multiples of 32 rows) so that no single invocation does the
+whole render. The parent calls the Worker's own `Strip` entrypoint K times at once through
+`ctx.exports` (a loopback service binding: on by default from compatibility date 2025-11-17; this
+Worker's is 2026-12-01). Each call is its own invocation. Each child builds the scene in JS, then
+renders and encodes only its rows (`renderPngStrip`). The parent stitches the PNG from the strips
+(`stitchParts`: a new IHDR, the strips' deflate blocks as they are, combined Adler-32 and CRC-32)
+and answers with `new Blob([head, ...bodies, tail])`.
+
+Each child's request carries `?id=<parent id>.c<k>`. `run.mjs` matches the children's tail events
+to their parent and prints, per strips endpoint, the parent's cpuTime, every child's, the
+costliest child per request, how many children went over 10 ms or were stopped, how many child
+events never arrived, and how many children ran in the parent's isolate.
+
+Limits that apply (Cloudflare's docs, Workers limits and service bindings pages): a request may
+make at most 32 Worker invocations, and service-binding calls count toward the subrequest limit
+(50 on Free). The Worker caps K at 16. By default a service-binding call runs on the same thread
+as its caller, so the children run one after another: the wall time does not shrink, only each
+invocation's CPU. The docs do not say outright whether the Free plan's 10 ms applies to each
+loopback child or to the request as a whole; the strips rows answer that.
+
+Local check (no deploy): `wrangler dev --local` with a config that has the two aliases under
+`[alias]` (the CLI's repeated `--alias` did not resolve the second one in `wrangler dev`), then
+compare `/strips?n=6` with `/` after inflating both. They decode to the same pixels.
+
+Mac estimate: `node bench/cloudflare/strips-local.mjs` (and `--liftoff`) times each strip, the
+stitch and the scene build, checks that every strip's rows are the full render's and that the
+stitched PNG inflates to it, and prints the Cloudflare estimate (Mac Liftoff x 1.8).
 
 ## Steadier numbers
 
