@@ -47,7 +47,9 @@ use crate::geom;
 use crate::cmd::{
     DecodeError, DrawOpts, GroupOpts, MAX_NOISE_DEPTH, MAX_OCTAVES, Op, Paint, Region, Shape,
 };
-use crate::encode::{EncodeError, EncodeMode, SpeedPng, encode_png};
+use crate::encode::{
+    EncodeError, EncodeMode, SpeedPng, SpeedStrip, StripError, encode_png, encode_strip,
+};
 use crate::layer::{self, Pool};
 use crate::profile::{self, Stage};
 use crate::simd::F4;
@@ -109,6 +111,8 @@ pub enum Error {
     Invalid(&'static str),
     /// PNG encoding failed (`render_png`).
     Encode(EncodeError),
+    /// A strip's rows are out of range (`render_rows`, `render_png_strip`).
+    Strip(StripError),
 }
 
 impl fmt::Display for Error {
@@ -120,6 +124,7 @@ impl fmt::Display for Error {
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
             Error::Invalid(what) => write!(f, "invalid scene: {what}"),
             Error::Encode(e) => e.fmt(f),
+            Error::Strip(e) => e.fmt(f),
         }
     }
 }
@@ -129,6 +134,7 @@ impl std::error::Error for Error {
         match self {
             Error::Decode(e) => Some(e),
             Error::Encode(e) => Some(e),
+            Error::Strip(e) => Some(e),
             _ => None,
         }
     }
@@ -144,12 +150,126 @@ impl From<DecodeError> for Error {
 pub fn render(cmds: &[u8], quality: Quality, externals: &[External]) -> Result<Image, Error> {
     let _turbo = turbo_raster::Scope::new(quality == Quality::Turbo);
     let mut sink = ImageSink::default();
-    let (width, height) = coarse::frame(cmds, quality, externals, &mut sink)?;
+    let (width, height) = coarse::frame(cmds, quality, externals, &mut sink, None)?;
     Ok(Image {
         width,
         height,
         rgba: sink.rgba,
     })
+}
+
+thread_local! {
+    /// The window's rows of the canvas a fill is drawing onto right now (`Target::rows`), set by
+    /// [`CoverRows`] around a fill onto a strip's canvas. The covering fills
+    /// (`crate::raster::fill_cover`, its Turbo copy, `fill_cover_solid`) draw only these rows:
+    /// each of their pixels is a function of its own position, so the rows drawn are the whole
+    /// frame's.
+    static COVER_ROWS: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The rows of `h` a covering fill draws now (see [`COVER_ROWS`]): all of them outside a strip.
+pub(crate) fn cover_rows(h: usize) -> std::ops::Range<usize> {
+    match COVER_ROWS.get() {
+        Some((r0, r1)) => (r0 as usize).min(h)..(r1 as usize).min(h),
+        None => 0..h,
+    }
+}
+
+/// Sets [`COVER_ROWS`] for its lifetime.
+struct CoverRows(Option<(u32, u32)>);
+
+impl CoverRows {
+    fn set(rows: Option<(u32, u32)>) -> CoverRows {
+        CoverRows(COVER_ROWS.replace(rows))
+    }
+}
+
+impl Drop for CoverRows {
+    fn drop(&mut self) {
+        COVER_ROWS.set(self.0);
+    }
+}
+
+/// Rows `y0..y1` of [`render`]'s picture, exactly (a `width` x `y1 - y0` image), drawing only
+/// what those rows need where the frame allows it (Fast's and Turbo's coarse frame: the final
+/// pass and the canvas composites; other frames are drawn whole and cut). See
+/// `crate::coarse::frame`.
+///
+/// # Errors
+/// As [`render`], and [`Error::Strip`] unless `y0 < y1 <= height`.
+pub fn render_rows(
+    cmds: &[u8],
+    quality: Quality,
+    externals: &[External],
+    (y0, y1): (u32, u32),
+) -> Result<Image, Error> {
+    let height = strip_height(cmds, (y0, y1))?;
+    let _turbo = turbo_raster::Scope::new(quality == Quality::Turbo);
+    let mut sink = ImageSink::default();
+    let (width, _) = coarse::frame(cmds, quality, externals, &mut sink, Some((y0, y1)))?;
+    debug_assert!(y1 <= height);
+    Ok(Image {
+        width,
+        height: y1 - y0,
+        rgba: sink.rgba,
+    })
+}
+
+/// The canvas height in `cmds`' header, once `rows` are checked against it (`y0 < y1 <=
+/// height`).
+fn strip_height(cmds: &[u8], (y0, y1): (u32, u32)) -> Result<u32, Error> {
+    // A buffer too short for its header: the decoder's own error.
+    let Some(&[a, b, c, d]) = cmds.get(8..12) else {
+        return Err(crate::cmd::decode(cmds)
+            .err()
+            .map_or(Error::Size, Error::Decode));
+    };
+    let height = u32::from_le_bytes([a, b, c, d]);
+    if y0 < y1 && y1 <= height {
+        Ok(height)
+    } else {
+        Err(Error::Strip(StripError::Rows))
+    }
+}
+
+/// Rows `y0..y1` of the picture as a strip of its PNG (`crate::encode::encode_strip`; RGBA when
+/// `alpha`, else RGB): [`crate::encode::stitch_png`] of every strip, in order, is a PNG of
+/// [`render`]'s whole picture. In "speed" mode the strip's rows go straight into it as they are
+/// made; a "small" strip also draws row `y0 - 1`, which it filters its first row against.
+///
+/// # Errors
+/// As [`render_rows`].
+pub fn render_png_strip(
+    cmds: &[u8],
+    quality: Quality,
+    externals: &[External],
+    alpha: bool,
+    mode: EncodeMode,
+    (y0, y1): (u32, u32),
+) -> Result<Vec<u8>, Error> {
+    let height = strip_height(cmds, (y0, y1))?;
+    if mode == EncodeMode::Speed {
+        let _turbo = turbo_raster::Scope::new(quality == Quality::Turbo);
+        let mut sink = StripSink {
+            alpha,
+            height,
+            rows: (y0, y1),
+            strip: None,
+        };
+        coarse::frame(cmds, quality, externals, &mut sink, Some((y0, y1)))?;
+        return sink.strip.map(SpeedStrip::finish).ok_or(Error::Size);
+    }
+    // "small": the row above too, for the first row's filter.
+    let from = y0.saturating_sub(1);
+    let img = render_rows(cmds, quality, externals, (from, y1))?;
+    let stride = img.width as usize * 4;
+    let (above, rows) = if from < y0 {
+        let (a, r) = img.rgba.split_at(stride);
+        (Some(a), r)
+    } else {
+        (None, &img.rgba[..])
+    };
+    encode_strip(rows, above, img.width, height, (y0, y1), alpha, mode).map_err(Error::Strip)
 }
 
 /// Decode `cmds`, draw it and encode it as PNG: RGBA when `alpha`, else RGB (see
@@ -165,7 +285,7 @@ pub fn render_png(
     let _turbo = turbo_raster::Scope::new(quality == Quality::Turbo);
     if mode == EncodeMode::Speed {
         let mut sink = PngSink { alpha, png: None };
-        coarse::frame(cmds, quality, externals, &mut sink)?;
+        coarse::frame(cmds, quality, externals, &mut sink, None)?;
         return sink.png.map(SpeedPng::finish).ok_or(Error::Size);
     }
     let img = render(cmds, quality, externals)?;
@@ -238,6 +358,36 @@ impl Sink for PngSink {
     }
 }
 
+/// A strip's rows into a "speed" strip (`render_png_strip`), row by row as the frame makes them.
+struct StripSink {
+    alpha: bool,
+    height: u32,
+    rows: (u32, u32),
+    strip: Option<SpeedStrip>,
+}
+
+impl Sink for StripSink {
+    fn begin(&mut self, width: u32, _rows: u32) -> Result<(), Error> {
+        self.strip = Some(SpeedStrip::new(width, self.height, self.rows, self.alpha));
+        Ok(())
+    }
+
+    fn row(&mut self, _y: usize, rgba: &[u8]) {
+        if let Some(s) = self.strip.as_mut() {
+            s.row(rgba);
+        }
+    }
+
+    fn image(&mut self, rgba: Vec<u8>) {
+        if let Some(s) = self.strip.as_mut() {
+            let n = s.src_row();
+            for r in rgba.chunks_exact(n) {
+                s.row(r);
+            }
+        }
+    }
+}
+
 /// Today's frame: every op drawn onto a full-resolution canvas (Exact, and Fast where the coarse
 /// frame does not apply). Returns the canvas's pixels.
 pub(crate) fn draw_full(
@@ -255,6 +405,7 @@ pub(crate) fn draw_full(
         oy: 0,
         scale: 1,
         float: None,
+        rows: None,
     };
     draw_ops(ops, &mut target, user, ctx, pool)?;
     Ok(pixmap.take())
@@ -276,6 +427,10 @@ pub(crate) struct Ctx<'a, 'e> {
     /// Set when drawing on a cell grid (`crate::coarse`) meets content the grid cannot hold
     /// (a cut strip, a layer cut to the memory budget): the frame is then drawn again as today.
     pub(crate) bail: std::cell::Cell<bool>,
+    /// A strip render (`render_rows`): the device rows `y0..y1` the caller keeps. Every decision
+    /// (the plan, layer boxes, grids) is still the whole frame's, so those rows come out as the
+    /// whole frame's; only work that cannot reach them is skipped. `None`: every row.
+    pub(crate) window: Option<(u32, u32)>,
 }
 
 impl<'a, 'e> Ctx<'a, 'e> {
@@ -299,6 +454,7 @@ impl<'a, 'e> Ctx<'a, 'e> {
             height,
             anchor,
             bail: std::cell::Cell::new(false),
+            window: None,
         }
     }
 }
@@ -319,6 +475,12 @@ pub(crate) struct Target<'p> {
     /// is 8-bit, as on today's canvas. Empty until the first flush: cells nothing has written
     /// are transparent, and the first flush makes them from `pm` without zeroing them first.
     pub(crate) float: Option<&'p mut Vec<[f32; 4]>>,
+    /// A strip render's window (`render_rows`): only `pm` rows in this range need to be right,
+    /// and the writers onto the canvas (flush, layer composites, merges) may skip the others.
+    /// Every value they write inside it is the one the whole frame writes there: each is a
+    /// per-pixel blend. `float` then holds these rows only (its index 0 is row `rows.0`).
+    /// `None`: every row.
+    pub(crate) rows: Option<(u32, u32)>,
 }
 
 impl Target<'_> {
@@ -336,20 +498,28 @@ impl Target<'_> {
         let Some(f) = self.float.as_deref_mut() else {
             return;
         };
+        let w = self.pm.width() as usize;
         let data = self.pm.data_mut();
         let k255 = F4::splat(255.0);
         // A pixel's levels over 255, as `v as f32 / 255.0` gives them (the same division).
         let levels = |p: &[u8; 4]| F4::from_u8(p).div(k255).to_array();
+        // A strip's window: only its rows are flushed (each cell is its own pixel's blend).
+        let (a, b) = match self.rows {
+            Some((r0, r1)) => (r0 as usize * w, r1 as usize * w),
+            None => (0, data.len() / 4),
+        };
         if f.is_empty() {
             // Onto transparent cells: `d` is 0, so each cell is its pixel's levels over 255
             // (`p + div255(0)`), and 0 where the pixel has no alpha.
-            f.extend(data.as_chunks::<4>().0.iter().map(|p| match p[3] {
+            let px = data.as_chunks::<4>().0;
+            f.extend(px[a..b].iter().map(|p| match p[3] {
                 0 => [0.0; 4],
                 _ => levels(p),
             }));
-            data.fill(0);
+            data[a * 4..b * 4].fill(0);
             return;
         }
+        let data = &mut data[a * 4..b * 4];
         // tiny-skia's lowp source-over, which resvg's canvas uses: `s + div255(d * (255 - sa))`,
         // `div255(v) = (v + 255) >> 8`. `d` is the cell rounded to 8 bits (merged layers under
         // this op lose their extra precision here). Four channels at once in f32, where every
@@ -485,6 +655,8 @@ pub(crate) fn draw_ops(
         }
         match op {
             Op::Fill { shape, paint, opts } => {
+                // A strip's canvas: a covering fill draws the window's rows only.
+                let _rows = CoverRows::set(tgt.rows);
                 let grow = |s: &Shape, o: &DrawOpts| {
                     coarse::grow_fill(s, o.transform.as_ref(), user, tgt, ctx)
                 };
@@ -594,6 +766,7 @@ fn group(
             oy: lb.y0 as i32,
             scale: tgt.scale,
             float: None,
+            rows: None,
         };
         draw_ops(children, &mut lt, inner, ctx, pool)?;
         layer::effects(&mut pm, opts, pool)?;
@@ -607,6 +780,7 @@ fn group(
             oy: lb.y0 as i32,
             scale: tgt.scale,
             float: None,
+            rows: None,
         };
         draw_ops(mask_ops, &mut mt, user, ctx, pool)?;
         layer::mask(&mut pm, &mpm, pool)?;
@@ -771,7 +945,28 @@ pub(crate) fn composite(tgt: &mut Target, layer: &geom::Pixmap, b: Bounds, opaci
         (b.x0 - i64::from(tgt.ox)) / s,
         (b.y0 - i64::from(tgt.oy)) / s,
     );
-    layer::composite(&mut tgt.pm, layer.as_ref(), dx, dy, opacity);
+    let near = dx.abs() <= layer::OVER_LIMIT && dy.abs() <= layer::OVER_LIMIT;
+    let Some((r0, r1)) = tgt.rows.filter(|_| near) else {
+        layer::composite(&mut tgt.pm, layer.as_ref(), dx, dy, opacity);
+        return;
+    };
+    // A strip's window: the layer's rows over the target's rows `r0..r1` only (`draw_over`'s
+    // blend is per pixel, so they are the whole composite's rows).
+    let (lh, lw) = (i64::from(layer.height()), layer.width());
+    let (t0, t1) = (
+        (i64::from(r0) - dy).clamp(0, lh),
+        (i64::from(r1) - dy).clamp(0, lh),
+    );
+    if t0 >= t1 {
+        return;
+    }
+    let stride = lw as usize * 4;
+    let part = &layer.data()[t0 as usize * stride..t1 as usize * stride];
+    if let Some(src) = geom::PixmapRef::from_bytes(part, lw, (t1 - t0) as u32) {
+        // `dy + t0` is `dy` or a target row: as near as `dy`, so `draw_over` draws it.
+        let drawn = layer::draw_over(&mut tgt.pm, src, dx, dy + t0, opacity);
+        debug_assert!(drawn);
+    }
 }
 
 /// Composite a checked external image source-over at its bounds.
@@ -953,6 +1148,7 @@ mod tests {
             oy: 0,
             scale: 2,
             float: Some(&mut got),
+            rows: None,
         };
         t.flush();
         assert!(t.pm.data_mut().iter().all(|&b| b == 0));
@@ -986,6 +1182,7 @@ mod tests {
                     oy: 0,
                     scale: 2,
                     float: Some(&mut cells),
+                    rows: None,
                 };
                 t.flush();
                 assert!(t.pm.data_mut().iter().all(|&b| b == 0));

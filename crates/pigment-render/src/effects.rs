@@ -168,6 +168,7 @@ pub(crate) fn exact_layers(
             oy: b.y0 as i32,
             scale: 1,
             float: None,
+            rows: None,
         };
         draw_ops(shape, &mut st, user, ctx, pool)?;
     }

@@ -236,7 +236,9 @@ pub(crate) fn fill_cover(pm: &mut geom::PixmapMut, g: &Radial, under: Option<[u8
         }
     }
     let w = pm.width() as usize;
-    for (y, row) in pm.data_mut().chunks_exact_mut(w * 4).enumerate() {
+    let rows = crate::render::cover_rows(pm.height() as usize);
+    let data = &mut pm.data_mut()[rows.start * w * 4..rows.end * w * 4];
+    for (y, row) in (rows.start..).zip(data.chunks_exact_mut(w * 4)) {
         let px = row.as_chunks_mut::<4>().0;
         shade_span(px, 0, y as f32 + 0.5, g, &table, under.is_some());
     }

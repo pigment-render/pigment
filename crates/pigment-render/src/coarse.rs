@@ -237,25 +237,35 @@ fn planned<'a>(
 }
 
 /// Decode `cmds` and draw it into `sink`. Returns the canvas size.
+///
+/// With `window` (rows `y0..y1` of the canvas, `y0 < y1 <= height`; checked by the caller), only
+/// those rows go to the sink, as rows `0..y1 - y0` of a `width` x `y1 - y0` image, and they are
+/// exactly those rows of the whole frame: every decision is the whole frame's, and only work
+/// that cannot reach them is skipped (the final pass's other rows, and the canvas cells and
+/// layer composites the final pass does not read; see [`window_cells`]). The frames drawn as
+/// today (Exact, and Fast or Turbo off the cell grid) are drawn whole and cut.
 pub(crate) fn frame(
     cmds: &[u8],
     quality: Quality,
     externals: &[External],
     sink: &mut dyn Sink,
+    window: Option<(u32, u32)>,
 ) -> Result<(u32, u32), Error> {
     let _p = profile::span(Stage::Other);
     let decode_span = profile::span(Stage::Decode);
     let scene = decode(cmds)?;
-    let ctx = Ctx::new(
+    let mut ctx = Ctx::new(
         quality,
         externals,
         scene.width,
         scene.height,
         (-scene.view_x, -scene.view_y),
     );
+    ctx.window = window;
     check(&scene.ops, &ctx)?;
     drop(decode_span);
     let size = (scene.width, scene.height);
+    let (y0, y1) = window.unwrap_or((0, scene.height));
     let user = geom::Transform::from_translate(-scene.view_x, -scene.view_y);
     let m = mode();
     let setup = profile::span(Stage::Setup);
@@ -267,14 +277,23 @@ pub(crate) fn frame(
         let mut pool = Pool::default();
         let cells = Cells::new(&ctx);
         if let Some(grid) = prefix(&scene.ops[..p.prefix], &cells, user, &ctx, &mut pool)? {
-            sink.begin(size.0, size.1)?;
+            sink.begin(size.0, y1 - y0)?;
+            // A strip's cells are its window's rows of the grid (`window_cells`).
+            let cells = match window_cells(&cells, window) {
+                Some((r0, r1)) => Cells {
+                    oy: cells.oy + (r0 * STEP) as i32,
+                    gh: (r1 - r0) as usize,
+                    ..cells
+                },
+                None => cells,
+            };
             let up = Upsampler::new(&grid, &cells, &ctx);
             match l.filter(|_| !m.whole()) {
                 Some(l) => bands(up, &l, &ctx, &mut pool, sink)?,
                 None => {
                     let rest = &scene.ops[p.prefix..];
                     let rgba = whole(up, rest, user, &ctx, &mut pool)?;
-                    sink.image(rgba);
+                    sink.image(cut(rgba, size.0, (y0, y1)));
                 }
             }
             return Ok(size);
@@ -282,11 +301,38 @@ pub(crate) fn frame(
         // Content the grid cannot hold: today's frame, from a clean context.
         ctx.bail.set(false);
     }
-    sink.begin(size.0, size.1)?;
+    sink.begin(size.0, y1 - y0)?;
     let mut pool = Pool::default();
     let rgba = draw_full(&scene.ops, user, &ctx, &mut pool)?;
-    sink.image(rgba);
+    sink.image(cut(rgba, size.0, (y0, y1)));
     Ok(size)
+}
+
+/// Rows `y0..y1` of a whole frame's premultiplied RGBA (`width` pixels a row).
+fn cut(mut rgba: Vec<u8>, width: u32, (y0, y1): (u32, u32)) -> Vec<u8> {
+    let stride = width as usize * 4;
+    let (a, b) = (y0 as usize * stride, y1 as usize * stride);
+    if a == 0 {
+        rgba.truncate(b);
+        return rgba;
+    }
+    rgba[a..b].to_vec()
+}
+
+/// Device rows past a strip's own that the final pass reads cells for: a row reads the cell rows
+/// either side of its centre, and Turbo's and Fast's sharpen one more each way, so 4 cells (8
+/// rows) each side is more than enough.
+const WINDOW_MARGIN: i64 = 8;
+
+/// The rows of the canvas's cell grid (`cells`) the final pass reads for a strip's `window`
+/// (device rows), or `None` for the whole frame (every row).
+fn window_cells(cells: &Cells, window: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let (y0, y1) = window?;
+    let s = i64::from(STEP);
+    let oy = i64::from(cells.oy);
+    let lo = ((i64::from(y0) - WINDOW_MARGIN - oy).div_euclid(s)).max(0);
+    let hi = ((i64::from(y1) + WINDOW_MARGIN - oy).div_euclid(s) + 1).min(cells.gh as i64);
+    Some((lo as u32, hi.max(lo) as u32))
 }
 
 /// The cell grid of a canvas (see the module docs): `gw` x `gh` cells, cell (0, 0) from device
@@ -337,6 +383,7 @@ fn prefix(
             oy: cells.oy,
             scale: STEP,
             float: Some(&mut float),
+            rows: window_cells(cells, ctx.window),
         };
         draw_ops(ops, &mut t, user, ctx, pool)?;
         t.flush();
@@ -360,11 +407,15 @@ fn whole(
     let mut pixmap = geom::Pixmap::new(ctx.width, ctx.height).ok_or(Error::Size)?;
     {
         let _p = profile::span(Stage::Upsample);
+        // A strip's rows only (the cells hold nothing right elsewhere); the rest stays clear.
+        let (w0, w1) = ctx.window.map_or((0, h), |(a, b)| (a as usize, b as usize));
         for (y, row) in pixmap
             .data_mut()
             .chunks_exact_mut(w * 4)
             .take(h)
             .enumerate()
+            .take(w1)
+            .skip(w0)
         {
             up.row(y, row);
         }
@@ -375,9 +426,58 @@ fn whole(
         oy: 0,
         scale: 1,
         float: None,
+        rows: None,
     };
-    draw_ops(rest, &mut t, user, ctx, pool)?;
+    match ctx.window {
+        None => draw_ops(rest, &mut t, user, ctx, pool)?,
+        Some(win) => window_ops(rest, &mut t, user, ctx, pool, win)?,
+    }
     Ok(pixmap.take())
+}
+
+/// A strip's suffix on the whole canvas (`whole`): the ops as `draw_ops` draws them, less the
+/// fills and strokes that cannot touch the strip's rows `win` (each one's pixels are its own
+/// blend, so the rows kept come out as the whole frame's), and a grain that blits (the bands'
+/// condition) on those rows only. The ops kept between two dropped ones go to `draw_ops`
+/// together, so any pair it merges (`draw::fill_pair`) is a pair in the whole frame too.
+fn window_ops(
+    ops: &[Op],
+    tgt: &mut Target,
+    user: geom::Transform,
+    ctx: &Ctx,
+    pool: &mut Pool,
+    (w0, w1): (u32, u32),
+) -> Result<(), Error> {
+    let (w0, w1) = (i64::from(w0), i64::from(w1));
+    let mut run = 0;
+    for (i, op) in ops.iter().enumerate() {
+        let skip = match op {
+            Op::Fill { shape, opts, .. } | Op::Stroke { shape, opts, .. } => {
+                let style = match op {
+                    Op::Stroke { style, .. } => Some(style),
+                    _ => None,
+                };
+                // As the bands bound a leaf: antialiasing reaches a pixel past the path; two
+                // more for safety. No box: it draws nothing.
+                leaf_bounds(shape, style, opts, user).is_none_or(|r| {
+                    let r0 = (r.top().floor() as i64).saturating_sub(2);
+                    let r1 = (r.bottom().ceil() as i64).saturating_add(2);
+                    r1 <= w0 || r0 >= w1
+                })
+            }
+            Op::Grain(g) => effects::grain_blits(g, user),
+            _ => false,
+        };
+        if !skip {
+            continue;
+        }
+        draw_ops(&ops[run..i], tgt, user, ctx, pool)?;
+        run = i + 1;
+        if let Op::Grain(g) = op {
+            effects::grain_rows(g, tgt, user, ctx, pool, Some((w0, w1)))?;
+        }
+    }
+    draw_ops(&ops[run..], tgt, user, ctx, pool)
 }
 
 /// A suffix op drawn per band: a fill or stroke (with the transform of the plain groups around
@@ -513,10 +613,17 @@ fn bands(
     }
     let stride = w * 4;
     let mut buf = pool.bytes(stride * (BAND + 2 * MAX_LEAF_ROWS as usize + 16).min(h))?;
+    // A strip: only the bands that hold its rows, and only those rows upsampled and handed on
+    // (as rows from 0). A band's pixmap and leaves are the whole frame's, so its rows are too.
+    let (w0, w1) = ctx.window.map_or((0, h), |(a, b)| (a as usize, b as usize));
     for (bi, list) in per.iter().enumerate() {
-        let (y0, y1) = (bi * BAND, ((bi + 1) * BAND).min(h));
+        let (b0, b1) = (bi * BAND, ((bi + 1) * BAND).min(h));
+        if b1 <= w0 || b0 >= w1 {
+            continue;
+        }
+        let (y0, y1) = (b0.max(w0), b1.min(w1));
         // The band's pixmap holds every row its leaves can touch, so none is cut at its edges.
-        let (mut e0, mut e1) = (y0 as i64, y1 as i64);
+        let (mut e0, mut e1) = (b0 as i64, b1 as i64);
         for &i in list {
             if let Leaf::Draw { rows, .. } = &leaves[i] {
                 e0 = e0.min(rows.0);
@@ -542,6 +649,7 @@ fn bands(
             oy: e0 as i32,
             scale: 1,
             float: None,
+            rows: None,
         };
         for &i in list {
             match &leaves[i] {
@@ -566,13 +674,13 @@ fn bands(
                     *user,
                     ctx,
                     pool,
-                    Some((y0 as i64, y1 as i64)),
+                    Some((b0 as i64, b1 as i64)),
                 )?,
             }
         }
         for y in y0..y1 {
             let at = (y - e0 as usize) * stride;
-            sink.row(y, &buf[at..at + stride]);
+            sink.row(y - w0, &buf[at..at + stride]);
         }
     }
     pool.give(buf);

@@ -550,6 +550,529 @@ pub fn adler32(adler: u32, data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
+// ---------- Strips (Task 11 round 23): one PNG made from rows encoded apart ----------
+//
+// A strip is rows `y0..y1` of a `width` x `height` image, encoded on its own (in another Worker
+// invocation, say) as the part of the PNG's zlib stream that holds those rows: their PNG
+// scanlines (filter byte and pixels) as deflate blocks, none of them final, ending on a byte
+// boundary, plus the scanlines' Adler-32 and length and the blocks' CRC-32. [`stitch_png`] puts
+// strips together, in order, into one PNG without touching their blocks: the zlib header, every
+// strip's blocks, a final empty stored block, the Adler-32 of the whole (`adler32_combine` of the
+// strips'), in one IDAT whose CRC-32 is the strips' combined (`crc32_combine`); IHDR and IEND
+// around it.
+//
+// "speed" strips hold stored blocks of whole rows (filter type 0), as the "speed" PNG does.
+// "small" strips filter each row as the "small" PNG does (the row above the strip's first is
+// part of the strip's input, so its filter types and bytes are the whole image's), then compress
+// with `crate::deflate`, whose matches never reach back past the strip's start.
+//
+// The strip format (all little-endian `u32`s after the magic): `PGS1`, width, height, y0, y1,
+// flags (bit 0 alpha, bit 1 "small"), scanline bytes, their Adler-32, the blocks' CRC-32
+// (`crc32(0, blocks)`), the blocks' length; then the blocks.
+
+/// The first four bytes of a strip.
+pub const STRIP_MAGIC: [u8; 4] = *b"PGS1";
+/// A strip's header length; its deflate blocks follow.
+pub const STRIP_HEADER: usize = 40;
+
+/// What a strip's header says (see the strip format above).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StripInfo {
+    pub width: u32,
+    pub height: u32,
+    pub y0: u32,
+    pub y1: u32,
+    pub alpha: bool,
+    pub small: bool,
+    /// Scanline bytes (filter bytes included) the blocks inflate to.
+    pub raw_len: u32,
+    /// Adler-32 of those scanlines (from 1).
+    pub adler: u32,
+    /// CRC-32 of the blocks (from 0).
+    pub crc: u32,
+    /// The blocks' length.
+    pub body_len: u32,
+}
+
+/// Why strips could not be made or stitched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StripError {
+    /// Width or height outside `1..=MAX_SIZE`, or rows not `y0 < y1 <= height`.
+    Rows,
+    /// The pixels are not `width * (y1 - y0) * 4` bytes (or the row above is not one row).
+    Length,
+    /// A strip is cut short, has a bad magic, or its header does not match its blocks.
+    Format,
+    /// The strips are not one image's: sizes, alpha or mode differ, or their rows do not run
+    /// from 0 to the height in order with no gap or overlap.
+    Mismatch,
+    /// No strips.
+    Empty,
+}
+
+impl std::fmt::Display for StripError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            StripError::Rows => {
+                "strip: width and height must each be 1 to 8192, and rows 0 <= y0 < y1 <= height"
+            }
+            StripError::Length => "strip: rgba is not width * (y1 - y0) * 4 bytes",
+            StripError::Format => "strip: not a Pigment strip, or cut short",
+            StripError::Mismatch => {
+                "strips: not one image (sizes, alpha or mode differ, or rows are not 0..height in order)"
+            }
+            StripError::Empty => "strips: none given",
+        })
+    }
+}
+
+impl std::error::Error for StripError {}
+
+/// Checks a strip's sizes and rows.
+fn strip_rows(width: u32, height: u32, y0: u32, y1: u32) -> Result<(), StripError> {
+    let size = |v: u32| (1..=MAX_SIZE).contains(&v);
+    if size(width) && size(height) && y0 < y1 && y1 <= height {
+        Ok(())
+    } else {
+        Err(StripError::Rows)
+    }
+}
+
+/// A strip's header with every field but the last three sums and lengths filled in.
+fn strip_header(info: &StripInfo) -> [u8; STRIP_HEADER] {
+    let mut h = [0u8; STRIP_HEADER];
+    h[..4].copy_from_slice(&STRIP_MAGIC);
+    let flags = u32::from(info.alpha) | (u32::from(info.small) << 1);
+    let words = [
+        info.width,
+        info.height,
+        info.y0,
+        info.y1,
+        flags,
+        info.raw_len,
+        info.adler,
+        info.crc,
+        info.body_len,
+    ];
+    for (i, v) in words.iter().enumerate() {
+        h[4 + 4 * i..8 + 4 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    h
+}
+
+/// Reads a strip's header (its first [`STRIP_HEADER`] bytes; the blocks need not follow) and
+/// checks its fields: the sizes and rows, the flags, and the scanline length they imply.
+pub fn strip_head(head: &[u8]) -> Result<StripInfo, StripError> {
+    let Some(h) = head.get(..STRIP_HEADER).filter(|h| h[..4] == STRIP_MAGIC) else {
+        return Err(StripError::Format);
+    };
+    let word =
+        |i: usize| u32::from_le_bytes([h[4 + 4 * i], h[5 + 4 * i], h[6 + 4 * i], h[7 + 4 * i]]);
+    let flags = word(4);
+    let info = StripInfo {
+        width: word(0),
+        height: word(1),
+        y0: word(2),
+        y1: word(3),
+        alpha: flags & 1 != 0,
+        small: flags & 2 != 0,
+        raw_len: word(5),
+        adler: word(6),
+        crc: word(7),
+        body_len: word(8),
+    };
+    strip_rows(info.width, info.height, info.y0, info.y1).map_err(|_| StripError::Format)?;
+    let ch = if info.alpha { 4 } else { 3 };
+    let raw = (1 + u64::from(info.width) * ch) * u64::from(info.y1 - info.y0);
+    if flags > 3 || u64::from(info.raw_len) != raw {
+        return Err(StripError::Format);
+    }
+    Ok(info)
+}
+
+/// Reads a whole strip's header ([`strip_head`]) and checks its blocks' length against the bytes
+/// after it.
+pub fn strip_info(strip: &[u8]) -> Result<StripInfo, StripError> {
+    let info = strip_head(strip)?;
+    if strip.len() - STRIP_HEADER != info.body_len as usize {
+        return Err(StripError::Format);
+    }
+    Ok(info)
+}
+
+/// A "speed" strip written row by row (`crate::render::render_png_strip` passes each final row
+/// as it is made): stored blocks of whole rows, none final, straight into the strip, each summed
+/// (Adler-32) as it is completed. The layout is fixed by the size alone, so the output is
+/// allocated once, whole.
+pub(crate) struct SpeedStrip {
+    out: Vec<u8>,
+    info: StripInfo,
+    w: usize,
+    rows: usize,
+    /// Bytes per PNG row (filter byte included), and whole rows per stored block (0: a row is
+    /// longer than a block).
+    row: usize,
+    per: usize,
+    at: usize,
+    y: usize,
+    in_block: usize,
+    block_at: usize,
+    s1: u32,
+    s2: u32,
+    /// Rows longer than a stored block: kept as RGBA and written at the end.
+    long: Vec<u8>,
+}
+
+impl SpeedStrip {
+    /// Rows `y0..y1` of a `width` x `height` image. The caller has checked the rows.
+    pub(crate) fn new(width: u32, height: u32, (y0, y1): (u32, u32), alpha: bool) -> SpeedStrip {
+        let _p = profile::span(Stage::Encode);
+        let (w, rows) = (width as usize, (y1 - y0) as usize);
+        let ch = if alpha { 4 } else { 3 };
+        let row = 1 + w * ch;
+        let raw = row * rows;
+        let per = STORED_MAX / row;
+        let block = if per > 0 { per * row } else { STORED_MAX };
+        let body = raw + 5 * raw.div_ceil(block);
+        let info = StripInfo {
+            width,
+            height,
+            y0,
+            y1,
+            alpha,
+            small: false,
+            raw_len: raw as u32,
+            adler: 1,
+            crc: 0,
+            body_len: body as u32,
+        };
+        SpeedStrip {
+            out: vec![0u8; STRIP_HEADER + body],
+            info,
+            w,
+            rows,
+            row,
+            per,
+            at: STRIP_HEADER,
+            y: 0,
+            in_block: 0,
+            block_at: 0,
+            s1: 1,
+            s2: 0,
+            long: Vec::new(),
+        }
+    }
+
+    /// Bytes per input row (premultiplied RGBA).
+    pub(crate) fn src_row(&self) -> usize {
+        self.w * 4
+    }
+
+    /// The next row, `width` premultiplied RGBA pixels.
+    pub(crate) fn row(&mut self, rgba: &[u8]) {
+        let _p = profile::span(Stage::Encode);
+        if self.y >= self.rows {
+            return;
+        }
+        if self.per == 0 {
+            self.long.extend_from_slice(&rgba[..self.w * 4]);
+            self.y += 1;
+            return;
+        }
+        if self.in_block == 0 {
+            let n = self.per.min(self.rows - self.y);
+            let hdr = stored_header(false, n * self.row);
+            self.out[self.at..self.at + 5].copy_from_slice(&hdr);
+            self.at += 5;
+            self.block_at = self.at;
+        }
+        let dst = &mut self.out[self.at..self.at + self.row];
+        dst[0] = 0; // filter type None
+        put_row(&mut dst[1..], &rgba[..self.w * 4], self.info.alpha);
+        self.at += self.row;
+        self.y += 1;
+        self.in_block += 1;
+        if self.in_block == self.per || self.y == self.rows {
+            let _a = profile::span(Stage::Adler);
+            let block = &self.out[self.block_at..self.at];
+            checksum::adler(&mut self.s1, &mut self.s2, block);
+            self.in_block = 0;
+        }
+    }
+
+    /// The strip, once every row is in.
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        let _p = profile::span(Stage::Encode);
+        if self.per == 0 {
+            self.long_rows();
+        }
+        self.info.adler = (self.s2 << 16) | self.s1;
+        let crc_span = profile::span(Stage::Crc);
+        self.info.crc = crc32(0, &self.out[STRIP_HEADER..]);
+        drop(crc_span);
+        self.out[..STRIP_HEADER].copy_from_slice(&strip_header(&self.info));
+        self.out
+    }
+
+    /// Rows longer than a stored block run across 65535-byte blocks, none final.
+    fn long_rows(&mut self) {
+        let raw = self.row * self.rows;
+        let mut line = vec![0u8; self.row];
+        let (mut written, mut left) = (0usize, 0usize);
+        let (mut at, mut s1, mut s2) = (self.at, self.s1, self.s2);
+        for src in self.long.chunks_exact(self.w * 4) {
+            put_row(&mut line[1..], src, self.info.alpha);
+            let mut rest = &line[..];
+            while !rest.is_empty() {
+                if left == 0 {
+                    left = (raw - written).min(STORED_MAX);
+                    self.out[at..at + 5].copy_from_slice(&stored_header(false, left));
+                    at += 5;
+                }
+                let n = left.min(rest.len());
+                self.out[at..at + n].copy_from_slice(&rest[..n]);
+                checksum::adler(&mut s1, &mut s2, &rest[..n]);
+                (at, left, written, rest) = (at + n, left - n, written + n, &rest[n..]);
+            }
+        }
+        (self.at, self.s1, self.s2) = (at, s1, s2);
+    }
+}
+
+/// Encodes rows `y0..y1` of a `width` x `height` premultiplied RGBA image (`rgba`, those rows
+/// only) as a strip (see the strip format above). `above` is row `y0 - 1` (premultiplied RGBA,
+/// one row), which a "small" strip filters its first row against, as the whole image's
+/// encoder does; `None` (or `y0 == 0`) means none, and a "small" strip after row 0 then needs it:
+/// it is [`StripError::Length`] without it. "speed" strips ignore it.
+///
+/// # Errors
+/// [`StripError::Rows`] for a size or rows out of range, [`StripError::Length`] for pixels of the
+/// wrong length.
+pub fn encode_strip(
+    rgba: &[u8],
+    above: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    (y0, y1): (u32, u32),
+    alpha: bool,
+    mode: EncodeMode,
+) -> Result<Vec<u8>, StripError> {
+    strip_rows(width, height, y0, y1)?;
+    let stride = width as usize * 4;
+    if rgba.len() != stride * (y1 - y0) as usize {
+        return Err(StripError::Length);
+    }
+    match mode {
+        EncodeMode::Speed => {
+            let mut s = SpeedStrip::new(width, height, (y0, y1), alpha);
+            for r in rgba.chunks_exact(stride) {
+                s.row(r);
+            }
+            Ok(s.finish())
+        }
+        EncodeMode::Small => {
+            let above = match (y0, above) {
+                (0, _) => None,
+                (_, Some(a)) if a.len() == stride => Some(a),
+                _ => return Err(StripError::Length),
+            };
+            Ok(small_strip(rgba, above, width, height, (y0, y1), alpha))
+        }
+    }
+}
+
+/// A "small" strip: the rows filtered as [`filtered`] filters them (after the row `above`), then
+/// compressed with `crate::deflate`, every block non-final, ending on a byte boundary.
+fn small_strip(
+    rgba: &[u8],
+    above: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    (y0, y1): (u32, u32),
+    alpha: bool,
+) -> Vec<u8> {
+    let _p = profile::span(Stage::Encode);
+    let w = width as usize;
+    let bpp = if alpha { 4 } else { 3 };
+    let stride = w * bpp;
+    let mut raw = vec![0u8; (stride + 1) * (y1 - y0) as usize];
+    let (mut prev, mut cur) = (vec![0u8; stride], vec![0u8; stride]);
+    if let Some(a) = above {
+        put_row(&mut prev, a, alpha);
+    }
+    for (src, dst) in rgba
+        .chunks_exact(w * 4)
+        .zip(raw.chunks_exact_mut(stride + 1))
+    {
+        put_row(&mut cur, src, alpha);
+        let (ty, out) = dst.split_first_mut().expect("a row has its filter byte");
+        *ty = filter_row(out, &cur, &prev, bpp);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let mut out = vec![0u8; STRIP_HEADER];
+    deflate::deflate_part(&raw, &mut out);
+    let (mut s1, mut s2) = (1, 0);
+    checksum::adler(&mut s1, &mut s2, &raw);
+    let info = StripInfo {
+        width,
+        height,
+        y0,
+        y1,
+        alpha,
+        small: true,
+        raw_len: raw.len() as u32,
+        adler: (s2 << 16) | s1,
+        crc: crc32(0, &out[STRIP_HEADER..]),
+        body_len: (out.len() - STRIP_HEADER) as u32,
+    };
+    out[..STRIP_HEADER].copy_from_slice(&strip_header(&info));
+    out
+}
+
+/// The PNG's bytes before and after the strips' blocks: signature, IHDR, the IDAT's length,
+/// type and zlib header; then the final empty stored block, the Adler-32, the IDAT's CRC-32 and
+/// IEND. The PNG is `head`, each strip's blocks in order, `tail`. Checks that the strips make
+/// one image (see [`StripError::Mismatch`]).
+///
+/// # Errors
+/// [`StripError::Empty`] for no strips, [`StripError::Format`] for a malformed one,
+/// [`StripError::Mismatch`] for strips of different images or rows out of order.
+pub fn stitch_parts(strips: &[StripInfo]) -> Result<(Vec<u8>, Vec<u8>), StripError> {
+    let first = strips.first().ok_or(StripError::Empty)?;
+    let (w, h, alpha, small) = (first.width, first.height, first.alpha, first.small);
+    let mut next = 0;
+    let mut body = 0u64;
+    for s in strips {
+        if (s.width, s.height, s.alpha, s.small) != (w, h, alpha, small) || s.y0 != next {
+            return Err(StripError::Mismatch);
+        }
+        next = s.y1;
+        body += u64::from(s.body_len);
+    }
+    if next != h {
+        return Err(StripError::Mismatch);
+    }
+    // zlib header, the blocks, the final empty stored block, the Adler-32.
+    const END: [u8; 5] = [1, 0, 0, 0xFF, 0xFF];
+    let zlen = 2 + body + END.len() as u64 + 4;
+    let zlen = u32::try_from(zlen).map_err(|_| StripError::Mismatch)?;
+    let mut head = Vec::with_capacity(8 + 25 + 10);
+    head.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = if alpha { 6 } else { 2 }; // RGBA or RGB; compression, filter, interlace 0
+    let mut chunk = [0u8; 25];
+    put_chunk(&mut chunk, b"IHDR", &ihdr);
+    head.extend_from_slice(&chunk);
+    head.extend_from_slice(&zlen.to_be_bytes());
+    head.extend_from_slice(b"IDAT");
+    head.extend_from_slice(&[0x78, 0x01]);
+    let mut crc = crc32(0, &head[head.len() - 6..]);
+    let mut adler = 1;
+    for s in strips {
+        crc = crc32_combine(crc, s.crc, u64::from(s.body_len));
+        adler = adler32_combine(adler, s.adler, u64::from(s.raw_len));
+    }
+    let mut tail = Vec::with_capacity(END.len() + 4 + 4 + 12);
+    tail.extend_from_slice(&END);
+    tail.extend_from_slice(&adler.to_be_bytes());
+    crc = crc32(crc, &tail);
+    tail.extend_from_slice(&crc.to_be_bytes());
+    let mut end = [0u8; 12];
+    put_chunk(&mut end, b"IEND", &[]);
+    tail.extend_from_slice(&end);
+    Ok((head, tail))
+}
+
+/// One PNG from strips (each in the strip format, in row order): [`stitch_parts`]' head, each
+/// strip's blocks, its tail. The blocks are copied, not re-encoded.
+///
+/// # Errors
+/// As [`stitch_parts`], after reading each strip ([`strip_info`]).
+pub fn stitch_png(strips: &[&[u8]]) -> Result<Vec<u8>, StripError> {
+    let infos = strips
+        .iter()
+        .map(|s| strip_info(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (head, tail) = stitch_parts(&infos)?;
+    let body: usize = infos.iter().map(|i| i.body_len as usize).sum();
+    let mut out = Vec::with_capacity(head.len() + body + tail.len());
+    out.extend_from_slice(&head);
+    for s in strips {
+        out.extend_from_slice(&s[STRIP_HEADER..]);
+    }
+    out.extend_from_slice(&tail);
+    Ok(out)
+}
+
+/// `x^(2^k)` modulo the CRC-32 polynomial, for `k` in `0..32` (zlib's `x2n_table`).
+const X2N: [u32; 32] = {
+    let mut t = [0u32; 32];
+    let mut p = 1u32 << 30; // x^1
+    t[0] = p;
+    let mut n = 1;
+    while n < 32 {
+        p = multmodp(p, p);
+        t[n] = p;
+        n += 1;
+    }
+    t
+};
+
+/// `a * b` modulo the CRC-32 polynomial (reflected bit order; zlib's `multmodp`).
+const fn multmodp(a: u32, mut b: u32) -> u32 {
+    let mut m = 1u32 << 31;
+    let mut p = 0u32;
+    loop {
+        if a & m != 0 {
+            p ^= b;
+            if a & (m - 1) == 0 {
+                break;
+            }
+        }
+        m >>= 1;
+        b = if b & 1 != 0 {
+            (b >> 1) ^ 0xEDB8_8320
+        } else {
+            b >> 1
+        };
+    }
+    p
+}
+
+/// zlib's `crc32_combine(crc1, crc2, len2)`: the CRC-32 of `A` then `B` from the CRC-32s of `A`
+/// (`crc1`) and of `B` (`crc2`, `len2` bytes), each from 0.
+pub fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
+    // x^(8 len2) mod P: bytes to bits, the powers of two picked from the table.
+    let (mut n, mut k, mut p) = (len2, 3usize, 1u32 << 31);
+    while n != 0 {
+        if n & 1 != 0 {
+            p = multmodp(X2N[k & 31], p);
+        }
+        n >>= 1;
+        k += 1;
+    }
+    multmodp(p, crc1) ^ crc2
+}
+
+/// zlib's `adler32_combine(adler1, adler2, len2)`: the Adler-32 of `A` then `B` from the
+/// Adler-32s of `A` (`adler1`) and of `B` (`adler2`, `len2` bytes), each from 1.
+pub fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
+    let base = u64::from(checksum::ADLER_BASE);
+    let rem = len2 % base;
+    let a1 = u64::from(adler1 & 0xFFFF) % base;
+    let b1 = u64::from(adler1 >> 16) % base;
+    let a2 = u64::from(adler2 & 0xFFFF) % base;
+    let b2 = u64::from(adler2 >> 16) % base;
+    // A then B: s1 = a1 + a2 - 1, s2 = b1 + b2 + rem (a1 - 1) (mod base).
+    let s1 = (a1 + a2 + base - 1) % base;
+    let s2 = (b1 + b2 + rem * a1 % base + base - rem) % base;
+    ((s2 << 16) | s1) as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -34,4 +34,6 @@ mod simd;
 pub mod turb;
 mod turbo_raster;
 
-pub use render::{Error, External, Image, Quality, render, render_png};
+pub use render::{
+    Error, External, Image, Quality, render, render_png, render_png_strip, render_rows,
+};
