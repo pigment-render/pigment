@@ -16,6 +16,9 @@
 // through a render: the isolate lives on with the instance's memory in any state) is replaced in
 // place on the next call with a new instance of the same compiled module, which both builds' glue
 // keeps (crates/pigment-wasm/js/glue.js `renew`, api.mjs).
+//
+// `prepare` (prepare.ts) loads a build synchronously and warms it; it shares these caches, so
+// `loadPigment` afterwards returns the instance it warmed.
 
 import { bindApi, type ExternalImage, type PigmentApi } from "../wasm/api.mjs";
 
@@ -37,6 +40,25 @@ function loadError(e: unknown, notFound: boolean): Error {
 
 let nodeApi: Promise<PigmentApi> | undefined;
 let webApi: Promise<PigmentApi> | undefined;
+/** The builds loaded so far, for code that cannot await (`prepare`). */
+const loaded: { node?: PigmentApi; web?: PigmentApi } = {};
+
+/**
+ * The build `kind` already loaded, else `make()`'s, kept as the loaded one (internal, for
+ * prepare.ts). A load still in flight then resolves to this one.
+ */
+export function loadedOr(kind: "node" | "web", make: () => PigmentApi): PigmentApi {
+  const have = loaded[kind];
+  if (have) return have;
+  const api = make();
+  loaded[kind] = api;
+  if (kind === "node") nodeApi = Promise.resolve(api);
+  else webApi = Promise.resolve(api);
+  return api;
+}
+
+/** The web build when it is loaded, as `loadPigment` prefers it (internal, for prepare.ts). */
+export const loadedWeb = (): PigmentApi | undefined => loaded.web;
 
 const isNode = (): boolean => {
   const p = (globalThis as { process?: { versions?: { node?: string } } }).process;
@@ -47,8 +69,14 @@ export function loadPigment(opts: LoadOptions = {}): Promise<PigmentApi> {
   // A web build loaded earlier (say from a Worker's WebAssembly.Module) wins, even where
   // process.versions.node is set (Workers with nodejs_compat), so renderToPng uses it.
   if (opts.module === undefined && webApi) return webApi;
-  if (opts.module === undefined && isNode()) return (nodeApi ??= retryable(loadNode(), () => (nodeApi = undefined)));
-  return (webApi ??= retryable(loadWeb(opts.module), () => (webApi = undefined)));
+  if (opts.module === undefined && isNode()) return (nodeApi ??= retryable(keep("node", loadNode()), () => (nodeApi = undefined)));
+  return (webApi ??= retryable(keep("web", loadWeb(opts.module)), () => (webApi = undefined)));
+}
+
+/** Records the API `p` resolves to as the loaded `kind`, unless `prepare` loaded one first (then that one). */
+async function keep(kind: "node" | "web", p: Promise<PigmentApi>): Promise<PigmentApi> {
+  const api = await p;
+  return (loaded[kind] ??= api);
 }
 
 /** A failed load is not cached, so a later call can try again. */
