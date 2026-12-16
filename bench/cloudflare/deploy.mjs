@@ -58,8 +58,21 @@ export function seedwallDir() {
   return dir;
 }
 
-/** Builds (unless noBuild), deploys and returns the workers.dev URL. */
-export function deploy({ noBuild = false } = {}) {
+/** A deploy's id: the commit, "+" when the tree is dirty, and the time (base 36), unique per deploy. */
+export function buildId() {
+  let sha = "nogit";
+  try {
+    sha = execFileSync("git", ["rev-parse", "--short=8", "HEAD"], { cwd: REPO, encoding: "utf8" }).trim();
+    if (execFileSync("git", ["status", "--porcelain", "--untracked-files=no"], { cwd: REPO, encoding: "utf8" }).trim()) sha += "+";
+  } catch { /* not a git checkout */ }
+  return `${sha}-${Date.now().toString(36)}`;
+}
+
+/**
+ * Builds (unless noBuild), deploys and returns the workers.dev URL. The Worker gets `build` (default:
+ * a new `buildId()`) as its `BUILD` constant: it logs it and sends it as `x-pigment-build`.
+ */
+export function deploy({ noBuild = false, build = buildId() } = {}) {
   if (!existsSync(WRANGLER)) throw new Error("wrangler is missing: run npm install in bench/");
   if (!noBuild) {
     const b = spawnSync("bash", [join(REPO, "scripts/build-wasm.sh")], { stdio: "inherit" });
@@ -67,9 +80,10 @@ export function deploy({ noBuild = false } = {}) {
   }
   checkWasmFresh();
   const gens = join(seedwallDir(), "src/generators");
-  console.error(`deploying pigment-cpu-test (Seedwall: ${gens})`);
+  console.error(`deploying pigment-cpu-test, build ${build} (Seedwall: ${gens})`);
   const r = spawnSync(WRANGLER, ["deploy", "--config", join(HERE, "wrangler.toml"),
-    "--alias", `seedwall-nebula:${join(gens, "nebula.ts")}`, "--alias", `seedwall-rng:${join(gens, "shared/rng.ts")}`],
+    "--alias", `seedwall-nebula:${join(gens, "nebula.ts")}`, "--alias", `seedwall-rng:${join(gens, "shared/rng.ts")}`,
+    "--define", `BUILD:${JSON.stringify(build)}`],
   { cwd: HERE, encoding: "utf8", env: { ...process.env, WRANGLER_HIDE_BANNER: "true", WRANGLER_SEND_METRICS: "false" } });
   // Echo wrangler's output with the subdomain, anything like an email and 32-hex ids (account
   // ids) masked.

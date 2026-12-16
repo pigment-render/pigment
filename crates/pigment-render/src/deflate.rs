@@ -68,6 +68,23 @@ pub(crate) fn deflate(data: &[u8], out: &mut Vec<u8>) {
     *out = bits.finish();
 }
 
+/// `data` as deflate blocks none of which is final, ending on a byte boundary (an empty stored
+/// block, zlib's sync flush), appended to `out`: a part of a stream that more blocks follow
+/// (`crate::encode`'s strips). No match reaches back before `data`.
+pub(crate) fn deflate_part(data: &[u8], out: &mut Vec<u8>) {
+    let mut runs = Vec::new();
+    let mut bits = Bits::new(std::mem::take(out));
+    let mut start = 0;
+    while start < data.len() {
+        let end = (start + BLOCK).min(data.len());
+        let freq = find_runs(data, start, end, &mut runs);
+        write_block(data, start, end, &runs, &freq, false, &mut bits);
+        start = end;
+    }
+    write_stored(&[], false, &mut bits);
+    *out = bits.finish();
+}
+
 /// Symbol counts of one block: literal/length symbols, and runs (each one distance symbol).
 struct Freq {
     lit: [u32; LITLEN],
