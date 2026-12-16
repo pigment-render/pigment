@@ -16,6 +16,10 @@
     "./internal": {
       "types": "./dist/internal.d.ts",
       "default": "./dist/internal.js"
+    },
+    "./prepare": {
+      "types": "./dist/prepare.d.ts",
+      "default": "./dist/prepare.js"
     }
   },
   "files": [

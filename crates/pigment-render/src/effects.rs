@@ -47,6 +47,7 @@ use crate::render::{
     Bounds, Ctx, Draw, Error, Target, composite, draw_ops, fallback_box, layer_limit, region_bounds,
 };
 use crate::simd::F4;
+use crate::simd::fixed::ConstAlpha;
 use crate::turb::{ExactParams, ExactTurbulence};
 
 /// Draw a noise layers op onto `tgt`.
@@ -340,7 +341,7 @@ pub(crate) fn grain_rows(
     let canvas = (ctx.width, ctx.height);
     pattern_fill(
         &mut tgt.pm,
-        tile.as_ref().as_ref(),
+        tile.pm.as_ref(),
         pattern,
         opacity,
         canvas,
@@ -539,9 +540,10 @@ fn over_f32(dst: &mut [u8], src: F4, opacity: f32) {
 /// (the usual case): tiny-skia then samples the tile's nearest pixel and blends in f32 (its
 /// high precision pipeline), which this does the same way, per pixel, an order of magnitude
 /// faster. Only device rows `rows` when given. Returns false (nothing drawn) for any other
-/// transform.
+/// transform. A tile of one alpha everywhere, at opacity 1, blends through
+/// [`fixed::over_const`](crate::simd::fixed::over_const): the same bytes, about half the work.
 fn blit_tile(
-    tile: &geom::Pixmap,
+    tile: &Tile,
     pattern: geom::Transform,
     opacity: f32,
     tgt: &mut Target,
@@ -553,6 +555,8 @@ fn blit_tile(
         return false;
     }
     let (tx, ty) = (t.tx as i64, t.ty as i64);
+    let konst = tile.alpha.filter(|_| opacity == 1.0);
+    let tile = &tile.pm;
     let (tw, th) = (i64::from(tile.width()), i64::from(tile.height()));
     let (pw, ph) = (i64::from(tgt.pm.width()), i64::from(tgt.pm.height()));
     // The canvas, in the target's pixels.
@@ -582,7 +586,11 @@ fn blit_tile(
         while !rest.is_empty() {
             let n = (rest.len() / 4).min(tw as usize - sx);
             let (run, tail) = rest.split_at_mut(n * 4);
-            blend_grain(run, &srow[sx * 4..(sx + n) * 4], opacity);
+            let s = &srow[sx * 4..(sx + n) * 4];
+            match konst {
+                Some(k) => crate::simd::fixed::over_const(run, s, k),
+                None => blend_grain(run, s, opacity),
+            }
             rest = tail;
             sx = 0;
         }
@@ -650,13 +658,74 @@ fn blend_grain_f32(dst: &mut [u8], src: &[u8], opacity: f32) {
 
 /// Tiles up to this many pixels are cached across renders.
 const TILE_CACHE_PIXELS: u64 = 1 << 20;
-/// Tiles kept in the cache.
+/// Tiles kept in the cache, and turbulence images kept in theirs.
 const TILE_CACHE_LEN: usize = 4;
 
 type TileKey = [u32; 31];
 
+/// A grain tile and, when every pixel has the same alpha and [`ConstAlpha`] takes it, that
+/// alpha for [`blit_tile`]'s cheaper blend (Seedwall's grain: its matrix's alpha row is a
+/// constant, the grain amount).
+pub(crate) struct Tile {
+    pub(crate) pm: geom::Pixmap,
+    pub(crate) alpha: Option<ConstAlpha>,
+}
+
+/// What a turbulence image depends on: the source and the tile's size (the first 6 and last 5
+/// words of a [`TileKey`], less the colour space): not the colour matrix, so grains that
+/// differ only in amount or tint share it.
+type TurbKey = [u32; 10];
+
 thread_local! {
-    static TILES: RefCell<Vec<(TileKey, Rc<geom::Pixmap>)>> = const { RefCell::new(Vec::new()) };
+    static TILES: RefCell<Vec<(TileKey, Rc<Tile>)>> = const { RefCell::new(Vec::new()) };
+    /// Premultiplied turbulence images of cached tiles, before the colour matrix: the costly
+    /// part of a tile (the f64 turbulence at every pixel), kept so a grain with another
+    /// matrix on the same source makes only the matrix and the sRGB step.
+    static TURBS: RefCell<Vec<(TurbKey, Rc<Vec<u8>>)>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Turbulence images built on this thread (tests only).
+    static TURB_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Empties this thread's tile and turbulence caches (tests only).
+#[cfg(test)]
+pub(crate) fn clear_tile_caches() {
+    TILES.with(|c| c.borrow_mut().clear());
+    TURBS.with(|c| c.borrow_mut().clear());
+}
+
+/// A thread's cache: key and value pairs, oldest first.
+type Cache<K, V> = std::thread::LocalKey<RefCell<Vec<(K, Rc<V>)>>>;
+
+fn turb_key(k: &TileKey) -> TurbKey {
+    let mut t = [0u32; 10];
+    t[..6].copy_from_slice(&k[..6]);
+    t[6..].copy_from_slice(&k[26..30]);
+    t
+}
+
+/// Looks `key` up in a cache of at most [`TILE_CACHE_LEN`] entries.
+fn cached<K: PartialEq, V>(cache: &'static Cache<K, V>, key: &K) -> Option<Rc<V>> {
+    cache.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    })
+}
+
+/// Adds `v` under `key`, dropping the oldest entry past [`TILE_CACHE_LEN`].
+fn remember<K, V>(cache: &'static Cache<K, V>, key: K, v: Rc<V>) {
+    cache.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= TILE_CACHE_LEN {
+            c.remove(0);
+        }
+        c.push((key, v));
+    });
 }
 
 fn tile_key(opts: &GrainOpts, tw: u32, th: u32) -> TileKey {
@@ -679,50 +748,79 @@ fn tile_key(opts: &GrainOpts, tw: u32, th: u32) -> TileKey {
     k
 }
 
-/// The grain tile, `tw` x `th` premultiplied sRGB pixels, from the cache or rendered.
-fn grain_tile(
-    opts: &GrainOpts,
-    tw: u32,
-    th: u32,
-    pool: &mut Pool,
-) -> Result<Rc<geom::Pixmap>, Error> {
+/// The grain tile, `tw` x `th` premultiplied sRGB pixels, from the cache or rendered. A cached
+/// tile's turbulence is cached too ([`TURBS`]), so a tile for another matrix on the same
+/// source and size skips the turbulence.
+fn grain_tile(opts: &GrainOpts, tw: u32, th: u32, pool: &mut Pool) -> Result<Rc<Tile>, Error> {
     let cacheable = u64::from(tw) * u64::from(th) <= TILE_CACHE_PIXELS;
     let key = tile_key(opts, tw, th);
-    if cacheable {
-        let hit = TILES.with(|c| {
-            c.borrow()
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, t)| t.clone())
-        });
-        if let Some(t) = hit {
-            return Ok(t);
-        }
+    if cacheable && let Some(t) = cached(&TILES, &key) {
+        return Ok(t);
     }
     // Not from the pool: a cached tile outlives the render.
     let need = (tw as usize) * (th as usize) * 4;
     if !pool.fits(need) {
         return Err(Error::Size);
     }
-    let mut tile = geom::Pixmap::new(tw, th).ok_or(Error::Size)?;
-    render_tile(opts, &mut tile);
-    let tile = Rc::new(tile);
+    let mut pm = geom::Pixmap::new(tw, th).ok_or(Error::Size)?;
     if cacheable {
-        TILES.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.len() >= TILE_CACHE_LEN {
-                c.remove(0);
+        let tk = turb_key(&key);
+        let turb = match cached(&TURBS, &tk) {
+            Some(t) => t,
+            None => {
+                let mut t = vec![0u8; need];
+                turbulence_tile(opts, tw as usize, th as usize, &mut t);
+                let t = Rc::new(t);
+                remember(&TURBS, tk, t.clone());
+                t
             }
-            c.push((key, tile.clone()));
-        });
+        };
+        pm.data_mut().copy_from_slice(&turb);
+        finish_tile(opts, pm.data_mut());
+    } else {
+        render_tile(opts, &mut pm);
+    }
+    let tile = Rc::new(Tile {
+        alpha: const_alpha(pm.data()),
+        pm,
+    });
+    if cacheable {
+        remember(&TILES, key, tile.clone());
     }
     Ok(tile)
+}
+
+/// The alpha every pixel of `data` has, if one, and [`ConstAlpha`] takes it.
+fn const_alpha(data: &[u8]) -> Option<ConstAlpha> {
+    let px = data.as_chunks::<4>().0;
+    let a = px.first()?[3];
+    px.iter()
+        .all(|p| p[3] == a)
+        .then(|| ConstAlpha::new(a))
+        .flatten()
 }
 
 /// resvg's rendering of the tile: the turbulence over the tile's pixels (noise point = pixel /
 /// scale, the tile is the stitch region), premultiplied, the colour matrix, then into sRGB.
 fn render_tile(opts: &GrainOpts, tile: &mut geom::Pixmap) {
     let (tw, th) = (tile.width() as usize, tile.height() as usize);
+    turbulence_tile(opts, tw, th, tile.data_mut());
+    finish_tile(opts, tile.data_mut());
+}
+
+/// The tile's colour matrix, then into sRGB when the grain is in linearRGB.
+fn finish_tile(opts: &GrainOpts, data: &mut [u8]) {
+    layer::color_matrix(data, &opts.matrix);
+    if opts.color_space == ColorSpace::Linear {
+        layer::convert(data, &layer::tables().to_srgb);
+    }
+}
+
+/// The tile's turbulence, premultiplied, into `data` (`tw` x `th` RGBA): [`render_tile`]'s
+/// first step.
+fn turbulence_tile(opts: &GrainOpts, tw: usize, th: usize, data: &mut [u8]) {
+    #[cfg(test)]
+    TURB_BUILDS.set(TURB_BUILDS.get() + 1);
     let s = &opts.source;
     let (sx, sy) = (
         tw as f64 / f64::from(opts.tile_w),
@@ -740,7 +838,6 @@ fn render_tile(opts: &GrainOpts, tile: &mut geom::Pixmap) {
         tw as f64,
         th as f64,
     );
-    let data = tile.data_mut();
     for y in 0..th {
         for x in 0..tw {
             let mut px = t.pixel(x as f64 / sx, y as f64 / sy, x as f64, y as f64, &p);
@@ -748,10 +845,6 @@ fn render_tile(opts: &GrainOpts, tile: &mut geom::Pixmap) {
             let i = (y * tw + x) * 4;
             data[i..i + 4].copy_from_slice(&px);
         }
-    }
-    layer::color_matrix(data, &opts.matrix);
-    if opts.color_space == ColorSpace::Linear {
-        layer::convert(data, &layer::tables().to_srgb);
     }
 }
 
@@ -804,6 +897,79 @@ mod tests {
         blend_grain_f32(&mut want, &src, 0.5);
         blend_grain(&mut got, &src, 0.5);
         assert_eq!(want, got);
+    }
+
+    /// Seedwall's grain at `amount` (its colour matrix's alpha row), 256 x 256 pixel tiles.
+    fn seedwall_grain(amount: f32) -> GrainOpts {
+        let mut matrix = [0.0; 20];
+        for c in 0..3 {
+            matrix[c * 5 + c] = 2.4;
+            matrix[c * 5 + 4] = -0.7;
+        }
+        matrix[19] = amount;
+        GrainOpts {
+            source: crate::cmd::NoiseSource {
+                kind: NoiseKind::FractalNoise,
+                base_frequency: [0.85, 0.85],
+                octaves: 2,
+                seed: 3,
+                stitch: true,
+            },
+            matrix,
+            tile_w: 256.0,
+            tile_h: 256.0,
+            color_space: ColorSpace::Linear,
+            opacity: 1.0,
+        }
+    }
+
+    /// Two grains that differ only in their colour matrix (Seedwall's grain amount) share one
+    /// turbulence build, and each tile is the bytes an uncached build gives: the turbulence,
+    /// the matrix, then sRGB. A tile whose alpha is one value everywhere says so.
+    #[test]
+    fn grain_tiles_share_their_turbulence_across_matrices() {
+        clear_tile_caches();
+        let mut pool = Pool::default();
+        // Turbulence images `grain_tile` builds (the reference builds below are not counted).
+        let builds = std::cell::Cell::new(0);
+        let mut tile_of = |opts: &GrainOpts, w: u32, h: u32| {
+            let before = TURB_BUILDS.get();
+            let t = grain_tile(opts, w, h, &mut pool).unwrap();
+            builds.set(builds.get() + TURB_BUILDS.get() - before);
+            t
+        };
+        for amount in [0.04f32, 0.1, 0.04, 0.3] {
+            let opts = seedwall_grain(amount);
+            let tile = tile_of(&opts, 256, 256);
+            let mut want = geom::Pixmap::new(256, 256).unwrap();
+            render_tile(&opts, &mut want);
+            assert!(tile.pm.data() == want.data(), "amount {amount}");
+            let a = (amount * 255.0) as u8;
+            assert!(want.data().as_chunks::<4>().0.iter().all(|p| p[3] == a));
+            assert_eq!(
+                tile.alpha.map(|k| k.alpha()),
+                crate::simd::fixed::ConstAlpha::new(a).map(|k| k.alpha())
+            );
+        }
+        assert_eq!(builds.get(), 1, "one turbulence for every amount");
+        // Another tile size or source is its own turbulence.
+        let mut other = seedwall_grain(0.04);
+        other.source.seed = 4;
+        tile_of(&other, 256, 256);
+        tile_of(&seedwall_grain(0.04), 128, 128);
+        assert_eq!(builds.get(), 3);
+    }
+
+    /// A tile whose alpha varies has no constant alpha, and the grain draws through `over`.
+    #[test]
+    fn varying_alpha_tiles_keep_the_general_blend() {
+        clear_tile_caches();
+        let mut opts = seedwall_grain(0.04);
+        // Alpha from the noise's alpha channel: varies over the tile.
+        opts.matrix[18] = 1.0;
+        opts.matrix[19] = 0.0;
+        let tile = grain_tile(&opts, 64, 64, &mut Pool::default()).unwrap();
+        assert!(tile.alpha.is_none());
     }
 
     /// The grain's pattern fill as drawn before round 18: tiny-skia's `fill_rect` of the canvas
