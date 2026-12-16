@@ -4945,6 +4945,76 @@ mod tests {
         assert!(written > 1000, "{written}");
     }
 
+    /// Turbo's fused flat layer (`RowLayer::ys`: four x-upsampled grid rows summed as the merge
+    /// reads them) merges bit for bit as the same layer with that sum written out first, which
+    /// is `XRows::row`'s sum (`v0 w0 + v1 w1 + v2 w2 + v3 w3`, in order): with and without an
+    /// edge profile and truncation loss, over spans of 1 to 64 pixels at every offset in a
+    /// block, onto blocks that hold earlier layers.
+    #[test]
+    fn merge_layer_sums_ys_as_xrows_row() {
+        let mut rng = crate::rng::Rng::new(41.0);
+        let mut written = 0;
+        let mut v = |lo: f32, hi: f32| lo + rng.next() as f32 * (hi - lo);
+        for case in 0..400 {
+            let nx = [1usize, 2, 3, 4, 5, 7, 8, 13, 31, 64][case % 10];
+            let s0 = (v(0.0, 1.0) * nx as f32) as usize % nx;
+            let s1 = s0 + 1 + (v(0.0, 1.0) * (nx - s0) as f32) as usize % (nx - s0);
+            // Whole rows (blocks of four); the padding is never read into the span.
+            let n4 = nx.next_multiple_of(4);
+            let mut row = |lo: f32, hi: f32| -> Vec<f32> { (0..n4).map(|_| v(lo, hi)).collect() };
+            let r = [row(-0.1, 0.9), row(0.0, 1.0), row(0.0, 1.0), row(-0.1, 0.6)];
+            let ex = row(0.0, 1.0);
+            let w = [v(-0.1, 0.0), v(0.4, 0.9), v(0.1, 0.6), v(-0.1, 0.0)];
+            let ua: Vec<f32> = (0..n4)
+                .map(|x| r[0][x] * w[0] + r[1][x] * w[1] + r[2][x] * w[2] + r[3][x] * w[3])
+                .collect();
+            let color = [v(0.0, 1.0), v(0.0, 1.0), v(0.0, 1.0)];
+            let loss = (case % 3 == 0).then(|| [v(0.0, 0.002), v(0.0, 0.002), v(0.0, 0.002), 0.0]);
+            let edge = (case % 2 == 1).then(|| (&ex[..], v(0.0, 1.0)));
+            let base: Vec<[[f32; 4]; 4]> = (0..nx.div_ceil(4))
+                .map(|_| {
+                    let a = [v(0.0, 1.0), v(0.0, 1.0), v(0.0, 1.0), v(0.0, 1.0)];
+                    [
+                        a.map(|a| a * v(0.0, 1.0)),
+                        a.map(|a| a * v(0.0, 1.0)),
+                        a.map(|a| a * v(0.0, 1.0)),
+                        a,
+                    ]
+                })
+                .collect();
+            let rows = [&r[0][..], &r[1][..], &r[2][..], &r[3][..]];
+            let plain = RowLayer {
+                s0,
+                s1,
+                ua: &ua,
+                ys: None,
+                rgb: None,
+                color,
+                loss,
+                edge,
+            };
+            let fused = RowLayer {
+                ua: &[],
+                ys: Some((rows, w)),
+                ..plain
+            };
+            let mut want = base.clone();
+            merge_layer(&mut want, &plain);
+            let mut got = base.clone();
+            merge_layer(&mut got, &fused);
+            let bits = |b: &[[[f32; 4]; 4]]| -> Vec<u32> {
+                b.iter().flatten().flatten().map(|v| v.to_bits()).collect()
+            };
+            assert_eq!(
+                bits(&got),
+                bits(&want),
+                "case {case}, {nx} px, span {s0}..{s1}"
+            );
+            written += usize::from(bits(&got) != bits(&base));
+        }
+        assert!(written > 300, "{written}");
+    }
+
     /// The write of a merged pixel onto a float cell (four channels at once) gives the scalar
     /// one's values bit for bit (`merged` and one channel at a time): colour at most alpha, then
     /// `c opacity + px (1 - a opacity)`; a NaN colour channel counts as alpha there (`f32::min`),
