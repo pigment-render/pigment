@@ -1607,10 +1607,10 @@ fn merge_onto(
         .iter()
         .map(|l| {
             l.edge.as_ref().map(|e| {
-                (
-                    profile(&e.x, e.x0, ox, x_lo, x_hi),
-                    profile(&e.y, e.y0, oy, y_lo, y_hi),
-                )
+                // Whole blocks of four along x, as the merge reads it (see `RowLayer`).
+                let mut x = profile(&e.x, e.x0, ox, x_lo, x_hi);
+                x.resize(nx.next_multiple_of(4), 0.0);
+                (x, profile(&e.y, e.y0, oy, y_lo, y_hi))
             })
         })
         .collect();
@@ -1640,6 +1640,18 @@ fn merge_onto(
     // On float cells: what the 8-bit writers left goes under this layer first.
     tgt.flush();
     let mut float = tgt.float.as_deref_mut();
+    // One flat layer (no truncation loss) onto float cells takes `flat_over`.
+    let one_flat = !linear
+        && float.is_some()
+        && matches!(layers, [l] if l.loss.is_none()
+            && l.color.is_some_and(|c| c.iter().all(|c| (0.0..=1.0).contains(c))));
+    // Turbo: a flat layer upsampled along x per grid row is summed along y as the merge reads it
+    // (`RowLayer::ys`), not into `up` first (`one_flat` reads `up`).
+    let fused: Vec<bool> = layers
+        .iter()
+        .zip(&xrows)
+        .map(|(l, xr)| xr.is_some() && l.color.is_some() && l.planes.len() == 1 && !one_flat)
+        .collect();
     let data = tgt.pm.data_mut();
     for (yy, y) in (y_lo..y_hi).enumerate() {
         let (mut x_min, mut x_max) = (nx, 0);
@@ -1662,7 +1674,12 @@ fn merge_onto(
             let t = ty[li][yy];
             let flat = l.color.is_some();
             let (s0, s1) = if let Some(xr) = &mut xrows[li] {
-                xr.row(l, t, &tx[li], phases[li].as_ref(), &mut up[li])
+                let ph = phases[li].as_ref();
+                if fused[li] {
+                    xr.span(l, t, &tx[li], ph)
+                } else {
+                    xr.row(l, t, &tx[li], ph, &mut up[li])
+                }
             } else {
                 let gw = l.grid.gw;
                 // A cell centre on the target's centre: the interpolated row is exactly this one.
@@ -1677,9 +1694,8 @@ fn merge_onto(
                 // The alpha plane is the last one; only pixels whose taps reach a cell with
                 // alpha are computed.
                 let (s0, s1) = reach(row(l.planes.len() - 1), &tx[li]);
-                // A flat layer's identity taps are read in place by the merge, and its edge
-                // profile is applied there.
-                if s0 < s1 && !(flat && shift[li].is_some()) {
+                // A flat layer's edge profile is applied by the merge.
+                if s0 < s1 {
                     for (pi, u) in up[li].iter_mut().enumerate() {
                         let ph = phases[li].as_ref();
                         upsample_x(row(pi), u, &tx[li], shift[li], ph, s0, s1);
@@ -1706,52 +1722,56 @@ fn merge_onto(
         if x_min >= x_max {
             continue;
         }
-        // Merge source-over, layer by layer over the row (premultiplied), four pixels at a time
-        // (see `merge_layer`), then one pixel per entry of `acc`.
-        let (b_lo, b_hi) = (x_min / 4, x_max.div_ceil(4));
-        blocks[b_lo..b_hi].fill([[0.0; 4]; 4]);
-        for (li, l) in layers.iter().enumerate() {
+        // This row's part of layer `li` (see `RowLayer`), `None` where it has none.
+        let row_layer = |li: usize| -> Option<RowLayer> {
+            let l = &layers[li];
             let (s0, s1) = span[li];
             if s0 >= s1 {
-                continue;
+                return None;
             }
             let u = &up[li];
-            let ua = match shift[li] {
-                Some(off) if l.color.is_some() => {
-                    // The row along y, read in place when it is a grid row (as above).
-                    let t = ty[li][yy];
-                    let row: &[f32] = if t.w == IDENTITY {
-                        let gw = l.grid.gw;
-                        &l.planes[0][t.i[1] as usize * gw..][..gw]
-                    } else {
-                        &rows[li][0]
-                    };
-                    &row[off + s0..off + s1]
-                }
-                _ => &u[u.len() - 1][s0..s1],
+            let ys = match &xrows[li] {
+                Some(xr) if fused[li] => Some((xr.ring(ty[li][yy], 0), ty[li][yy].w)),
+                _ => None,
+            };
+            let ua = if ys.is_some() {
+                &[][..]
+            } else {
+                &u[u.len() - 1][..]
             };
             // A flat layer's edge profile, `fx fy` per pixel (the planes' own edge multiply
             // above, done here).
             let edge = match (&edges[li], l.color) {
-                (Some((ex, ey)), Some(_)) => Some((&ex[s0..s1], ey[yy])),
+                (Some((ex, ey)), Some(_)) => Some((&ex[..], ey[yy])),
                 _ => None,
             };
-            let rgb = l
-                .color
-                .is_none()
-                .then(|| [&u[0][s0..s1], &u[1][s0..s1], &u[2][s0..s1]]);
-            let row = RowLayer {
+            let rgb = l.color.is_none().then(|| [&u[0][..], &u[1][..], &u[2][..]]);
+            Some(RowLayer {
                 s0,
                 s1,
                 ua,
+                ys,
                 rgb,
                 color: colors[li],
                 loss: l.loss,
                 edge,
-            };
+            })
+        };
+        let start = y as usize * tw as usize + x_lo as usize;
+        if one_flat && let Some(f) = float.as_deref_mut() {
+            // One flat layer onto float cells: straight onto them (see `flat_over`).
+            if let Some(row) = row_layer(0) {
+                flat_over(&mut f[start + row.s0..start + row.s1], &row, opacity);
+            }
+            continue;
+        }
+        // Merge source-over, layer by layer over the row (premultiplied), four pixels at a time
+        // (see `merge_layer`), then one pixel per entry of `acc`.
+        let (b_lo, b_hi) = (x_min / 4, x_max.div_ceil(4));
+        blocks[b_lo..b_hi].fill([[0.0; 4]; 4]);
+        for row in (0..layers.len()).filter_map(row_layer) {
             merge_layer(&mut blocks, &row);
         }
-        let start = y as usize * tw as usize + x_lo as usize;
         if !linear && let Some(f) = float.as_deref_mut() {
             // The same source-over, unrounded, straight from the blocks (pixels before `x_min`
             // in the first block hold no alpha).
@@ -1928,6 +1948,27 @@ impl XRows {
         self.span[k] = (s0, s1);
     }
 
+    /// The grid rows the target row whose taps along y are `t` reads, loaded (see `load`), and
+    /// the span of target pixels it touches (the union of its rows' spans; (0, 0) for none).
+    fn span(&mut self, l: &Layer, t: Tap, tx: &[Tap], ph: Option<&Phases>) -> (usize, usize) {
+        for &j in &t.i {
+            self.load(l, j, tx, ph);
+        }
+        let (s0, s1) =
+            t.i.iter()
+                .map(|&j| self.span[j as usize % 4])
+                .filter(|s| s.0 < s.1)
+                .fold((usize::MAX, 0), |a, s| (a.0.min(s.0), a.1.max(s.1)));
+        if s0 >= s1 { (0, 0) } else { (s0, s1) }
+    }
+
+    /// Plane `pi` of the four grid rows (loaded by `span`) the target row whose taps along y are
+    /// `t` reads, whole groups of four (0 outside their spans): its value is their sum with
+    /// weights `t.w`, in that order.
+    fn ring(&self, t: Tap, pi: usize) -> [&[f32]; 4] {
+        t.i.map(|j| &self.planes[j as usize % 4][pi][..])
+    }
+
     /// The target row whose taps along y are `t` into `up` (per plane, padded to whole groups of
     /// four), over the span it returns (the union of its rows' spans). Whole groups of four, so
     /// a few pixels either side of the span are written too.
@@ -1939,18 +1980,11 @@ impl XRows {
         ph: Option<&Phases>,
         up: &mut [Vec<f32>],
     ) -> (usize, usize) {
-        for &j in &t.i {
-            self.load(l, j, tx, ph);
-        }
-        let ks = t.i.map(|j| j as usize % 4);
-        let (s0, s1) = ks
-            .iter()
-            .map(|&k| self.span[k])
-            .filter(|s| s.0 < s.1)
-            .fold((usize::MAX, 0), |a, s| (a.0.min(s.0), a.1.max(s.1)));
+        let (s0, s1) = self.span(l, t, tx, ph);
         if s0 >= s1 {
             return (0, 0);
         }
+        let ks = t.i.map(|j| j as usize % 4);
         let (g0, g1) = (s0 / 4, s1.div_ceil(4));
         let w = t.w.map(F4::splat);
         for (pi, u) in up.iter_mut().enumerate() {
@@ -1988,13 +2022,21 @@ impl XRows {
     }
 }
 
-/// One layer's part of a merged row: its span `s0..s1` of the row and, per pixel from `s0`, its
+/// One layer's part of a merged row: its span `s0..s1` of the row and, per pixel of the row, its
 /// alpha and (a general layer) its premultiplied colour planes, else its flat colour, with
-/// resvg's truncation loss and edge profile when it has them.
+/// resvg's truncation loss and edge profile when it has them. The rows are indexed by the pixel
+/// and hold whole blocks of four (at least `4 ceil(s1 / 4)` values): the merge loads a block's
+/// four values at once, at the span's ends too, and keeps only the lanes in the span. Values
+/// outside the span are never used, whatever they are.
 struct RowLayer<'r> {
     s0: usize,
     s1: usize,
+    /// Alpha per pixel; empty when `ys` holds it.
     ua: &'r [f32],
+    /// Turbo, a flat layer upsampled along x per grid row ([`XRows`]): alpha per pixel is the sum
+    /// of these four rows with these weights, in order, which is what [`XRows::row`] writes, made
+    /// as the merge reads it.
+    ys: Option<([&'r [f32]; 4], [f32; 4])>,
     rgb: Option<[&'r [f32]; 3]>,
     color: [f32; 3],
     loss: Option<[f32; 4]>,
@@ -2022,7 +2064,7 @@ fn merge_layer(blocks: &mut [[[f32; 4]; 4]], l: &RowLayer) {
             let c = |i: usize| v[i + 1].clamp(zero, a).add(o[i].mul(ia));
             [c(0), c(1), c(2), a.add(o[3].mul(ia))]
         }),
-        (None, Some(loss), edge) => {
+        (None, Some(loss), _) => {
             // A flat noise layer: its colour less resvg's truncation (see `trunc_loss`),
             // which comes in over the first level of alpha and, where the box cuts the layer,
             // falls off with the blur's profile there (`reach`) as the alpha does:
@@ -2038,7 +2080,12 @@ fn merge_layer(blocks: &mut [[[f32; 4]; 4]], l: &RowLayer) {
             // which is `a + o (1 - a)` (for a negative zero `a` too, under the sum).
             debug_assert_eq!(loss[3], 0.0);
             let loss = loss.map(F4::splat);
-            let over = |o: [F4; 4], a: F4, cut: [F4; 3]| {
+            let rgb = [loss[0], loss[1], loss[2]];
+            flat_blocks(blocks, l, |o: [F4; 4], a: F4, f: Option<F4>| {
+                let cut = match f {
+                    Some(f) => rgb.map(|l| l.mul(f)),
+                    None => rgb,
+                };
                 let a = a.unit();
                 let ia = one.sub(a);
                 let c = |i: usize| {
@@ -2048,44 +2095,71 @@ fn merge_layer(blocks: &mut [[[f32; 4]; 4]], l: &RowLayer) {
                         .add(o[i].mul(ia))
                 };
                 [c(0), c(1), c(2), a.add(o[3].mul(ia))]
-            };
-            let rgb = [loss[0], loss[1], loss[2]];
-            match edge {
-                Some((ex, fy)) => {
-                    let fy = F4::splat(fy);
-                    each_block(blocks, s0, s1, [l.ua, ex], |o, v| {
-                        let f = v[1].mul(fy);
-                        over(o, v[0].mul(f), rgb.map(|l| l.mul(f)))
-                    })
-                }
-                None => each_block(blocks, s0, s1, [l.ua], |o, v| over(o, v[0], rgb)),
-            }
+            })
         }
-        (None, None, edge) => {
+        (None, None, _) => {
             // Alpha's colour is 1: `1 a` is `a`.
-            let over = |o: [F4; 4], a: F4| {
+            flat_blocks(blocks, l, |o: [F4; 4], a: F4, _| {
                 let a = a.unit();
                 let ia = one.sub(a);
                 let c = |i: usize| k[i].mul(a).add(o[i].mul(ia));
                 [c(0), c(1), c(2), a.add(o[3].mul(ia))]
+            })
+        }
+    }
+}
+
+/// A flat layer `l` merged onto `blocks` (see [`merge_layer`]) by `over`, which takes a block's
+/// channels, the layer's alpha there and, with an edge profile, that profile (`fx fy`; the alpha
+/// is already multiplied by it). The alpha is `l.ua` or, in Turbo, the sum of `l.ys`'s rows.
+#[inline(always)]
+fn flat_blocks(
+    blocks: &mut [[[f32; 4]; 4]],
+    l: &RowLayer,
+    over: impl Fn([F4; 4], F4, Option<F4>) -> [F4; 4],
+) {
+    let (s0, s1) = (l.s0, l.s1);
+    match (l.ys, l.edge) {
+        (None, Some((ex, fy))) => {
+            let fy = F4::splat(fy);
+            each_block(blocks, s0, s1, [l.ua, ex], |o, v| {
+                let f = v[1].mul(fy);
+                over(o, v[0].mul(f), Some(f))
+            })
+        }
+        (None, None) => each_block(blocks, s0, s1, [l.ua], |o, v| over(o, v[0], None)),
+        (Some(([r0, r1, r2, r3], w)), edge) => {
+            let w = w.map(F4::splat);
+            // The same sum as `XRows::row`'s.
+            let sum = |v: &[F4]| {
+                v[0].mul(w[0])
+                    .add(v[1].mul(w[1]))
+                    .add(v[2].mul(w[2]))
+                    .add(v[3].mul(w[3]))
             };
             match edge {
                 Some((ex, fy)) => {
                     let fy = F4::splat(fy);
-                    each_block(blocks, s0, s1, [l.ua, ex], |o, v| {
-                        over(o, v[0].mul(v[1].mul(fy)))
+                    each_block(blocks, s0, s1, [r0, r1, r2, r3, ex], |o, v| {
+                        let f = v[4].mul(fy);
+                        over(o, sum(&v).mul(f), Some(f))
                     })
                 }
-                None => each_block(blocks, s0, s1, [l.ua], |o, v| over(o, v[0])),
+                None => each_block(blocks, s0, s1, [r0, r1, r2, r3], |o, v| {
+                    over(o, sum(&v), None)
+                }),
             }
         }
     }
 }
 
 /// `kernel` over the blocks that span `s0..s1` touches: a block's channels and its four pixels
-/// of each of `srcs` (indexed from `s0`, 0 outside the span) to its new channels. Lanes outside
-/// the span keep what they hold.
-#[inline(always)]
+/// of each of `srcs` (indexed by the pixel, whole blocks of four, see [`RowLayer`]) to its new
+/// channels. Lanes outside the span keep what they hold: at the span's ends the kernel runs on
+/// the whole block (lanes are independent) and only the lanes in the span are kept. Building
+/// those blocks lane by lane (0 outside the span) cost about a thousand WASM instructions per
+/// end, twice per row and layer, which V8's baseline compiler (Liftoff) runs one by one (the
+/// nebula's gas at 1080p, Task 11 round 22).
 fn each_block<const N: usize>(
     blocks: &mut [[[f32; 4]; 4]],
     s0: usize,
@@ -2094,11 +2168,12 @@ fn each_block<const N: usize>(
     kernel: impl Fn([F4; 4], [F4; N]) -> [F4; 4],
 ) {
     let load = |blk: &[[f32; 4]; 4]| blk.map(|c| F4::load(&c));
+    debug_assert!(srcs.iter().all(|v| v.len() >= s1.next_multiple_of(4)));
     // Whole blocks, four pixels of each source at a time.
     let (f0, f1) = (s0.div_ceil(4), s1 / 4);
     if f0 < f1 {
         let n = f1 - f0;
-        let ins = srcs.map(|v| &v[f0 * 4 - s0..][..n * 4].as_chunks::<4>().0[..n]);
+        let ins = srcs.map(|v| &v[f0 * 4..f1 * 4].as_chunks::<4>().0[..n]);
         // Two blocks per step (see `XRows::row`), then the odd one.
         let (pairs, odd) = blocks[f0..f1].as_chunks_mut::<2>();
         for (j, blk) in pairs.iter_mut().enumerate() {
@@ -2118,20 +2193,13 @@ fn each_block<const N: usize>(
         if x0 >= s0 && x0 + 4 <= s1 {
             continue;
         }
-        let ins = srcs.map(|v| {
-            F4::load(&std::array::from_fn(|i| {
-                let x = x0 + i;
-                if (s0..s1).contains(&x) {
-                    v[x - s0]
-                } else {
-                    0.0
-                }
-            }))
-        });
+        let ins = srcs.map(|v| F4::load(&v[x0..].as_chunks::<4>().0[0]));
         let new = kernel(load(&blocks[b]), ins);
+        // The lanes in the span.
+        let (lo, hi) = (s0.max(x0) - x0, s1.min(x0 + 4) - x0);
         for (c, v) in blocks[b].iter_mut().zip(new) {
-            for ((c, v), x) in c.iter_mut().zip(v.to_array()).zip(x0..) {
-                if (s0..s1).contains(&x) {
+            for (i, (c, v)) in c.iter_mut().zip(v.to_array()).enumerate() {
+                if lo <= i && i < hi {
                     *c = v;
                 }
             }
@@ -2139,34 +2207,25 @@ fn each_block<const N: usize>(
     }
 }
 
-/// Blocks of four pixels (see [`merge_layer`]) out to one pixel per entry of `acc`.
+/// Blocks of four pixels (see [`merge_layer`]) out to one pixel per entry of `acc`, a transpose
+/// per block. On the 8-bit merge (Fast's nebula gas at 1080p) it beats the lane by lane copy
+/// under both tiers: composite 25.54 against 25.94 ms under Liftoff, 13.71 against 14.01 under
+/// TurboFan (Task 11 round 22).
 fn unblock(blocks: &[[[f32; 4]; 4]], acc: &mut [[f32; 4]]) {
     for (b, a) in blocks.iter().zip(acc.as_chunks_mut::<4>().0) {
-        for (i, a) in a.iter_mut().enumerate() {
-            *a = [b[0][i], b[1][i], b[2][i], b[3][i]];
-        }
+        *a = F4::transpose(b.map(|c| F4::load(&c))).map(F4::to_array);
     }
 }
 
 /// Merged blocks (see [`merge_layer`]) written onto float cells `line` (pixel `4b + i` from lane
-/// `i` of block `b`), each pixel whose alpha is above 0 as [`cell_over`] writes it. A block whose
-/// four pixels all have alpha (and all four cells in `line`) runs as four lanes of pixels, with
-/// the cells turned into channel rows and back ([`F4::transpose`]): the same products and sums,
-/// lane by lane (`blocks_over_matches_cell_over`), alpha's lane taking `a` for `min(a, a)`.
+/// `i` of block `b`), each pixel whose alpha is above 0 as [`cell_over`] writes it, one pixel at
+/// a time. Blocks whose four pixels all had alpha once ran as four lanes of pixels with the
+/// cells turned into channel rows and back (`F4::transpose`): V8's baseline compiler (Liftoff)
+/// makes each of those two-input shuffles a table lookup with its mask built anew, and a pixel
+/// at a time is 0.25 ms faster under Liftoff on the nebula at 1080p and the same under TurboFan
+/// (Task 11 round 22).
 fn blocks_over(line: &mut [[f32; 4]], blocks: &[[[f32; 4]; 4]], opacity: f32) {
-    let (zero, one, op) = (F4::splat(0.0), F4::splat(1.0), F4::splat(opacity));
-    let (cells, rest) = line.as_chunks_mut::<4>();
-    let split = cells.len();
-    for (px4, b) in cells.iter_mut().zip(blocks) {
-        let a = F4::load(&b[3]);
-        if zero.lt(a) == 0b1111 {
-            let px = F4::transpose(px4.map(|p| F4::load(&p)));
-            let ia = one.sub(a.mul(op));
-            let c = |i: usize| F4::load(&b[i]).min_num(a).mul(op).add(px[i].mul(ia));
-            let out = F4::transpose([c(0), c(1), c(2), a.mul(op).add(px[3].mul(ia))]);
-            *px4 = out.map(F4::to_array);
-            continue;
-        }
+    for (px4, b) in line.chunks_mut(4).zip(blocks) {
         for (i, px) in px4.iter_mut().enumerate() {
             let m = [b[0][i], b[1][i], b[2][i], b[3][i]];
             if m[3] > 0.0 {
@@ -2174,13 +2233,78 @@ fn blocks_over(line: &mut [[f32; 4]], blocks: &[[[f32; 4]; 4]], opacity: f32) {
             }
         }
     }
-    if let Some(b) = blocks.get(split) {
-        for (i, px) in rest.iter_mut().enumerate() {
-            let m = [b[0][i], b[1][i], b[2][i], b[3][i]];
-            if m[3] > 0.0 {
-                cell_over(px, &m, opacity);
-            }
+}
+
+/// One flat layer without truncation loss (`l`, `rgb` and `loss` unset; its colour within 0..1)
+/// written source-over with `opacity` straight onto float cells `line` (its span `l.s0..l.s1`):
+/// the values [`merge_layer`] onto cleared blocks then [`blocks_over`] give, with a zero's sign
+/// the only difference (`flat_over_matches_merge_then_blocks_over`), without the blocks. A
+/// pixel's merged colour there is `min(k u + 0, u)` (`u` its alpha, clamped to 0..1 as the merge
+/// clamps it; the `+ 0` is the merge's `o (1 - u)` over cleared blocks), which is `k u` for a
+/// colour `k` within 0..1 (up to a zero's sign), and it is written as [`cell_over`] writes it,
+/// `k u opacity + px (1 - u opacity)`. Pixels where `u` is 0 are written too: `px` times 1 plus
+/// a zero, which is `px` (a -0 channel comes out +0). One pixel per step with its four channels
+/// in one `F4`, no branch and no transposes: about half the WASM instructions of the merge and
+/// the write together, which V8's baseline compiler (Liftoff) pays one by one (the nebula's haze
+/// at 1080p, Task 11 round 22).
+fn flat_over(line: &mut [[f32; 4]], l: &RowLayer, opacity: f32) {
+    debug_assert!(l.rgb.is_none() && l.loss.is_none());
+    debug_assert!(l.color.iter().all(|c| (0.0..=1.0).contains(c)));
+    let ua = &l.ua[l.s0..l.s1];
+    match l.edge {
+        Some((ex, fy)) => flat_over_by::<true>(line, ua, &ex[l.s0..l.s1], fy, l.color, opacity),
+        None => flat_over_by::<false>(line, ua, &[], 1.0, l.color, opacity),
+    }
+}
+
+/// [`flat_over`], with the edge profile `ex` (per pixel) times `fy` when `EDGE`.
+fn flat_over_by<const EDGE: bool>(
+    line: &mut [[f32; 4]],
+    ua: &[f32],
+    ex: &[f32],
+    fy: f32,
+    color: [f32; 3],
+    opacity: f32,
+) {
+    let k = F4::load(&[color[0], color[1], color[2], 1.0]);
+    let (one, op, fy) = (F4::splat(1.0), F4::splat(opacity), F4::splat(fy));
+    // Four pixels: their alphas as the merge takes them (times the edge profile, then clamped),
+    // then each pixel's write.
+    let four = |px4: &mut [[f32; 4]; 4], a: &[f32; 4], e: &[f32; 4]| {
+        let a = F4::load(a);
+        let a = if EDGE { a.mul(F4::load(e).mul(fy)) } else { a };
+        let u = a.unit();
+        let ia = one.sub(u.mul(op)).to_array();
+        let u = u.to_array();
+        for ((px, &u), &ia) in px4.iter_mut().zip(&u).zip(&ia) {
+            *px = k
+                .mul(F4::splat(u))
+                .mul(op)
+                .add(F4::load(px).mul(F4::splat(ia)))
+                .to_array();
         }
+    };
+    let n = ua.len().min(line.len());
+    let (px16, _) = line[..n].as_chunks_mut::<4>();
+    let (a16, _) = ua[..n].as_chunks::<4>();
+    if EDGE {
+        let (e16, _) = ex[..n].as_chunks::<4>();
+        for ((px4, a), e) in px16.iter_mut().zip(a16).zip(e16) {
+            four(px4, a, e);
+        }
+    } else {
+        for (px4, a) in px16.iter_mut().zip(a16) {
+            four(px4, a, &[0.0; 4]);
+        }
+    }
+    // The last pixels (under four), padded with alpha 0 (pixels past `n` are not written).
+    let done = n / 4 * 4;
+    if done < n {
+        let pad = |v: &[f32]| std::array::from_fn(|j| v.get(done + j).copied().unwrap_or(0.0));
+        let mut px4: [[f32; 4]; 4] =
+            std::array::from_fn(|j| line.get(done + j).copied().unwrap_or([0.0; 4]));
+        four(&mut px4, &pad(ua), &if EDGE { pad(ex) } else { [0.0; 4] });
+        line[done..n].copy_from_slice(&px4[..n - done]);
     }
 }
 
@@ -4409,10 +4533,13 @@ mod tests {
     /// Round 9's merge of one layer onto a row, a pixel at a time with the channels in the
     /// lanes: the reference `merge_layer` must match bit for bit.
     fn merge_layer_round9(acc: &mut [[f32; 4]], l: &RowLayer) {
-        let acc = &mut acc[l.s0..l.s1];
-        let (ua, edge) = (l.ua, l.edge);
+        let (s0, s1) = (l.s0, l.s1);
+        let acc = &mut acc[s0..s1];
+        let ua = &l.ua[s0..s1];
+        let edge = l.edge.map(|(ex, fy)| (&ex[s0..s1], fy));
+        let rgb = l.rgb.map(|p| p.map(|p| &p[s0..s1]));
         let k = F4::load(&[l.color[0], l.color[1], l.color[2], 1.0]);
-        if let (None, Some(loss)) = (l.rgb, l.loss) {
+        if let (None, Some(loss)) = (rgb, l.loss) {
             let loss = F4::load(&loss);
             let k_low = k.sub(loss.mul(F4::splat(255.0)));
             let zero = F4::splat(0.0);
@@ -4441,7 +4568,7 @@ mod tests {
                     }
                 }
             }
-        } else if let Some([ur, ug, ub]) = l.rgb {
+        } else if let Some([ur, ug, ub]) = rgb {
             for (i, o) in acc.iter_mut().enumerate() {
                 let a = ua[i].clamp(0.0, 1.0);
                 let ia = 1.0 - a;
@@ -4598,18 +4725,28 @@ mod tests {
                 } else {
                     (a.min(b), a.max(b) + 1)
                 };
-                let n = s1 - s0;
-                let ua: Vec<f32> = (0..n).map(|_| v(-0.2, 1.3)).collect();
-                let planes: Vec<Vec<f32>> = (0..3)
-                    .map(|_| (0..n).map(|_| v(-0.2, 1.3)).collect())
-                    .collect();
-                let ex: Vec<f32> = (0..n).map(|_| v(0.0, 1.0)).collect();
+                // Whole rows (blocks of four), NaN outside the span: never read there.
+                let mut row = |lo: f32, hi: f32| -> Vec<f32> {
+                    (0..nx.next_multiple_of(4))
+                        .map(|x| {
+                            if (s0..s1).contains(&x) {
+                                v(lo, hi)
+                            } else {
+                                f32::NAN
+                            }
+                        })
+                        .collect()
+                };
+                let ua = row(-0.2, 1.3);
+                let planes: Vec<Vec<f32>> = (0..3).map(|_| row(-0.2, 1.3)).collect();
+                let ex = row(0.0, 1.0);
                 let color = [v(0.0, 1.0), v(0.0, 1.0), v(0.0, 1.0)];
                 let kind = (case + layer) % 5;
                 let l = RowLayer {
                     s0,
                     s1,
                     ua: &ua,
+                    ys: None,
                     rgb: (kind == 0).then(|| [&planes[0][..], &planes[1], &planes[2]]),
                     color,
                     loss: (kind >= 3).then(|| trunc_loss(color)),
@@ -4677,7 +4814,6 @@ mod tests {
                 _ => lo + rng.next() as f32 * (hi - lo),
             }
         };
-        let mut full = 0;
         for case in 0..200 {
             let n = [1usize, 3, 4, 7, 8, 13, 32, 61][case % 8];
             let opacity = [1.0, 0.245, 0.7][case % 3];
@@ -4692,7 +4828,6 @@ mod tests {
                             a
                         }
                     });
-                    full += usize::from(a.iter().all(|&a| a > 0.0));
                     let mut c = |_| std::array::from_fn(|i| v(0.0, 1.2) * a[i]);
                     [c(0), c(1), c(2), a]
                 })
@@ -4722,7 +4857,162 @@ mod tests {
                 );
             }
         }
-        assert!(full > 200, "{full}");
+    }
+
+    /// One flat layer straight onto float cells (`flat_over`) gives what the merge onto cleared
+    /// blocks then `blocks_over` give, the same values (a zero's sign aside): spans of every length and offset into a row
+    /// (1 pixel, odd, not a multiple of four), alphas at 0, -0, NaN, 1, below 0 and above 1,
+    /// with and without an edge profile, colours 0 to 1 (a negative zero too), cells with NaN and
+    /// zero channels, opacities 1 and below.
+    #[test]
+    fn flat_over_matches_merge_then_blocks_over() {
+        let mut rng = crate::rng::Rng::new(29.0);
+        let mut v = |lo: f32, hi: f32| -> f32 {
+            match (rng.next() * 24.0) as u32 {
+                0 => 0.0,
+                1 => -0.0,
+                2 => 1.0,
+                3 => f32::NAN,
+                _ => lo + rng.next() as f32 * (hi - lo),
+            }
+        };
+        let mut written = 0;
+        for case in 0..400 {
+            let nx = [1usize, 2, 3, 4, 5, 7, 8, 13, 31, 64][case % 10];
+            let a = (v(0.0, 1.0).abs() * nx as f32) as usize % nx;
+            let b = (v(0.0, 1.0).abs() * nx as f32) as usize % nx;
+            let (s0, s1) = if case % 7 == 0 {
+                (0, nx)
+            } else {
+                (a.min(b), a.max(b) + 1)
+            };
+            // Whole rows (blocks of four), NaN outside the span: never read there.
+            let mut row = |lo: f32, hi: f32| -> Vec<f32> {
+                (0..nx.next_multiple_of(4))
+                    .map(|x| {
+                        if (s0..s1).contains(&x) {
+                            v(lo, hi)
+                        } else {
+                            f32::NAN
+                        }
+                    })
+                    .collect()
+            };
+            let ua = row(-0.2, 1.3);
+            let ex = row(0.0, 1.0);
+            let color = [v(0.0, 1.0), v(0.0, 1.0), v(0.0, 1.0)].map(|c| match case % 11 {
+                0 => -0.0,
+                _ if c.is_nan() => 0.5,
+                _ => c,
+            });
+            let opacity = [1.0, 0.245, 0.7][case % 3];
+            let l = RowLayer {
+                s0,
+                s1,
+                ua: &ua,
+                ys: None,
+                rgb: None,
+                color,
+                loss: None,
+                edge: (case % 2 == 1).then(|| (&ex[..], v(0.0, 1.0))),
+            };
+            let cells: Vec<[f32; 4]> = (0..nx)
+                .map(|_| {
+                    let a = v(0.0, 1.0);
+                    [v(0.0, a), v(0.0, a), v(0.0, a), a]
+                })
+                .collect();
+            let mut blocks = vec![[[0f32; 4]; 4]; nx.div_ceil(4)];
+            merge_layer(&mut blocks, &l);
+            let mut want = cells.clone();
+            let (b_lo, b_hi) = (s0 / 4, s1.div_ceil(4));
+            blocks_over(&mut want[b_lo * 4..s1], &blocks[b_lo..b_hi], 0.0 + opacity);
+            let mut got = cells.clone();
+            flat_over(&mut got[s0..s1], &l, opacity);
+            for (x, (g, w)) in got.iter().zip(&want).enumerate() {
+                // The same values; a zero may change sign (see `flat_over`).
+                let same = g
+                    .iter()
+                    .zip(w)
+                    .all(|(g, w)| g == w || g.is_nan() && w.is_nan());
+                assert!(
+                    same,
+                    "case {case}, pixel {x} of {nx}, span {s0}..{s1}: {g:?} {w:?}"
+                );
+            }
+            written += got.iter().zip(&cells).filter(|(g, c)| g != c).count();
+        }
+        assert!(written > 1000, "{written}");
+    }
+
+    /// Turbo's fused flat layer (`RowLayer::ys`: four x-upsampled grid rows summed as the merge
+    /// reads them) merges bit for bit as the same layer with that sum written out first, which
+    /// is `XRows::row`'s sum (`v0 w0 + v1 w1 + v2 w2 + v3 w3`, in order): with and without an
+    /// edge profile and truncation loss, over spans of 1 to 64 pixels at every offset in a
+    /// block, onto blocks that hold earlier layers.
+    #[test]
+    fn merge_layer_sums_ys_as_xrows_row() {
+        let mut rng = crate::rng::Rng::new(41.0);
+        let mut written = 0;
+        let mut v = |lo: f32, hi: f32| lo + rng.next() as f32 * (hi - lo);
+        for case in 0..400 {
+            let nx = [1usize, 2, 3, 4, 5, 7, 8, 13, 31, 64][case % 10];
+            let s0 = (v(0.0, 1.0) * nx as f32) as usize % nx;
+            let s1 = s0 + 1 + (v(0.0, 1.0) * (nx - s0) as f32) as usize % (nx - s0);
+            // Whole rows (blocks of four); the padding is never read into the span.
+            let n4 = nx.next_multiple_of(4);
+            let mut row = |lo: f32, hi: f32| -> Vec<f32> { (0..n4).map(|_| v(lo, hi)).collect() };
+            let r = [row(-0.1, 0.9), row(0.0, 1.0), row(0.0, 1.0), row(-0.1, 0.6)];
+            let ex = row(0.0, 1.0);
+            let w = [v(-0.1, 0.0), v(0.4, 0.9), v(0.1, 0.6), v(-0.1, 0.0)];
+            let ua: Vec<f32> = (0..n4)
+                .map(|x| r[0][x] * w[0] + r[1][x] * w[1] + r[2][x] * w[2] + r[3][x] * w[3])
+                .collect();
+            let color = [v(0.0, 1.0), v(0.0, 1.0), v(0.0, 1.0)];
+            let loss = (case % 3 == 0).then(|| [v(0.0, 0.002), v(0.0, 0.002), v(0.0, 0.002), 0.0]);
+            let edge = (case % 2 == 1).then(|| (&ex[..], v(0.0, 1.0)));
+            let base: Vec<[[f32; 4]; 4]> = (0..nx.div_ceil(4))
+                .map(|_| {
+                    let a = [v(0.0, 1.0), v(0.0, 1.0), v(0.0, 1.0), v(0.0, 1.0)];
+                    [
+                        a.map(|a| a * v(0.0, 1.0)),
+                        a.map(|a| a * v(0.0, 1.0)),
+                        a.map(|a| a * v(0.0, 1.0)),
+                        a,
+                    ]
+                })
+                .collect();
+            let rows = [&r[0][..], &r[1][..], &r[2][..], &r[3][..]];
+            let plain = RowLayer {
+                s0,
+                s1,
+                ua: &ua,
+                ys: None,
+                rgb: None,
+                color,
+                loss,
+                edge,
+            };
+            let fused = RowLayer {
+                ua: &[],
+                ys: Some((rows, w)),
+                ..plain
+            };
+            let mut want = base.clone();
+            merge_layer(&mut want, &plain);
+            let mut got = base.clone();
+            merge_layer(&mut got, &fused);
+            let bits = |b: &[[[f32; 4]; 4]]| -> Vec<u32> {
+                b.iter().flatten().flatten().map(|v| v.to_bits()).collect()
+            };
+            assert_eq!(
+                bits(&got),
+                bits(&want),
+                "case {case}, {nx} px, span {s0}..{s1}"
+            );
+            written += usize::from(bits(&got) != bits(&base));
+        }
+        assert!(written > 300, "{written}");
     }
 
     /// The write of a merged pixel onto a float cell (four channels at once) gives the scalar
