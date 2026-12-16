@@ -2160,7 +2160,6 @@ fn flat_blocks(
 /// those blocks lane by lane (0 outside the span) cost about a thousand WASM instructions per
 /// end, twice per row and layer, which V8's baseline compiler (Liftoff) runs one by one (the
 /// nebula's gas at 1080p, Task 11 round 22).
-#[inline(always)]
 fn each_block<const N: usize>(
     blocks: &mut [[[f32; 4]; 4]],
     s0: usize,
@@ -2259,7 +2258,6 @@ fn flat_over(line: &mut [[f32; 4]], l: &RowLayer, opacity: f32) {
 }
 
 /// [`flat_over`], with the edge profile `ex` (per pixel) times `fy` when `EDGE`.
-#[inline(always)]
 fn flat_over_by<const EDGE: bool>(
     line: &mut [[f32; 4]],
     ua: &[f32],
