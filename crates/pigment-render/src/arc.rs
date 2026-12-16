@@ -213,6 +213,168 @@ fn relative(
     }
 }
 
+/// The cosine of the sweep past which kurbo splits an arc in two (at tolerance 0.1 and radii
+/// under about 367): `n = ceil(3.999999 sweep / 2 pi)` is 2 from `2 pi / 3.999999` radians, a
+/// hair over a quarter turn.
+const COS_SPLIT: f64 = -3.926_991_797_796_183_4e-7;
+
+/// How far [`quarter`]'s cosine of the sweep must be from [`COS_SPLIT`] to call the split:
+/// both its cosine and kurbo's sweep are within about 1e-14 of the true value.
+const SPLIT_MARGIN: f64 = 1e-12;
+
+#[cfg(test)]
+thread_local! {
+    /// Quarters [`quarter`] made itself, and those it declined to [`to_cubics`].
+    pub(crate) static FAST: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// [`to_cubics`] of an ellipse's quarter as usvg makes it (rotation 0, `large_arc` false,
+/// `sweep` true, tolerance 0.1), each point rounded to f32: writes the cubics' points (`p1`,
+/// `p2`, `p` per segment) to `out` and returns how many there are (those past `out`'s end are
+/// counted, not written), exactly the f32 points `to_cubics` gives, rounded; `None` where
+/// `to_cubics` returns false (a straight line).
+///
+/// For a circle (the stars) it makes kurbo's centre and the start and end on the unit circle
+/// (kurbo's `from_svg_arc`, simplified for equal radii and rotation 0), then takes the angles'
+/// sines and cosines from those vectors, with square roots in place of `atan2`, `sin_cos` and
+/// `tan`, and no memo (round 22: about a third of a millisecond of the nebula's stars under
+/// V8's baseline compiler, where the trig and the memo cost the most). Its points differ from
+/// kurbo's by about 1e-14 times the radius, plus the last rounding of each sum (kurbo's own
+/// trig is within an ulp or two, and so is each step here). A point is used only when every
+/// value within `1e-9 + |v| 2^-44` of it (some hundred times that) rounds to the same f32, so
+/// the f32 is kurbo's; and the split into two segments only when the sweep is clearly on one
+/// side of it ([`SPLIT_MARGIN`]). Anything else (a straight line, an ellipse, radii past the
+/// `powf` bound, a chord far from a quarter's, a sweep not near a quarter turn, a rounding too
+/// close to call: about one quarter in a thousand of the stars') is [`to_cubics`]'.
+///
+/// Radii: any sign, as kurbo takes them (their absolute values); radii within 1e-5 of zero
+/// make a straight line (`None`), as `to_cubics` says; non-finite radii are `to_cubics`'.
+/// The stars always pass positive radii. Tested in `quarter_radii_of_any_sign`.
+pub(crate) fn quarter(
+    from: (f32, f32),
+    to: (f32, f32),
+    radii: (f32, f32),
+    out: &mut [(f32, f32)],
+) -> Option<usize> {
+    let f = |p: (f32, f32)| (f64::from(p.0), f64::from(p.1));
+    let (from, to, radii) = (f(from), f(to), f(radii));
+    let n = quarter_fast(from, to, radii, out);
+    #[cfg(test)]
+    FAST.set(match n {
+        0 => (FAST.get().0, FAST.get().1 + 1),
+        _ => (FAST.get().0 + 1, FAST.get().1),
+    });
+    if n != 0 {
+        return Some(n);
+    }
+    let mut n = 0;
+    let curved = to_cubics(from, to, radii, 0.0, false, true, 0.1, |a, b, c| {
+        for q in [a, b, c] {
+            if let Some(slot) = out.get_mut(n) {
+                *slot = (q.0 as f32, q.1 as f32);
+            }
+            n += 1;
+        }
+    });
+    curved.then_some(n)
+}
+
+/// `v` in f32, and whether every value within `e` of it rounds to the same (rounding is
+/// monotonic, so the two ends of that interval tell).
+#[inline(always)]
+fn sure_f32(v: f64, e: f64) -> (f32, bool) {
+    let r = v as f32;
+    (r, (v - e) as f32 == r && (v + e) as f32 == r)
+}
+
+/// [`quarter`]'s own points (3 or 6, into `out`), or 0 for [`to_cubics`]. Straight-line code
+/// with no closures or calls but `sqrt`: V8's baseline compiler keeps it in registers.
+#[inline(never)]
+fn quarter_fast(from: Pt, to: Pt, radii: Pt, out: &mut [(f32, f32)]) -> usize {
+    // kurbo `SvgArc::is_straight_line`: `to_cubics` says so. Finite inputs (from f32) keep
+    // every value below finite.
+    let finite = (from.0 + from.1 + to.0 + to.1) * 0.0 == 0.0;
+    if !(finite && radii.0.is_finite())
+        || radii.0.abs() <= 1e-5
+        || radii.1.abs() <= 1e-5
+        || from == to
+        || out.len() < 6
+    {
+        return 0;
+    }
+    // A circle's quarter (the stars'); an ellipse's is `to_cubics`'.
+    let r = radii.0.abs();
+    if radii.1.abs() != r {
+        return 0;
+    }
+    let (px, py) = ((from.0 - to.0) * 0.5, (from.1 - to.1) * 0.5);
+    let hs = ((from.0 + to.0) * 0.5, (from.1 + to.1) * 0.5);
+    // kurbo `Arc::from_svg_arc` for a circle and rotation 0 (`p` is the half-difference): `rf`
+    // is `|p|^2 / r^2`, the centre `coe (p.y, -p.x)` from the midpoint with `coe = sqrt(1 / rf -
+    // 1)`. Its values to within a few ulps, where `rf` is well away from 1 (a quarter's is
+    // about a half; near 1 kurbo's `coe` is mostly rounding, and over 1 it scales the radii).
+    let q = (r * r) / (px * px + py * py);
+    let ir = 1.0 / r;
+    let coe = (q - 1.0).sqrt();
+    let (tcx, tcy) = (coe * py, -coe * px);
+    // The start and end on the unit circle: kurbo's `atan2` angles' cosines and sines.
+    let (c0, s0) = ((px - tcx) * ir, (py - tcy) * ir);
+    let (c1, s1) = ((-px - tcx) * ir, (-py - tcy) * ir);
+    // The sweep (kurbo's, taken into 0..2 pi): its cosine and sine.
+    let (cos_t, sin_t) = (c0 * c1 + s0 * s1, c0 * s1 - s0 * c1);
+    // `n_err` is 3.999999 (no `powf`) only for radii under about 367; `rf` between a quarter
+    // and three quarters; the vectors on the unit circle; the sweep near a quarter turn
+    // (between a sixth and five sixths of a half turn) and not too close to the split to call.
+    // NaN fails each.
+    let near = |v: f64| (v - 1.0).abs() <= 1e-13;
+    if !(1.1163 * (r / 0.1) < 4095.0
+        && (4.0 / 3.0..=4.0).contains(&q)
+        && near(c0 * c0 + s0 * s0)
+        && near(c1 * c1 + s1 * s1)
+        && sin_t > 0.5
+        && (cos_t - COS_SPLIT).abs() > SPLIT_MARGIN)
+    {
+        return 0;
+    }
+    let (rx, ry) = (r, r);
+    // One segment, or two through the start turned by half the sweep (`ch`, `sh`).
+    let two = cos_t < COS_SPLIT;
+    let ch = ((1.0 + cos_t) * 0.5).sqrt();
+    let sh = sin_t / (2.0 * ch);
+    let (cos_s, sin_s) = if two { (ch, sh) } else { (cos_t, sin_t) };
+    // `arm = 4/3 tan(step / 4)`: `tan(step / 2)`, then halved again.
+    let t = sin_s / (1.0 + cos_s);
+    let arm = (4.0 / 3.0) * (t / (1.0 + (1.0 + t * t).sqrt()));
+    let (cx, cy) = (tcx + hs.0, tcy + hs.1);
+    // The tolerance `1e-9 + |v| 2^-44` for every point (each within about `1.6 r` of the
+    // centre).
+    let e = 1e-9 + (cx.abs() + cy.abs() + 2.0 * r) * (1.0 / 17_592_186_044_416.0);
+    let (mut ca, mut sa) = (c0, s0);
+    let mut ok = true;
+    let segs = if two { 2 } else { 1 };
+    for k in 0..segs {
+        let (cb, sb) = if k + 1 < segs {
+            (c0 * ch - s0 * sh, s0 * ch + c0 * sh)
+        } else {
+            (c1, s1)
+        };
+        // kurbo's `p0 + arm a`, `p3 - arm b` and `p3`, `a` and `b` the tangents.
+        let (x0, y0, x3, y3) = (rx * ca, ry * sa, rx * cb, ry * sb);
+        let pts = [
+            (x0 - arm * (rx * sa), y0 + arm * (ry * ca)),
+            (x3 + arm * (rx * sb), y3 - arm * (ry * cb)),
+            (x3, y3),
+        ];
+        for (j, (x, y)) in pts.into_iter().enumerate() {
+            let ((fx, okx), (fy, oky)) = (sure_f32(cx + x, e), sure_f32(cy + y, e));
+            ok &= okx & oky;
+            out[3 * k + j] = (fx, fy);
+        }
+        (ca, sa) = (cb, sb);
+    }
+    if ok { 3 * segs } else { 0 }
+}
+
 /// Segments an [`Entry`] holds: a quarter arc makes one, or two when float rounding puts its
 /// sweep a hair over a quarter turn.
 const MEMO_SEGS: usize = 2;
@@ -583,6 +745,198 @@ pub(crate) mod tests {
         assert!(cubics > 240_000, "{cubics}");
         let hits = super::MEMO.with_borrow(|m| m.hits);
         assert!(hits > 30_000, "{hits}");
+    }
+
+    /// [`super::quarter`]'s cubics as f32 bits, and its return value.
+    fn quarter_bits(from: (f32, f32), to: (f32, f32), radii: (f32, f32)) -> (bool, Vec<[u32; 6]>) {
+        let mut pts = [(0.0f32, 0.0f32); 256];
+        let Some(n) = super::quarter(from, to, radii, &mut pts) else {
+            return (false, Vec::new());
+        };
+        assert!(n % 3 == 0 && n <= pts.len(), "{n}");
+        let out = pts[..n]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|[a, b, c]| [a.0, a.1, b.0, b.1, c.0, c.1].map(f32::to_bits))
+            .collect();
+        (true, out)
+    }
+
+    /// `to_cubics` of the same quarter (rotation 0, the flags and tolerance an ellipse uses),
+    /// each point rounded to f32 as a star's outline rounds it.
+    fn quarter_want(from: (f32, f32), to: (f32, f32), radii: (f32, f32)) -> (bool, Vec<[u32; 6]>) {
+        let f = |p: (f32, f32)| (f64::from(p.0), f64::from(p.1));
+        let mut out = Vec::new();
+        let r = super::to_cubics(
+            f(from),
+            f(to),
+            f(radii),
+            0.0,
+            false,
+            true,
+            0.1,
+            |a, b, c| out.push([a.0, a.1, b.0, b.1, c.0, c.1].map(|v| (v as f32).to_bits())),
+        );
+        (r, out)
+    }
+
+    /// One ellipse's four quarters chained as `turbo_raster::star` chains them (each from the
+    /// last cubic's end in f32): `quarter` against `to_cubics` rounded to f32, bit for bit.
+    /// Returns the cubics made.
+    fn quarters_match(cx: f32, cy: f32, rx: f32, ry: f32) -> usize {
+        let mut last = (cx + rx, cy);
+        let mut n = 0;
+        for to in [(cx, cy + ry), (cx - rx, cy), (cx, cy - ry), (cx + rx, cy)] {
+            let got = quarter_bits(last, to, (rx, ry));
+            let want = quarter_want(last, to, (rx, ry));
+            assert_eq!(got, want, "{cx} {cy} {rx} {ry}: {last:?} to {to:?}");
+            n += got.1.len();
+            last = match got.1.last() {
+                Some(c) if got.0 => (f32::from_bits(c[4]), f32::from_bits(c[5])),
+                _ => to,
+            };
+        }
+        n
+    }
+
+    /// `quarter` (no trig: the angles' sines and cosines from the centre's unit vectors) gives
+    /// `to_cubics`' f32 points bit for bit: stars at two-decimal coordinates like Seedwall's
+    /// (where float rounding splits a quarter in two), dots far from the origin, ellipses,
+    /// radii up to and past the `powf` bound (where it takes `to_cubics`), tiny and degenerate
+    /// radii and odd values. Nearly every star takes the fast path; the rest are declined to
+    /// `to_cubics` (an f32 rounding too close to call, or a split too close to call).
+    #[test]
+    fn quarter_matches_to_cubics_in_f32() {
+        let mut rng = Rng::new(22.0);
+        let two = |v: f64| ((v * 100.0).round() / 100.0) as f32;
+        let (mut cubics, mut stars) = (0, (0, 0));
+        for i in 0..150_000 {
+            super::FAST.set((0, 0));
+            let (cx, cy, rx, ry) = match i % 6 {
+                // Seedwall's stars and dust: 1080p to 4K, two decimals.
+                0 | 1 => {
+                    let r = two(rng.range(0.3, 12.0));
+                    (
+                        two(rng.range(0.0, 3840.0)),
+                        two(rng.range(0.0, 2556.0)),
+                        r,
+                        r,
+                    )
+                }
+                // Anywhere, any f32, ellipses.
+                2 => {
+                    let s = [1.0, 64.0, 8192.0, 1e6][(i / 6) % 4];
+                    let r = (
+                        rng.range(0.0, s / 8.0) as f32,
+                        rng.range(0.0, s / 8.0) as f32,
+                    );
+                    let r = if i % 4 == 0 { (r.0, r.0) } else { r };
+                    (rng.range(-s, s) as f32, rng.range(-s, s) as f32, r.0, r.1)
+                }
+                // Radii either side of the `powf` bound (about 366.8).
+                3 => {
+                    let r = (366.8 + rng.range(-2.0, 2.0)) as f32;
+                    (
+                        rng.range(-4000.0, 4000.0) as f32,
+                        rng.range(-4000.0, 4000.0) as f32,
+                        r,
+                        r * 0.7,
+                    )
+                }
+                // Tiny radii, at and near kurbo's straight-line bound.
+                4 => {
+                    let r = [1e-5f32, 1.1e-5, 1e-4, 0.01][(i / 6) % 4];
+                    (
+                        two(rng.range(0.0, 1920.0)),
+                        two(rng.range(0.0, 1080.0)),
+                        r,
+                        r,
+                    )
+                }
+                // Odd values: zeros, huge, infinite, NaN.
+                _ => {
+                    let odd = [
+                        0.0f32,
+                        -0.0,
+                        1e-30,
+                        3e9,
+                        f32::INFINITY,
+                        f32::NAN,
+                        1.0,
+                        500.0,
+                    ];
+                    let mut v = || odd[(rng.next() * odd.len() as f64) as usize];
+                    (v(), v(), v(), v())
+                }
+            };
+            cubics += quarters_match(cx, cy, rx, ry);
+            if i % 6 < 2 {
+                let (fast, slow) = super::FAST.get();
+                stars = (stars.0 + fast, stars.1 + slow);
+            }
+        }
+        assert!(cubics > 400_000, "{cubics}");
+        // The stars make 200,000 quarters, all but about one in a thousand on the fast path.
+        let (fast, slow) = stars;
+        assert!(
+            fast + slow == 200_000 && slow < 1_000,
+            "{fast} fast, {slow} declined"
+        );
+    }
+
+    /// The split point [`super::quarter`] compares against is the cosine of kurbo's: a quarter
+    /// takes two segments past `2 pi / 3.999999` radians.
+    /// [`quarter`] with negative, zero, tiny and non-finite radii: the same f32 points (or
+    /// the same straight line) as `to_cubics`, never a panic.
+    #[test]
+    fn quarter_radii_of_any_sign() {
+        type Pt32 = (f32, f32);
+        let cases: [(Pt32, Pt32, Pt32); 10] = [
+            ((10.0, 5.0), (5.0, 10.0), (-5.0, -5.0)),
+            ((10.0, 5.0), (5.0, 10.0), (-5.0, 5.0)),
+            ((10.0, 5.0), (5.0, 10.0), (5.0, -5.0)),
+            ((10.0, 5.0), (5.0, 10.0), (-5.0, -7.0)),
+            ((10.0, 5.0), (5.0, 10.0), (0.0, 0.0)),
+            ((10.0, 5.0), (5.0, 10.0), (-0.0, 5.0)),
+            ((10.0, 5.0), (5.0, 10.0), (1e-6, -1e-6)),
+            ((10.0, 5.0), (5.0, 10.0), (f32::NAN, 5.0)),
+            ((10.0, 5.0), (5.0, 10.0), (f32::INFINITY, f32::NEG_INFINITY)),
+            ((0.01, 0.0), (0.0, 0.01), (-0.01, -0.01)),
+        ];
+        for (from, to, radii) in cases {
+            let got = quarter_bits(from, to, radii);
+            assert_eq!(
+                got,
+                quarter_want(from, to, radii),
+                "{from:?} {to:?} {radii:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quarter_split_cosine() {
+        let want = (2.0 * std::f64::consts::PI / 3.999_999).cos();
+        assert!((super::COS_SPLIT - want).abs() < 1e-15, "{want:e}");
+    }
+
+    /// Quarters at the split itself: arcs whose sweep is a hair either side of `2 pi /
+    /// 3.999999` (an endpoint moved along the circle), and straight on it, match `to_cubics`.
+    #[test]
+    fn quarters_at_the_split_match() {
+        let split = 2.0 * std::f64::consts::PI / 3.999_999;
+        for k in -2000..2000 {
+            let a = split + f64::from(k) * 1e-9;
+            for r in [0.6f64, 3.0, 40.0] {
+                let to = ((r * a.cos()) as f32, (r * a.sin()) as f32);
+                let got = quarter_bits((r as f32, 0.0), to, (r as f32, r as f32));
+                assert_eq!(
+                    got,
+                    quarter_want((r as f32, 0.0), to, (r as f32, r as f32)),
+                    "{k} {r}"
+                );
+            }
+        }
     }
 
     /// `rem_turn` is `%` bit for bit: under, at and past a turn, both signs, and odd values.
