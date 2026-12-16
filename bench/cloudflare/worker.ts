@@ -12,6 +12,8 @@
 //   /rgba?n=K           render only (no encode) of the cached command buffer, K times
 //   /prebuilt?n=K       renderPng of the cached command buffer, K times (render + encode)
 //   /                   build + renderPng, returns the PNG (the real request)
+//   /warm               trivial reply with the isolate's state: first request or not, and whether the
+//                       package's optional `prepare()` ran at global scope (see below)
 //   /calib?kind=sha     SHA-256 of 16 MiB in native code (BoringSSL): CPU speed with no JIT involved
 //   /calib?kind=js      a 5M-step xorshift loop in JS (optimised on-stack within the request)
 //
@@ -19,11 +21,13 @@
 // out of the request. The command buffer is built once per isolate and cached; the request that
 // builds it logs `built: true`.
 //
-// Each request logs one JSON line (visible in `wrangler tail`): the isolate's random id, this
-// request's sequence number in that isolate, whether the WASM was instantiated by it, and how
-// many 1920x1080 renders the isolate had done before it (`r`).
+// Each request logs JSON lines (visible in `wrangler tail`; run.mjs merges them): at entry the
+// isolate's random id, this request's sequence number in that isolate and whether it is the
+// isolate's first; then whether the WASM was instantiated by it and how many 1920x1080 renders the
+// isolate had done before it (`r`); at the end `built` if it built the command buffer.
 // Timers are frozen inside a Worker, so all timing comes from the tail's cpuTime/wallTime.
 import wasmModule from "../../packages/render/wasm/web/pigment_wasm_bg.wasm";
+import * as internal from "../../packages/render/src/internal.ts";
 import { PigmentCanvas, loadPigment } from "../../packages/render/src/internal.ts";
 // `seedwall-nebula` and `seedwall-rng` are aliased at deploy time to the Seedwall checkout (deploy.mjs, SEEDWALL_DIR).
 import { nebula } from "seedwall-nebula";
@@ -74,6 +78,16 @@ async function calib(kind: string): Promise<string> {
   return String(x);
 }
 
+// Optional `prepare()` export (the package may add one to warm itself up): feature-detected, so this
+// Worker also builds against a package without it. It runs once, at global scope, when the isolate
+// loads, and is handed the WASM module. Its outcome is reported by /warm and logged as `prep`.
+type Prepare = (opts: { module: WebAssembly.Module }) => unknown;
+const prepareFn = (internal as unknown as { prepare?: Prepare }).prepare;
+let prepState: "absent" | "ok" | string = "absent";
+if (typeof prepareFn === "function") {
+  try { prepareFn({ module: wasmModule }); prepState = "ok"; } catch (e) { prepState = `error: ${String(e).slice(0, 80)}`; }
+}
+
 // Per-isolate state. Random values are not allowed in global scope, so the id is made lazily.
 let iso: string | undefined;
 let seq = 0;
@@ -87,18 +101,22 @@ export default {
     const url = new URL(req.url);
     iso ??= crypto.randomUUID().slice(0, 8);
     seq++;
-    const log: Record<string, unknown> = { iso, seq };
+    // Logged before any work, so a request the platform stops (exceededCpu) still tells the tail
+    // which isolate it ran in and whether it was the isolate's first. run.mjs merges the lines.
+    console.log(JSON.stringify({ iso, seq, first: seq === 1, prep: prepState }));
+    const log: Record<string, unknown> = {};
     const done = (body: BodyInit, headers?: HeadersInit, status = 200) => {
-      console.log(JSON.stringify(log));
+      if (Object.keys(log).length) console.log(JSON.stringify(log));
       return new Response(body, { status, headers });
     };
     if (url.pathname === "/noop") return done("ok");
+    if (url.pathname === "/warm") return done(JSON.stringify({ iso, seq, first: seq === 1, prep: prepState, wasmReady }), { "content-type": "application/json" });
     if (url.pathname === "/calib") return done(await calib(url.searchParams.get("kind") ?? "js"));
     if (!["/init", "/tiny", "/build", "/rgba", "/prebuilt", "/"].includes(url.pathname)) return done("not found", undefined, 404);
     const n = Math.min(20, Math.max(1, Number(url.searchParams.get("n") ?? 1) | 0));
     const discard = url.searchParams.get("discard") === "1";
-    log.inst = !wasmReady;
-    log.r = renders;
+    // inst and r are known before any heavy work: log them now so a killed request keeps them.
+    console.log(JSON.stringify({ inst: !wasmReady, r: renders }));
     const big = ["/rgba", "/prebuilt", "/"].includes(url.pathname);
     if (big) renders += n;
     const api = await loadPigment({ module: wasmModule });
