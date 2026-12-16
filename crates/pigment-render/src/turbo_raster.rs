@@ -614,24 +614,49 @@ fn spans(
             _ => return false,
         }
     }
-    let s = color.premultiply().to_color_u8().map(u16::from);
+    let s = u32::from_le_bytes(color.premultiply().to_color_u8());
     let opaque = color.is_opaque();
     let stride = pm.width() as usize;
     let px = pm.data_mut().as_chunks_mut::<4>().0;
     let mut runs = [0u8; DOT_SIDE + 2];
     for (py, four) in span[..bh * 4].as_chunks::<4>().0.iter().enumerate() {
-        let (lo, hi) = accumulate(&mut runs, four, (0, 0));
+        let (lo, hi) = add_spans(&mut runs, four, (0, 0));
         let hi = hi.min(bw);
         let row = &mut px[(t as usize + py) * stride + l as usize..][..bw];
         for (p, a) in row[lo..hi].iter_mut().zip(&mut runs[lo..hi]) {
             if *a != 0 {
-                raster::blend(p, s, opaque, *a);
+                *p = blend_solid(u32::from_le_bytes(*p), s, opaque, u32::from(*a)).to_le_bytes();
                 *a = 0;
             }
         }
         runs[bw] = 0;
     }
     true
+}
+
+/// `crate::raster::blend` of the solid premultiplied `s` onto `d` (RGBA8 in little-endian
+/// `u32`s) at coverage `a` (1 to 255), the same integers two channels at a time in a `u32`'s
+/// 16-bit lanes (no lane passes 65,280): an opaque colour stored at full coverage, else
+/// `div255(d (255 - a) + s a)`; any other `div255(s a)` (`s` itself at full coverage), then
+/// source-over ([`over`]). The pipeline's coverage of `a` is `a`.
+#[inline(always)]
+fn blend_solid(d: u32, s: u32, opaque: bool, a: u32) -> u32 {
+    const M: u32 = 0x00ff_00ff;
+    if opaque {
+        if a == 255 {
+            return s;
+        }
+        let b = 255 - a;
+        let rb = (((d & M) * b + (s & M) * a + M) >> 8) & M;
+        let ga = ((((d >> 8) & M) * b + ((s >> 8) & M) * a + M) >> 8) & M;
+        return rb | ga << 8;
+    }
+    let s = if a == 255 {
+        s
+    } else {
+        ((((s & M) * a + M) >> 8) & M) | (((((s >> 8) & M) * a + M) >> 8) & M) << 8
+    };
+    over(s, d)
 }
 
 /// Fill the ellipse at (`cx`, `cy`) with radii `rx`, `ry` (user space, both positive) mapped by
@@ -655,19 +680,15 @@ pub(crate) fn star(
     if w > raster::MAX_SOLID_SIDE || h > raster::MAX_SOLID_SIDE {
         return false;
     }
-    // `ellipse_within`'s check on the axes' ends, at this module's size.
-    let mut ends =
-        [(rx, 0.0), (-rx, 0.0), (0.0, ry), (0.0, -ry)].map(|(x, y)| Point::from_xy(cx + x, cy + y));
-    ts.map_points(&mut ends);
-    if !ends.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
-        return false;
-    }
-    let (mut l, mut t, mut r, mut b) = (ends[0].x, ends[0].y, ends[0].x, ends[0].y);
-    for p in ends {
-        (l, t, r, b) = (l.min(p.x), t.min(p.y), r.max(p.x), b.max(p.y));
-    }
+    // A gate before the arcs are made: a box wider or taller than [`DOT_SIDE`] (the radii
+    // through the transform's columns bound it), or anything not finite, is declined. The
+    // outline's own box is checked below; this only saves the arcs of a large ellipse.
     let side = DOT_SIDE as f32;
-    if !(r - l <= side && b - t <= side) {
+    let (hx, hy) = (
+        rx * ts.sx.abs() + ry * ts.kx.abs(),
+        rx * ts.ky.abs() + ry * ts.sy.abs(),
+    );
+    if !(hx + hx <= side && hy + hy <= side && (cx + cy) * 0.0 == 0.0) {
         return false;
     }
     // The start, then each cubic's three points (`ellipse_within`'s arcs): `crate::arc::to_cubics`'
@@ -684,19 +705,40 @@ pub(crate) fn star(
             return false;
         }
     }
+    // Mapped by `ts` (`map_points`' arithmetic: with no scale or skew, the translation added;
+    // else the full product, which gives the same values bar the sign of a zero), with their
+    // box. Any point not finite declines (`bad` is then NaN; so does one whose `x + y` overflows,
+    // far off any pixmap).
     let mut pts = [Point::zero(); 1 + 3 * 8];
+    let (mut l, mut t, mut r, mut b) =
+        (f32::INFINITY, f32::INFINITY, -f32::INFINITY, -f32::INFINITY);
+    let mut bad = 0.0f32;
+    let moved = ts.sx == 1.0 && ts.sy == 1.0 && ts.kx == 0.0 && ts.ky == 0.0;
     for (p, &(x, y)) in pts.iter_mut().zip(&xy[..n]) {
+        let (x, y) = if moved {
+            (x + ts.tx, y + ts.ty)
+        } else {
+            (x * ts.sx + y * ts.kx + ts.tx, x * ts.ky + y * ts.sy + ts.ty)
+        };
         *p = Point::from_xy(x, y);
+        if x < l {
+            l = x;
+        }
+        if x > r {
+            r = x;
+        }
+        if y < t {
+            t = y;
+        }
+        if y > b {
+            b = y;
+        }
+        bad += (x + y) * 0.0;
+    }
+    if bad != 0.0 {
+        return false;
     }
     let pts = &mut pts[..n];
-    ts.map_points(pts);
-    (l, t, r, b) = (pts[0].x, pts[0].y, pts[0].x, pts[0].y);
-    for p in pts.iter() {
-        if !(p.x.is_finite() && p.y.is_finite()) {
-            return false;
-        }
-        (l, t, r, b) = (l.min(p.x), t.min(p.y), r.max(p.x), b.max(p.y));
-    }
     if !(r - l > raster::NEARLY_ZERO && b - t > raster::NEARLY_ZERO) {
         return false;
     }
@@ -904,6 +946,13 @@ fn full_range(spans: &[(i32, i32); 4]) -> (usize, usize) {
 /// get 255). Returns the pixels touched, `lo..hi`.
 #[inline(never)]
 fn accumulate(runs: &mut [u8], spans: &[(i32, i32); 4], skip: (usize, usize)) -> (usize, usize) {
+    add_spans(runs, spans, skip)
+}
+
+/// [`accumulate`] inline: a dot's rows are a few pixels, where the call costs as much as the
+/// work under V8's baseline compiler.
+#[inline(always)]
+fn add_spans(runs: &mut [u8], spans: &[(i32, i32); 4], skip: (usize, usize)) -> (usize, usize) {
     let (mut lo, mut hi) = (usize::MAX, 0);
     for (k, &(start, stop)) in spans.iter().enumerate() {
         if stop <= start {
@@ -1171,6 +1220,36 @@ mod tests {
         let (fast, slow) = crate::arc::FAST.get();
         println!("{fast} quarters trig-free, {slow} from to_cubics");
         assert!(fast > 60_000 && slow < fast / 2, "{fast} {slow}");
+    }
+
+    /// [`blend_solid`] is `crate::raster::blend` bit for bit: every coverage, opaque and
+    /// translucent premultiplied colours (alpha 0 to 255 with every channel at most it, the
+    /// extremes included), over random destinations.
+    #[test]
+    fn blend_solid_is_the_raster_blend() {
+        let mut rng = Rng::new(22.5);
+        let mut byte = || (rng.next() * 256.0) as u8;
+        for a in 1..=255u8 {
+            for k in 0..400 {
+                let sa = match k % 4 {
+                    0 => 255,
+                    1 => 0,
+                    _ => byte(),
+                };
+                let ch = |v: u8| if k % 7 == 0 { sa } else { v.min(sa) };
+                let s = [ch(byte()), ch(byte()), ch(byte()), sa];
+                let d = [byte(), byte(), byte(), byte()];
+                let mut want = d;
+                raster::blend(&mut want, s.map(u16::from), sa == 255, a);
+                let got = blend_solid(
+                    u32::from_le_bytes(d),
+                    u32::from_le_bytes(s),
+                    sa == 255,
+                    u32::from(a),
+                );
+                assert_eq!(got.to_le_bytes(), want, "{s:?} over {d:?} at {a}");
+            }
+        }
     }
 
     /// The covering radial from the table stays within two levels of tiny-skia's (`raster`'s

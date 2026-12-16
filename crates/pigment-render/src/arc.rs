@@ -275,23 +275,27 @@ pub(crate) fn quarter(
     curved.then_some(n)
 }
 
-/// `v` in f32, and whether every value within `1e-9 + |v| 2^-44` of it rounds to the same.
+/// `v` in f32, and whether every value within `e` of it rounds to the same (rounding is
+/// monotonic, so the two ends of that interval tell).
 #[inline(always)]
-fn sure_f32(v: f64) -> (f32, bool) {
-    let e = 1e-9 + v.abs() * (1.0 / 17_592_186_044_416.0);
+fn sure_f32(v: f64, e: f64) -> (f32, bool) {
     let r = v as f32;
-    (
-        r,
-        v.is_finite() && (v - e) as f32 == r && (v + e) as f32 == r,
-    )
+    (r, (v - e) as f32 == r && (v + e) as f32 == r)
 }
 
 /// [`quarter`]'s own points (3 or 6, into `out`), or 0 for [`to_cubics`]. Straight-line code
 /// with no closures or calls but `sqrt`: V8's baseline compiler keeps it in registers.
 #[inline(never)]
 fn quarter_fast(from: Pt, to: Pt, radii: Pt, out: &mut [(f32, f32)]) -> usize {
-    // kurbo `SvgArc::is_straight_line`: `to_cubics` says so.
-    if radii.0.abs() <= 1e-5 || radii.1.abs() <= 1e-5 || from == to || out.len() < 6 {
+    // kurbo `SvgArc::is_straight_line`: `to_cubics` says so. Finite inputs (from f32) keep
+    // every value below finite.
+    let finite = (from.0 + from.1 + to.0 + to.1) * 0.0 == 0.0;
+    if !(finite && radii.0.is_finite())
+        || radii.0.abs() <= 1e-5
+        || radii.1.abs() <= 1e-5
+        || from == to
+        || out.len() < 6
+    {
         return 0;
     }
     // A circle's quarter (the stars'); an ellipse's is `to_cubics`'.
@@ -338,6 +342,9 @@ fn quarter_fast(from: Pt, to: Pt, radii: Pt, out: &mut [(f32, f32)]) -> usize {
     let t = sin_s / (1.0 + cos_s);
     let arm = (4.0 / 3.0) * (t / (1.0 + (1.0 + t * t).sqrt()));
     let (cx, cy) = (tcx + hs.0, tcy + hs.1);
+    // The tolerance `1e-9 + |v| 2^-44` for every point (each within about `1.6 r` of the
+    // centre).
+    let e = 1e-9 + (cx.abs() + cy.abs() + 2.0 * r) * (1.0 / 17_592_186_044_416.0);
     let (mut ca, mut sa) = (c0, s0);
     let mut ok = true;
     let segs = if two { 2 } else { 1 };
@@ -355,7 +362,7 @@ fn quarter_fast(from: Pt, to: Pt, radii: Pt, out: &mut [(f32, f32)]) -> usize {
             (x3, y3),
         ];
         for (j, (x, y)) in pts.into_iter().enumerate() {
-            let ((fx, okx), (fy, oky)) = (sure_f32(cx + x), sure_f32(cy + y));
+            let ((fx, okx), (fy, oky)) = (sure_f32(cx + x, e), sure_f32(cy + y, e));
             ok &= okx & oky;
             out[3 * k + j] = (fx, fy);
         }
