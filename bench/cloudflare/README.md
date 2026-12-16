@@ -83,6 +83,7 @@ instantiated the WASM. From these lines, the table counts how many isolates serv
 | strips n=4, 6, 8 | `/strips?n=K` | the picture in K strips: a parent and K child invocations, returning the stitched PNG (below) |
 | strips n=6 cached | `/strips?n=6&child=cached` | the children send a strip their isolate rendered once: the transfer and stitch alone |
 | strips n=6 fanout | `/strips?n=6&child=noop` | the children do nothing: the fan-out alone |
+| strips n=6 cached nocheck | `/strips?n=6&child=cached&check=0` | as `cached`, without the per-body length check (measurement only: the check's cost) |
 
 The command buffer for `rgba` and `prebuilt` is built once per isolate and then cached. The
 request that builds it pays for the build and logs `built: true`.
@@ -126,8 +127,15 @@ header in `x-pigment-strip` (hex) and only its deflate blocks as the body. The p
 the blocks: it makes the PNG's head and tail from the headers (`stitchHeads`: a new IHDR, combined
 Adler-32 and CRC-32) and pipes head, each child's body and tail into a `FixedLengthStream`, which it
 returns. The WASM is loaded before the fan-out, so children in the parent's isolate find it ready.
-A child that fails (an exception, a status other than 200, no header) is logged by the parent as
-`failed: [{ k, status, error }]`, and the request answers 502; `run.mjs` prints them.
+A child that fails (an exception, a status other than 200, no header, or a `Content-Length` that is
+not its header's block length) is logged by the parent as `failed: [{ k, status, error }]`, and the
+request answers 502; `run.mjs` prints them. The total alone is not a check (one body short and
+another long by as much add up), so each body also goes through its own `FixedLengthStream` of its
+header's length: a body of the wrong length whose length was not known up front ends the response
+with an error after the 200, never a whole PNG with a bad IDAT. The parent logs that as
+`streamError`, and `run.mjs` counts it ("stream errors after the 200"). That check is JS per chunk
+(locally about 1,500 chunks of 4 KB per 6.2 MB PNG; workerd does not pipe one TransformStream into
+another, so a FixedLengthStream per body cannot do it natively); `cached nocheck` measures its cost.
 
 In run h8ucze (round 23, the first deploy) the parent cost 8 to 14 ms. That parent read every
 strip into its own memory (`arrayBuffer`, 6.2 MB) and, without `discard`, built a Blob of them.

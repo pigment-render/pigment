@@ -105,7 +105,9 @@ export async function stitchStripParts(strips: Uint8Array[]): Promise<{ head: Ui
  * The PNG's `head` and `tail` from the strips' 40-byte headers alone, in row order: the PNG is `head`, each
  * strip's blocks (its bytes after the header), `tail`. For a Worker that pipes the blocks from where they
  * arrive into the response without holding them (bench/cloudflare/worker.ts). A strip whose blocks are not
- * the length its header says makes a broken PNG: check the lengths, or use a fixed-length stream.
+ * the length its header says makes a broken PNG, and checking only the total is not enough (one body short
+ * and another long by the same count still add up): check each strip's blocks against its own header's
+ * length, as the Worker does with each child's Content-Length and a FixedLengthStream per body.
  */
 export async function stitchStripHeads(headers: Uint8Array[]): Promise<{ head: Uint8Array; tail: Uint8Array }> {
   return (await loadPigment()).stitchHeads(headers);

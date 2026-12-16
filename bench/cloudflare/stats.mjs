@@ -152,6 +152,17 @@ export function buildStripRow(items, n) {
       failReasons[key] = (failReasons[key] ?? 0) + 1;
     }
   }
+  // Pump errors after the 200 went out (a child body not the length its header says): the client got a
+  // cut-off body. The parent logs `streamError` from its waitUntil.
+  let streamErrors = 0;
+  const streamErrorReasons = {};
+  for (const i of items) {
+    const e = i.ev && mergeLogs(i.ev.logs)?.streamError;
+    if (!e) continue;
+    streamErrors++;
+    const key = String(e).slice(0, 80);
+    streamErrorReasons[key] = (streamErrorReasons[key] ?? 0) + 1;
+  }
   let same = 0;
   for (const i of items) {
     const p = i.ev && mergeLogs(i.ev.logs)?.iso;
@@ -171,6 +182,8 @@ export function buildStripRow(items, n) {
     parentWallMedian: percentile(parents.map((e) => e.wallTime), 0.5),
     failedChildren,
     failReasons,
+    streamErrors,
+    streamErrorReasons,
   };
 }
 

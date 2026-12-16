@@ -134,6 +134,9 @@ function unhex(s: string | null): Uint8Array | undefined {
   return Uint8Array.from({ length: 40 }, (_, i) => parseInt(s.slice(2 * i, 2 * i + 2), 16));
 }
 
+/** The length of a strip's blocks, from its 40-byte header. */
+const bodyLength = (head: Uint8Array) => new DataView(head.buffer, head.byteOffset, 40).getUint32(36, true);
+
 /** `?n`: a whole number from 2 to MAX_STRIPS, else undefined (the request gets 400). */
 function stripCount(v: string | null): number | undefined {
   if (v === null) return 6;
@@ -154,6 +157,7 @@ function stripCount(v: string | null): number | undefined {
 async function strips(url: URL, ctx: Loopback, log: Record<string, unknown>): Promise<Response> {
   const n = stripCount(url.searchParams.get("n"));
   const child = url.searchParams.get("child") ?? "render";
+  const checked = url.searchParams.get("check") !== "0";
   if (n === undefined) return new Response(`n must be a whole number from 2 to ${MAX_STRIPS}`, { status: 400 });
   if (!["render", "cached", "noop"].includes(child)) return new Response("child must be render, cached or noop", { status: 400 });
   const id = url.searchParams.get("id") ?? "";
@@ -163,6 +167,7 @@ async function strips(url: URL, ctx: Loopback, log: Record<string, unknown>): Pr
   log.role = "parent";
   log.n = rows.length;
   log.child = child;
+  if (!checked) log.check = false;
   // Loaded before the fan-out: children that run in this isolate find the WASM ready.
   const api = await loadPigment({ module: wasmModule });
   wasmReady = true;
@@ -179,6 +184,17 @@ async function strips(url: URL, ctx: Loopback, log: Record<string, unknown>): Pr
     if (child === "noop") { await r.body?.cancel(); continue; }
     const head = unhex(r.headers.get(STRIP_HEADER_NAME));
     if (!head || !r.body) { failed.push({ k, status: r.status, error: "no strip header or body" }); await r.body?.cancel(); continue; }
+    // A body whose length is known and is not what its header says would corrupt the IDAT (two
+    // such errors can cancel out in the total): refused before the 200.
+    const len = bodyLength(head);
+    // (Through a service binding the child's Content-Length did not arrive in local workerd; the
+    // per-body check below covers that case.)
+    const cl = r.headers.get("content-length");
+    if (cl !== null && Number(cl) !== len) {
+      failed.push({ k, status: r.status, error: `body length ${cl}, header says ${len}` });
+      await r.body.cancel();
+      continue;
+    }
     heads.push(head);
     bodies.push(r.body);
   }
@@ -196,7 +212,7 @@ async function strips(url: URL, ctx: Loopback, log: Record<string, unknown>): Pr
     failed.push({ k: -1, status: 0, error: `stitch: ${String(e).slice(0, 160)}` });
     return fail(502, "the strips do not stitch");
   }
-  const blocks = heads.reduce((a, h) => a + new DataView(h.buffer, h.byteOffset, 40).getUint32(36, true), 0);
+  const blocks = heads.reduce((a, h) => a + bodyLength(h), 0);
   const length = head.length + blocks + tail.length;
   log.png = length;
   const { readable, writable } = new FixedLengthStream(length);
@@ -204,13 +220,40 @@ async function strips(url: URL, ctx: Loopback, log: Record<string, unknown>): Pr
     let w = writable.getWriter();
     await w.write(head);
     w.releaseLock();
-    for (const b of bodies) await b.pipeTo(writable, { preventClose: true });
+    // Each body through a length check of its own header's length, so a body of the wrong length
+    // ends the response with an error instead of a whole PNG with a bad IDAT. (A FixedLengthStream
+    // per body would check natively, but workerd does not pipe one TransformStream into another;
+    // this check is JS per chunk, and the parent logs the chunk count.)
+    // `check=0` (measurement only: what the check costs on Cloudflare) pipes the bodies unchecked;
+    // the total is still checked by the FixedLengthStream.
+    let chunks = 0;
+    for (const [k, b] of bodies.entries()) {
+      if (!checked) { await b.pipeTo(writable, { preventClose: true }); continue; }
+      const want = bodyLength(heads[k]!);
+      let got = 0;
+      const check = new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, c) {
+          chunks++;
+          got += chunk.byteLength;
+          if (got > want) c.error(new Error(`strip ${k}: body longer than its header's ${want} bytes`));
+          else c.enqueue(chunk);
+        },
+        flush(c) {
+          if (got !== want) c.error(new Error(`strip ${k}: body length ${got}, header says ${want}`));
+        },
+      });
+      await b.pipeThrough(check).pipeTo(writable, { preventClose: true });
+    }
+    console.log(JSON.stringify({ role: "parent", chunks }));
     w = writable.getWriter();
     await w.write(tail);
     await w.close();
   })().catch((e) => {
-    // A child's body that is not the length its header says ends the stream with an error.
+    // A child's body that is not the length its header says ends the stream with an error, after
+    // the 200 went out: logged as `streamError`, which run.mjs counts (`streamErrors`).
     console.log(JSON.stringify({ role: "parent", streamError: String(e).slice(0, 160) }));
+    writable.abort(e).catch(() => {});
+    for (const b of bodies) b.cancel().catch(() => {});
   });
   ctx.waitUntil?.(pump);
   return new Response(readable, { headers: { "content-type": "image/png" } });

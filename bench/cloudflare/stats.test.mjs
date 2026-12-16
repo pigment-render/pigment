@@ -209,3 +209,13 @@ test("httpErrors: answers other than 200 grouped by status, body and build, with
   ]);
   assert.deepEqual(httpErrors([]), []);
 });
+
+test("buildStripRow: stream errors after the 200, from the parents' logs", () => {
+  const items = [
+    { ev: ev(3, "ok", [{ iso: "p", role: "parent" }, { role: "parent", streamError: "Error: strip 2: body length 99, header says 100" }]), children: [] },
+    { ev: ev(2, "ok", [{ iso: "p", role: "parent" }]), children: [] },
+  ];
+  const r = buildStripRow(items, 6);
+  assert.equal(r.streamErrors, 1);
+  assert.deepEqual(r.streamErrorReasons, { "Error: strip 2: body length 99, header says 100": 1 });
+});

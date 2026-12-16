@@ -77,6 +77,7 @@ const ALL = [
   { name: "strips n=8", path: "/strips?n=8", k: 1, strips: 8 },
   { name: "strips n=6 cached", path: "/strips?n=6&child=cached", k: 1, strips: 6 },
   { name: "strips n=6 fanout", path: "/strips?n=6&child=noop", k: 1, strips: 6 },
+  { name: "strips n=6 cached nocheck", path: "/strips?n=6&child=cached&check=0", k: 1, strips: 6 },
 ];
 const ENDPOINTS = ONLY ? ALL.filter((e) => ONLY.includes(e.name)) : ALL;
 
@@ -196,6 +197,7 @@ function printStrips(rows) {
     const s = r.strips;
     console.log(`${name}: parent ${f(s.parent)}; parent wall med ${s.parentWallMedian ?? "-"}`);
     console.log(`${"".padEnd(name.length)}  child ${f(s.child)}; costliest child per request med ${s.maxChildMedian ?? "-"}`);
+    if (s.streamErrors) console.log(`${"".padEnd(name.length)}  stream errors after the 200 (cut-off bodies) ${s.streamErrors}: ${Object.entries(s.streamErrorReasons).map(([k, v]) => `${k} x${v}`).join("; ")}`);
     if (s.failedChildren) console.log(`${"".padEnd(name.length)}  failed children (the parents' logs) ${s.failedChildren}: ${Object.entries(s.failReasons).map(([k, v]) => `${k} x${v}`).join("; ")}`);
     console.log(`${"".padEnd(name.length)}  children over 10 ms ${s.over10}, killed (exceededCpu) ${s.childKilled}, parents killed ${s.parentKilled}, missing child events ${s.missingChildren}, children in the parent's isolate ${s.childSameIsolate} of ${s.child.n}, child isolates ${s.childIsolates}`);
   }
