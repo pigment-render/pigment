@@ -25,6 +25,54 @@ pub(crate) fn over(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+/// A source alpha shared by every pixel of a tile (Seedwall's grain: the colour matrix's alpha
+/// row is a constant), for [`over_const`]: `255 - alpha` over 255 as a Q15 factor `k`, kept
+/// only when `q15mulr(d, k)` (the rounding multiply `i16x8.q15mulr_sat` does) is
+/// `round(d (255 - alpha) / 255)` for every byte `d`, so the blend's bytes are [`over`]'s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConstAlpha {
+    alpha: u8,
+    k: i16,
+}
+
+impl ConstAlpha {
+    /// `None` when no Q15 factor gives [`over`]'s bytes for this alpha (alpha 0, whose factor
+    /// 2^15 does not fit, and any other the check refuses).
+    pub(crate) fn new(alpha: u8) -> Option<ConstAlpha> {
+        let ia = 255 - u32::from(alpha);
+        let k = (ia * 32768 + 127) / 255;
+        let k = i16::try_from(k).ok()?;
+        (0..=255u16)
+            .all(|d| q15mulr(d as i16, k) as u16 == u16::from(div255(d * ia as u16)))
+            .then_some(ConstAlpha { alpha, k })
+    }
+
+    /// The source alpha this blends at.
+    #[cfg(test)]
+    pub(crate) fn alpha(self) -> u8 {
+        self.alpha
+    }
+}
+
+/// One lane of `i16x8.q15mulr_sat`: `(a b + 2^14) >> 15`, saturated to i16.
+#[inline(always)]
+fn q15mulr(a: i16, b: i16) -> i16 {
+    ((i32::from(a) * i32::from(b) + (1 << 14)) >> 15).clamp(-32768, 32767) as i16
+}
+
+/// [`over`] where every source pixel's alpha is `k.alpha()`: per channel `min(255, s +
+/// q15mulr(d, k))`, which [`ConstAlpha::new`] checked is `over`'s `round(d (255 - sa) / 255)`
+/// for every `d`, so the bytes are the same. On wasm32 eight channels take one rounding
+/// multiply by a constant, where `over` spreads each pixel's alpha and divides by 255. The
+/// source pixels' alpha bytes are not read: they must all be `k.alpha()`.
+pub(crate) fn over_const(dst: &mut [u8], src: &[u8], k: ConstAlpha) {
+    let n = dst.len().min(src.len()) & !3;
+    let done = imp::bulk_const(&mut dst[..n], &src[..n], k.k);
+    for (d, &s) in dst[done..n].iter_mut().zip(&src[done..n]) {
+        *d = s.saturating_add(q15mulr(i16::from(*d), k.k) as u8);
+    }
+}
+
 /// Four pixels (one `F4` each, premultiplied RGBA in 8-bit units) packed to RGBA8 as
 /// `F4::pack4_premul` packs them, bit for bit: each channel rounded to nearest, ties to even,
 /// and saturated to 0..255 (a NaN to 0), then each colour byte taken down to at most its
@@ -322,6 +370,41 @@ mod imp {
         }
     }
 
+    /// [`super::over_const`], sixteen bytes at a time: the destination widened to i16 (bytes
+    /// fit), one rounding multiply by `k` per eight channels, narrowed back (the products are
+    /// at most 255, so nothing saturates) and added to the source, saturating. Returns how many
+    /// bytes it did.
+    pub(super) fn bulk_const(dst: &mut [u8], src: &[u8], k: i16) -> usize {
+        let n = dst.len().min(src.len()) / 16;
+        let (d16, _) = dst[..n * 16].as_chunks_mut::<16>();
+        let (s16, _) = src[..n * 16].as_chunks::<16>();
+        let kv = i16x8_splat(k);
+        let one = |d: &mut [u8; 16], s: &[u8; 16]| {
+            // SAFETY: `d` and `s` are 16 bytes each; wasm loads and stores need no alignment.
+            unsafe {
+                let dv = v128_load(d.as_ptr() as *const v128);
+                let sv = v128_load(s.as_ptr() as *const v128);
+                let lo = i16x8_q15mulr_sat(u16x8_extend_low_u8x16(dv), kv);
+                let hi = i16x8_q15mulr_sat(u16x8_extend_high_u8x16(dv), kv);
+                v128_store(
+                    d.as_mut_ptr() as *mut v128,
+                    u8x16_add_sat(sv, u8x16_narrow_i16x8(lo, hi)),
+                );
+            }
+        };
+        // Two vectors per loop step: V8's baseline compiler (Liftoff) does not unroll.
+        let (d32, d_rest) = d16.as_chunks_mut::<2>();
+        let (s32, s_rest) = s16.as_chunks::<2>();
+        for (d, s) in d32.iter_mut().zip(s32) {
+            one(&mut d[0], &s[0]);
+            one(&mut d[1], &s[1]);
+        }
+        if let ([d], [s]) = (d_rest, s_rest) {
+            one(d, s);
+        }
+        n * 16
+    }
+
     /// Four pixels at a time. Returns how many bytes it did.
     pub(super) fn bulk(dst: &mut [u8], src: &[u8]) -> usize {
         let (d16, _) = dst.as_chunks_mut::<16>();
@@ -410,6 +493,11 @@ mod imp {
 
     /// Nothing in bulk: the caller's loop does every pixel.
     pub(super) fn bulk(_dst: &mut [u8], _src: &[u8]) -> usize {
+        0
+    }
+
+    /// Nothing in bulk: the caller's loop does every channel.
+    pub(super) fn bulk_const(_dst: &mut [u8], _src: &[u8], _k: i16) -> usize {
         0
     }
 }
@@ -571,6 +659,83 @@ mod tests {
                 }))
             });
             assert_eq!(pack.premul(v), F4::pack4_premul(v));
+        }
+    }
+
+    thread_local! {
+        /// Bytes the wasm32 SIMD kernel blended in `over_const_matches_over_for_every_accepted_alpha`.
+        static SIMD_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Every destination byte, every source byte at or under alpha, at every alpha that
+    /// [`ConstAlpha::new`] accepts: [`over_const`] gives [`over`]'s bytes. Lengths that are not
+    /// a multiple of 16 bytes (the scalar tail) are covered too. Alphas it refuses keep `over`.
+    #[test]
+    fn over_const_matches_over_for_every_accepted_alpha() {
+        let mut accepted = 0;
+        for a in 0..=255u8 {
+            let Some(k) = ConstAlpha::new(a) else {
+                continue;
+            };
+            accepted += 1;
+            assert_eq!(k.alpha(), a);
+            for n in [256 * 4, 4, 12, 20, 36] {
+                let dst: Vec<u8> = (0..n).map(|i| (i * 7 % 256) as u8).collect();
+                let mut dst_all = Vec::with_capacity(256 * 4);
+                for d in 0..=255u8 {
+                    dst_all.extend_from_slice(&[d, 255 - d, d / 2, d]);
+                }
+                let dst = if n == 256 * 4 { dst_all } else { dst };
+                // Premultiplied sources: colour at most alpha, every value up to it.
+                let src: Vec<u8> = (0..n)
+                    .map(|i| {
+                        if i % 4 == 3 {
+                            a
+                        } else {
+                            (i / 4 * 13 + i % 4 * 5) as u8 % (a.saturating_add(1)).max(1)
+                        }
+                    })
+                    .collect();
+                let (mut want, mut got) = (dst.clone(), dst.clone());
+                over(&mut want, &src);
+                over_const(&mut got, &src, k);
+                assert!(want == got, "alpha {a}, {n} bytes");
+                // The kernel alone (no scalar tail) on the whole 16-byte part, so on wasm32 with
+                // simd128 the SIMD lanes are what this checks, not the scalar loop.
+                let mut bulk = dst.clone();
+                let done = imp::bulk_const(&mut bulk, &src, k.k);
+                if cfg!(all(target_arch = "wasm32", target_feature = "simd128")) {
+                    assert_eq!(done, n / 16 * 16, "the SIMD kernel ran");
+                    SIMD_CHECKED.set(SIMD_CHECKED.get() + done);
+                } else {
+                    assert_eq!(done, 0);
+                }
+                assert!(
+                    bulk[..done] == want[..done],
+                    "alpha {a}, {n} bytes, SIMD part"
+                );
+            }
+        }
+        // Most alphas take the constant path; 0 never does (its factor is 2^15).
+        assert!(accepted > 200, "{accepted}");
+        assert!(ConstAlpha::new(0).is_none());
+        if cfg!(all(target_arch = "wasm32", target_feature = "simd128")) {
+            println!(
+                "SIMD kernel checked: {accepted} alphas, {} bytes",
+                SIMD_CHECKED.get()
+            );
+        }
+    }
+
+    /// The model of `i16x8.q15mulr_sat` the check relies on, against the spec's definition
+    /// (`sat16((a b + 2^14) >> 15)`, here in i64) over the operands the blend uses.
+    #[test]
+    fn q15_model_is_the_spec() {
+        for d in 0..=255i16 {
+            for k in [0i16, 1, 128, 16384, 31483, 32767] {
+                let spec = ((i64::from(d) * i64::from(k) + (1 << 14)) >> 15).clamp(-32768, 32767);
+                assert_eq!(i64::from(q15mulr(d, k)), spec, "{d} {k}");
+            }
         }
     }
 }

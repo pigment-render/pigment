@@ -20,3 +20,13 @@ export default async function init(source) {
   }
   return (bound ??= bind(instance.exports, module));
 }
+
+// `initSync(source)`: as `init`, synchronously, from a WebAssembly.Module or the .wasm's bytes
+// (compiled here: browsers refuse a synchronous compile on the main thread past a few KB, so pass
+// a Module there). The same bound functions as `init`: whichever runs first instantiates.
+// For code that cannot await, such as a Worker's global scope (`prepare` in packages/render).
+export function initSync(source) {
+  if (bound) return bound;
+  const module = source instanceof WebAssembly.Module ? source : new WebAssembly.Module(source);
+  return (bound = bind(new WebAssembly.Instance(module, imports).exports, module));
+}
