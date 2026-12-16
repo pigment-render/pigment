@@ -48,7 +48,8 @@ describe("Pigment's own glue (no wasm-bindgen)", () => {
     const mod = new WebAssembly.Module(wasmBytes());
     expect(WebAssembly.Module.imports(mod)).toEqual([]);
     expect(WebAssembly.Module.exports(mod).map((e) => e.name).sort()).toEqual(
-      ["memory", "pg_alloc", "pg_encode_png", "pg_free", "pg_out_free", "pg_out_len", "pg_out_ptr", "pg_render", "pg_render_png"],
+      // pg_render_rows, pg_render_png_strip, pg_stitch_parts and pg_stitch_png: strips (round 23 X2).
+      ["memory", "pg_alloc", "pg_encode_png", "pg_free", "pg_out_free", "pg_out_len", "pg_out_ptr", "pg_render", "pg_render_png", "pg_render_png_strip", "pg_render_rows", "pg_stitch_parts", "pg_stitch_png"],
     );
   });
 

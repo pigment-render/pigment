@@ -168,6 +168,96 @@ pub unsafe extern "C" fn pg_encode_png(
     ))
 }
 
+// ---------- Strips (Task 11 round 23) ----------
+
+/// [`crate::render_rows_flat`] over glue-owned inputs: rows `y0..y1`.
+///
+/// # Safety
+/// Each `(ptr, len)` pair as for [`bytes`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pg_render_rows(
+    cmds: *const u8,
+    cmds_len: usize,
+    quality: u32,
+    ext: *const u8,
+    ext_len: usize,
+    meta: *const u8,
+    meta_len: usize,
+    y0: u32,
+    y1: u32,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    let (cmds, ext, meta) = unsafe {
+        (
+            bytes(cmds, cmds_len),
+            bytes(ext, ext_len),
+            bytes(meta, meta_len),
+        )
+    };
+    finish(crate::render_rows_flat(cmds, quality, ext, meta, (y0, y1)))
+}
+
+/// [`crate::render_png_strip_flat`] over glue-owned inputs. `alpha` is 0 or not.
+///
+/// # Safety
+/// Each `(ptr, len)` pair as for [`bytes`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pg_render_png_strip(
+    cmds: *const u8,
+    cmds_len: usize,
+    quality: u32,
+    ext: *const u8,
+    ext_len: usize,
+    meta: *const u8,
+    meta_len: usize,
+    encode: u32,
+    alpha: u32,
+    y0: u32,
+    y1: u32,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    let (cmds, ext, meta) = unsafe {
+        (
+            bytes(cmds, cmds_len),
+            bytes(ext, ext_len),
+            bytes(meta, meta_len),
+        )
+    };
+    finish(crate::render_png_strip_flat(
+        cmds,
+        quality,
+        ext,
+        meta,
+        encode,
+        alpha != 0,
+        (y0, y1),
+    ))
+}
+
+/// [`crate::stitch_png_flat`] over a glue-owned input (strips back to back).
+///
+/// # Safety
+/// `(all, all_len)` as for [`bytes`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_stitch_png(all: *const u8, all_len: usize) -> u32 {
+    // SAFETY: the caller's contract.
+    let all = unsafe { bytes(all, all_len) };
+    finish(crate::stitch_png_flat(all))
+}
+
+/// [`crate::stitch_parts_flat`] over a glue-owned input (strip headers back to back).
+///
+/// # Safety
+/// `(headers, headers_len)` as for [`bytes`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_stitch_parts(headers: *const u8, headers_len: usize) -> u32 {
+    // SAFETY: the caller's contract.
+    let headers = unsafe { bytes(headers, headers_len) };
+    finish(crate::stitch_parts_flat(headers))
+}
+
 #[cfg(feature = "profile")]
 mod profile {
     use pigment_render::profile;

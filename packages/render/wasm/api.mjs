@@ -26,5 +26,53 @@ export function bindApi(wasm) {
     encodePng(rgba, width, height, alpha, encode) {
       return live().encodePng(rgba, width, height, alpha, encode);
     },
+    // Strips (Task 11 round 23): see api.d.mts and src/strips.ts.
+    renderRows(cmds, quality, externals = [], y0, y1) {
+      rowsArg(y0, y1);
+      const { rgba, meta } = flattenExternals(externals);
+      return live().renderRowsFlat(cmds, qualityName(quality), rgba, meta, y0, y1);
+    },
+    renderPngStrip(cmds, quality, externals = [], encode, alpha, y0, y1) {
+      rowsArg(y0, y1);
+      const { rgba, meta } = flattenExternals(externals);
+      return live().renderPngStripFlat(cmds, qualityName(quality), rgba, meta, encode, alpha, y0, y1);
+    },
+    stitchPng(strips) {
+      return live().stitchPng(joinBytes(stripList(strips)));
+    },
+    stitchParts(strips) {
+      const list = stripList(strips);
+      // Only the headers go to WASM: check here that each strip holds the blocks its header counts.
+      for (const s of list)
+        if (new DataView(s.buffer, s.byteOffset, STRIP_HEADER).getUint32(36, true) !== s.length - STRIP_HEADER)
+          throw new Error("strip: not a Pigment strip, or cut short");
+      const out = live().stitchParts(joinBytes(list.map((s) => s.subarray(0, STRIP_HEADER))));
+      const n = new DataView(out.buffer, out.byteOffset, out.byteLength).getUint32(0, true);
+      return { head: out.subarray(4, 4 + n), tail: out.subarray(4 + n), bodies: list.map((s) => s.subarray(STRIP_HEADER)) };
+    },
   };
+}
+
+// A strip's header length (crates/pigment-render/src/encode.rs, STRIP_HEADER).
+const STRIP_HEADER = 40;
+
+function rowsArg(y0, y1) {
+  if (!Number.isInteger(y0) || !Number.isInteger(y1) || y0 < 0 || y1 > 0xffffffff || y0 >= y1)
+    throw new Error(`rows must be integers with 0 <= y0 < y1, got ${y0}..${y1}`);
+}
+
+function stripList(strips) {
+  if (!Array.isArray(strips) || strips.length === 0) throw new Error("strips: give a non-empty array of strips");
+  for (const s of strips)
+    if (!(s instanceof Uint8Array) || s.length < STRIP_HEADER) throw new Error("strips: each must be a Uint8Array strip from renderPngStrip");
+  return strips;
+}
+
+function joinBytes(parts) {
+  let n = 0;
+  for (const p of parts) n += p.length;
+  const out = new Uint8Array(n);
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
 }

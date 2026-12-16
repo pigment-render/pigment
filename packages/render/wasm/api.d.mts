@@ -16,6 +16,17 @@ export interface PigmentApi {
   renderPng(cmds: Uint8Array, quality: QualityArg, externals: ExternalImage[], encode: "small" | "speed", alpha: boolean): Uint8Array;
   /** Encodes premultiplied RGBA8 as PNG. */
   encodePng(rgba: Uint8Array, width: number, height: number, alpha: boolean, encode: "small" | "speed"): Uint8Array;
+  /** Rows `y0..y1` of `render`'s pixels, exactly the same bytes (`width * (y1 - y0) * 4`). */
+  renderRows(cmds: Uint8Array, quality: QualityArg, externals: ExternalImage[] | undefined, y0: number, y1: number): Uint8Array;
+  /** Rows `y0..y1` as a strip of the picture's PNG: `stitchPng` of every strip in row order is the whole PNG. */
+  renderPngStrip(cmds: Uint8Array, quality: QualityArg, externals: ExternalImage[], encode: "small" | "speed", alpha: boolean, y0: number, y1: number): Uint8Array;
+  /** One PNG from strips (row order, covering every row once), their deflate blocks copied as they are. */
+  stitchPng(strips: Uint8Array[]): Uint8Array;
+  /**
+   * The PNG as parts, without copying the strips' blocks: `head`, then each of `bodies` (views of the strips), then `tail`.
+   * Only the strips' 40-byte headers cross into WASM.
+   */
+  stitchParts(strips: Uint8Array[]): { head: Uint8Array; tail: Uint8Array; bodies: Uint8Array[] };
 }
 
 /** Renews (in place) an instance the glue marks `broken` (a call that trapped or was stopped mid-way) before the next call. */

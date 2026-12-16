@@ -3,7 +3,8 @@
 // module) into packages/render/wasm/{node,web,profile}/pigment_wasm.js.
 //
 // bind(exports) gives the functions packages/render/wasm/api.mjs calls: renderFlat, renderPngFlat
-// and encodePng (plus profileTake and profileStages in the profile build). Each call copies its
+// and encodePng, the strip functions renderRowsFlat, renderPngStripFlat, stitchPng and stitchParts
+// (plus profileTake and profileStages in the profile build). Each call copies its
 // inputs into linear memory (pg_alloc), calls the export, copies the output out, and frees it all.
 // A nonzero status means the output is an error message: it is thrown as an Error. A call that
 // does not return (a trap, or the runtime stopping it) marks the instance `broken`; `renew()`
@@ -86,6 +87,26 @@ function bind(x, module) {
       // As in renderPngFlat: coerced before the call.
       const w = +width, h = +height, af = +alpha;
       return call((p, l) => x.pg_encode_png(p, l, w, h, af, ec), [rgba]);
+    },
+    // Strips (Task 11 round 23): rows y0..y1 of a picture, a strip of its PNG, and the stitch.
+    renderRowsFlat(cmds, q, extRgba, extMeta, y0, y1) {
+      const qc = quality(q);
+      const [a, b] = [+y0 >>> 0, +y1 >>> 0];
+      const fn = (cp, cl, ap, al, bp, bl) => x.pg_render_rows(cp, cl, qc, ap, al, bp, bl, a, b);
+      return call(fn, [cmds, extRgba, meta32(extMeta)]);
+    },
+    renderPngStripFlat(cmds, q, extRgba, extMeta, encode, alpha, y0, y1) {
+      const ec = encoding(encode);
+      const qc = quality(q);
+      const [af, a, b] = [+alpha, +y0 >>> 0, +y1 >>> 0];
+      const fn = (cp, cl, ap, al, bp, bl) => x.pg_render_png_strip(cp, cl, qc, ap, al, bp, bl, ec, af, a, b);
+      return call(fn, [cmds, extRgba, meta32(extMeta)]);
+    },
+    stitchPng(all) {
+      return call((p, l) => x.pg_stitch_png(p, l), [all]);
+    },
+    stitchParts(headers) {
+      return call((p, l) => x.pg_stitch_parts(p, l), [headers]);
     },
   };
   // True once a call has not returned (see `busy`).

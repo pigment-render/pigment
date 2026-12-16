@@ -108,6 +108,92 @@ pub fn encode_png_flat(
     encode_png(rgba, width, height, alpha, mode).map_err(|e| e.to_string())
 }
 
+// ---------- Strips (Task 11 round 23): one picture rendered in rows, stitched into one PNG ----------
+
+/// Rows `y0..y1` of [`render_flat`]'s pixels, exactly (`pigment_render::render_rows`).
+pub fn render_rows_flat(
+    cmds: &[u8],
+    q: u32,
+    ext_rgba: &[u8],
+    ext_meta: &[u8],
+    rows: (u32, u32),
+) -> Result<Vec<u8>, String> {
+    let q = quality(q)?;
+    let externals = parse_externals(ext_rgba, ext_meta)?;
+    Ok(pigment_render::render_rows(cmds, q, &externals, rows)
+        .map_err(|e| e.to_string())?
+        .rgba)
+}
+
+/// Rows `y0..y1` as a strip of the picture's PNG (`pigment_render::render_png_strip`).
+pub fn render_png_strip_flat(
+    cmds: &[u8],
+    q: u32,
+    ext_rgba: &[u8],
+    ext_meta: &[u8],
+    encode: u32,
+    alpha: bool,
+    rows: (u32, u32),
+) -> Result<Vec<u8>, String> {
+    let mode = mode(encode)?;
+    let q = quality(q)?;
+    let externals = parse_externals(ext_rgba, ext_meta)?;
+    pigment_render::render_png_strip(cmds, q, &externals, alpha, mode, rows)
+        .map_err(|e| e.to_string())
+}
+
+/// Splits strips laid back to back (each a header and its blocks, as `render_png_strip_flat`
+/// makes them) into one slice per strip.
+fn split_strips(all: &[u8]) -> Result<Vec<&[u8]>, String> {
+    use pigment_render::encode::{STRIP_HEADER, StripError, strip_info};
+    let mut out = Vec::new();
+    let mut rest = all;
+    while !rest.is_empty() {
+        let head = rest
+            .get(..STRIP_HEADER)
+            .ok_or_else(|| StripError::Format.to_string())?;
+        let body = u32::from_le_bytes([head[36], head[37], head[38], head[39]]) as usize;
+        let n = STRIP_HEADER
+            .checked_add(body)
+            .filter(|&n| n <= rest.len())
+            .ok_or_else(|| StripError::Format.to_string())?;
+        strip_info(&rest[..n]).map_err(|e| e.to_string())?;
+        out.push(&rest[..n]);
+        rest = &rest[n..];
+    }
+    Ok(out)
+}
+
+/// One PNG from strips laid back to back, in row order (`pigment_render::encode::stitch_png`).
+pub fn stitch_png_flat(all: &[u8]) -> Result<Vec<u8>, String> {
+    let strips = split_strips(all)?;
+    pigment_render::encode::stitch_png(&strips).map_err(|e| e.to_string())
+}
+
+/// The PNG's bytes around the strips' blocks, from the strips' headers alone (laid back to back,
+/// [`pigment_render::encode::STRIP_HEADER`] bytes each, in row order): the head's length as a
+/// little-endian `u32`, the head, the tail (`pigment_render::encode::stitch_parts`). The PNG is
+/// the head, each strip's blocks, the tail; the caller joins them without copying the blocks
+/// through WASM memory.
+pub fn stitch_parts_flat(headers: &[u8]) -> Result<Vec<u8>, String> {
+    use pigment_render::encode::{STRIP_HEADER, StripError, StripInfo, stitch_parts, strip_head};
+    let (heads, rest) = headers.as_chunks::<STRIP_HEADER>();
+    if !rest.is_empty() {
+        return Err(StripError::Format.to_string());
+    }
+    let infos = heads
+        .iter()
+        .map(|h| strip_head(h))
+        .collect::<Result<Vec<StripInfo>, StripError>>()
+        .map_err(|e| e.to_string())?;
+    let (head, tail) = stitch_parts(&infos).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(4 + head.len() + tail.len());
+    out.extend_from_slice(&(head.len() as u32).to_le_bytes());
+    out.extend_from_slice(&head);
+    out.extend_from_slice(&tail);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +237,36 @@ mod tests {
         assert!(matches!(mode(0), Ok(EncodeMode::Small)));
         assert!(matches!(mode(1), Ok(EncodeMode::Speed)));
         assert!(mode(2).is_err());
+    }
+
+    /// Strips laid back to back stitch to the same PNG as the parts from their headers, with the
+    /// blocks between; malformed input is an error.
+    #[test]
+    fn strips_stitch_whole_and_as_parts() {
+        use pigment_render::encode::STRIP_HEADER;
+        let s = pigment_render::scenes::nebula_violet(40, 30);
+        let strip = |r| render_png_strip_flat(&s.cmds, 2, &[], &[], 1, false, r).unwrap();
+        let (a, b) = (strip((0, 13)), strip((13, 30)));
+        let all = [a.clone(), b.clone()].concat();
+        let png = stitch_png_flat(&all).unwrap();
+        let heads = [&a[..STRIP_HEADER], &b[..STRIP_HEADER]].concat();
+        let parts = stitch_parts_flat(&heads).unwrap();
+        let n = u32::from_le_bytes(parts[..4].try_into().unwrap()) as usize;
+        let joined = [
+            &parts[4..4 + n],
+            &a[STRIP_HEADER..],
+            &b[STRIP_HEADER..],
+            &parts[4 + n..],
+        ]
+        .concat();
+        assert_eq!(joined, png);
+        let rows = render_rows_flat(&s.cmds, 2, &[], &[], (13, 30)).unwrap();
+        assert_eq!(rows.len(), 40 * 17 * 4);
+        assert!(stitch_png_flat(&all[..all.len() - 1]).is_err());
+        assert!(stitch_png_flat(&all[..10]).is_err());
+        assert!(stitch_png_flat(&[]).is_err());
+        assert!(stitch_parts_flat(&heads[..STRIP_HEADER + 1]).is_err());
+        assert!(render_rows_flat(&s.cmds, 2, &[], &[], (5, 5)).is_err());
+        assert!(render_png_strip_flat(&s.cmds, 9, &[], &[], 1, false, (0, 1)).is_err());
     }
 }
