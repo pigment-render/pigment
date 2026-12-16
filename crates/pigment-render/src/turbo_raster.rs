@@ -670,32 +670,23 @@ pub(crate) fn star(
     if !(r - l <= side && b - t <= side) {
         return false;
     }
-    // The start, then each cubic's three points (`ellipse_within`'s arcs).
-    let mut pts = [Point::zero(); 1 + 3 * 8];
-    pts[0] = Point::from_xy(cx + rx, cy);
+    // The start, then each cubic's three points (`ellipse_within`'s arcs): `crate::arc::to_cubics`'
+    // points in f32, mostly with no trig (`crate::arc::quarter`).
+    let mut xy = [(0.0f32, 0.0f32); 1 + 3 * 8];
+    xy[0] = (cx + rx, cy);
     let mut n = 1;
-    for (x, y) in [(cx, cy + ry), (cx - rx, cy), (cx, cy - ry), (cx + rx, cy)] {
-        let last = pts[n - 1];
-        let curved = crate::arc::to_cubics(
-            (f64::from(last.x), f64::from(last.y)),
-            (f64::from(x), f64::from(y)),
-            (f64::from(rx), f64::from(ry)),
-            0.0,
-            false,
-            true,
-            0.1,
-            |p1, p2, p| {
-                for q in [p1, p2, p] {
-                    if let Some(slot) = pts.get_mut(n) {
-                        *slot = Point::from_xy(q.0 as f32, q.1 as f32);
-                    }
-                    n += 1;
-                }
-            },
-        );
-        if !curved || n > pts.len() {
+    for to in [(cx, cy + ry), (cx - rx, cy), (cx, cy - ry), (cx + rx, cy)] {
+        let Some(k) = crate::arc::quarter(xy[n - 1], to, (rx, ry), &mut xy[n..]) else {
+            return false;
+        };
+        n += k;
+        if n > xy.len() {
             return false;
         }
+    }
+    let mut pts = [Point::zero(); 1 + 3 * 8];
+    for (p, &(x, y)) in pts.iter_mut().zip(&xy[..n]) {
+        *p = Point::from_xy(x, y);
     }
     let pts = &mut pts[..n];
     ts.map_points(pts);
@@ -1105,6 +1096,7 @@ mod tests {
         let mut rng = Rng::new(20.3);
         let (w, h) = (64u32, 48u32);
         let (mut taken, mut declined) = (0, 0);
+        crate::arc::FAST.set((0, 0));
         for i in 0..40_000 {
             let rx = 0.02 + 14.0 * rng.next().powi(3) as f32;
             let ry = if i % 3 == 0 {
@@ -1175,6 +1167,10 @@ mod tests {
         }
         println!("{taken} stars byte-identical, {declined} declined");
         assert!(taken > 20_000 && declined < taken / 20);
+        // The circles' quarters mostly come from `crate::arc::quarter`'s own (trig-free) path.
+        let (fast, slow) = crate::arc::FAST.get();
+        println!("{fast} quarters trig-free, {slow} from to_cubics");
+        assert!(fast > 60_000 && slow < fast / 2, "{fast} {slow}");
     }
 
     /// The covering radial from the table stays within two levels of tiny-skia's (`raster`'s
