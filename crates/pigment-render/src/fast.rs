@@ -404,6 +404,7 @@ fn grid_planes(
                 oy: 0,
                 scale: 1,
                 float: None,
+                rows: None,
             };
             draw_ops(ops, &mut tgt, t, ctx, pool)?;
         }
@@ -446,6 +447,7 @@ fn grid_planes(
             oy: b.y0 as i32,
             scale: 1,
             float: None,
+            rows: None,
         };
         draw_ops(ops, &mut tgt, user, ctx, pool)?;
         if linear {
@@ -1319,6 +1321,7 @@ pub(crate) fn group_layer(
             oy: lb.y0 as i32,
             scale: tgt.scale,
             float: None,
+            rows: None,
         };
         // Into a transparent layer, so the merge's source-over is a plain write; flat layers keep
         // their colour through the colour space round trip, so only general ones convert.
@@ -1436,6 +1439,7 @@ fn exact_strip(
             oy: ext.y0 as i32,
             scale: 1,
             float: None,
+            rows: None,
         };
         draw_ops(children, &mut et, user, ctx, pool)?;
     }
@@ -1545,6 +1549,16 @@ fn merge_onto(
     };
     let (x_lo, x_hi) = span(b.x0, b.x1, ox, tw);
     let (y_lo, y_hi) = span(b.y0, b.y1, oy, th);
+    // A strip's window: only its rows (each target row is made on its own from the grid rows
+    // its taps read, so they are the whole merge's rows).
+    let (y_lo, y_hi, f_row0) = match tgt.rows {
+        Some((r0, r1)) => (
+            y_lo.max(i64::from(r0)),
+            y_hi.min(i64::from(r1)),
+            i64::from(r0),
+        ),
+        None => (y_lo, y_hi, 0),
+    };
     if x_lo >= x_hi || y_lo >= y_hi {
         return;
     }
@@ -1757,7 +1771,8 @@ fn merge_onto(
                 edge,
             })
         };
-        let start = y as usize * tw as usize + x_lo as usize;
+        // Float cells hold the window's rows only (`Target::rows`).
+        let start = (y - f_row0) as usize * tw as usize + x_lo as usize;
         if one_flat && let Some(f) = float.as_deref_mut() {
             // One flat layer onto float cells: straight onto them (see `flat_over`).
             if let Some(row) = row_layer(0) {
@@ -2377,6 +2392,7 @@ fn noise_planes(
     alpha: &[f32],
     b: Bounds,
     user: geom::Transform,
+    want: Option<&[bool]>,
 ) -> Result<Vec<Vec<Vec<f32>>>, Error> {
     let (sx, sy) = user.get_scale();
     let (sx, sy) = (f64::from(sx), f64::from(sy));
@@ -2486,6 +2502,10 @@ fn noise_planes(
     );
     let zero = F4::splat(0.0);
     for j in 0..g.gh {
+        if want.is_some_and(|w| !w[j]) {
+            // A strip's window does not reach this row (`window_rows`): it stays 0.
+            continue;
+        }
         let row = &alpha[j * g.gw..(j + 1) * g.gw];
         // The first and last cells where the shape shows, four at a time (the padding is 0).
         sa_row[..g.gw].copy_from_slice(row);
@@ -2890,6 +2910,81 @@ fn layer_step(blur: f32) -> usize {
     }
 }
 
+/// A strip's window (`Target::rows` on the coarse frame's cells): the rows of the noise grid
+/// `g` that the layers on it (blurred by `blurs`) need computed for that window to come out as
+/// the whole frame's, or `None` for every row (no window). Every other row is left 0 and nothing
+/// that is kept reads it:
+///
+/// - the rows the merge's taps read for the window's rows, grown by the blur passes' reach (the
+///   grid blur is a sum of taps per pass: a row depends on rows within its kernels' radii, the
+///   same with Turbo's passes or without, folded or not);
+/// - when the rows above come within twice that reach and a few cells of the box's top or
+///   bottom, that whole band, where the edge extrapolation (`extend_edges_by`, from the first
+///   and last rows whose share of the box, or its blurred profile, is large enough) reads and
+///   writes; otherwise the band's rows where the shape shows at all (the choices below read every
+///   cell of the rows near the top and bottom);
+/// - every row where the shape shows (alpha above 0) in a cell the data-dependent choices read:
+///   the cells near the box's sides and the partly inside ones (`reaches_edge`,
+///   `Inside::partial_cells_empty`). A layer's value is 0 wherever the shape's alpha is, so the
+///   rows left out hold 0 there in the whole frame too, and each choice comes out the same.
+fn window_rows(
+    tgt: &Target,
+    g: &Grid,
+    alpha: &[f32],
+    inside: &Inside,
+    blurs: &[f32],
+) -> Option<Vec<bool>> {
+    let (r0, r1) = tgt.rows?;
+    let (gw, gh) = (g.gw, g.gh);
+    // The farthest reach of any layer's passes, Turbo's or the full ones, plus the cell
+    // `reaches_edge` adds.
+    let reach = blurs
+        .iter()
+        .flat_map(|&b| [false, true].map(|t| pass_kernels(b, g.s, t)))
+        .map(|ks| ks.iter().map(|k| k.len() / 2).sum::<usize>())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    // The window's device rows, then the grid rows the taps read (two cells either side of a
+    // row's centre, one more for rounding).
+    let k = i64::from(tgt.scale);
+    let (d0, d1) = (
+        i64::from(tgt.oy) + i64::from(r0) * k,
+        i64::from(tgt.oy) + i64::from(r1) * k,
+    );
+    let row_of = |d: i64| ((d as f64 - g.y0) / g.s as f64).floor() as i64;
+    let lo = row_of(d0) - 3 - reach as i64;
+    let hi = row_of(d1) + 3 + reach as i64;
+    // The first and last valid rows of the extrapolation sit within a reach of the box's edge;
+    // with the rows they read through the blur, twice the reach, and a few cells to spare.
+    let edge = (2 * reach + 4) as i64;
+    let band = |j: i64| j < inside.y_lo as i64 + edge || j + edge >= inside.y_hi as i64;
+    // The window reaches the band at the box's top or bottom: the whole band is kept.
+    let near_edge = (lo..=hi).any(band);
+    // Columns the choices read: near the sides (`reaches_edge`) and partly inside.
+    let near = |i: usize| {
+        i < inside.x_lo + reach
+            || i + reach >= inside.x_hi
+            || (inside.x[i] > 0.0 && inside.x[i] < 1.0)
+    };
+    let cols: Vec<usize> = (0..gw).filter(|&i| near(i)).collect();
+    let want = (0..gh)
+        .map(|j| {
+            let row = &alpha[j * gw..(j + 1) * gw];
+            let j = j as i64;
+            if (lo..=hi).contains(&j) || (near_edge && band(j)) {
+                true
+            } else if band(j) {
+                // The choices read every cell of a row near the top or bottom.
+                row.iter().any(|&a| a > 0.0)
+            } else {
+                cols.iter().any(|&i| row[i] > 0.0)
+            }
+        })
+        .collect::<Vec<bool>>();
+    Some(want)
+}
+
 #[cfg(feature = "measure")]
 thread_local! {
     /// Direct blob masks made on a grid coarser than the layers' shared one, on this thread
@@ -3079,7 +3174,10 @@ pub(crate) fn noise_layers(
             .flat_map(|o| (0..4).flat_map(move |r| o.matrix[r * 5..r * 5 + 3].iter()))
             .fold(0.0f32, |a, v| a.max(v.abs()));
         let ls: Vec<&NoiseLayer> = group.iter().map(|&k| &opts.layers[k]).collect();
-        let planes = noise_planes(src, &ls, g, NOISE_SAMPLES.min(s), gain, alpha, b, user)?;
+        let blurs: Vec<f32> = ls.iter().map(|l| l.blur).collect();
+        let want = window_rows(tgt, g, alpha, &Inside::new(g, b), &blurs);
+        let q = NOISE_SAMPLES.min(s);
+        let planes = noise_planes(src, &ls, g, q, gain, alpha, b, user, want.as_deref())?;
         for (k, p) in group.into_iter().zip(planes) {
             made[k] = Some(p);
         }
@@ -3417,6 +3515,7 @@ mod tests {
                     oy: 0,
                     scale: 1,
                     float: None,
+                    rows: None,
                 };
                 draw_ops(ops, &mut tgt, t.own(), ctx, pool)?;
             }
@@ -3455,6 +3554,7 @@ mod tests {
                 oy: b.y0 as i32,
                 scale: 1,
                 float: None,
+                rows: None,
             };
             draw_ops(ops, &mut tgt, user.own(), ctx, pool)?;
             if linear {
@@ -5179,7 +5279,7 @@ mod tests {
             .flat_map(|o| (0..4).flat_map(move |r| o.matrix[r * 5..r * 5 + 3].iter()))
             .fold(0.0f32, |a, v| a.max(v.abs()));
         let q = NOISE_SAMPLES.min(g.s);
-        let got = noise_planes(src, &ls, g, q, gain, alpha, b, user.own()).unwrap();
+        let got = noise_planes(src, &ls, g, q, gain, alpha, b, user.own(), None).unwrap();
         let want = noise_planes_reference(src, &ls, g, q, gain, alpha, b, user).unwrap();
         assert_eq!(got.len(), want.len(), "{what}");
         for (k, (gl, wl)) in got.iter().zip(&want).enumerate() {

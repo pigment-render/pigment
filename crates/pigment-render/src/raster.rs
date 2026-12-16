@@ -830,7 +830,9 @@ pub(crate) fn fill_cover(pm: &mut geom::PixmapMut, g: &Radial, under: Option<[u8
             d.add(k255).mul(inv256).floor().to_array()
         })
     });
-    for (y, row) in pm.data_mut().chunks_exact_mut(w * 4).enumerate() {
+    let rows = crate::render::cover_rows(pm.height() as usize);
+    let data = &mut pm.data_mut()[rows.start * w * 4..rows.end * w * 4];
+    for (y, row) in (rows.start..).zip(data.chunks_exact_mut(w * 4)) {
         let fy = y as f32 + 0.5;
         let (row_x, row_y) = (F4::splat(fy * m.kx + m.tx), F4::splat(fy * m.sy + m.ty));
         let (quads, rest) = row.as_chunks_mut::<16>();
@@ -893,7 +895,10 @@ pub(crate) fn fill_cover(pm: &mut geom::PixmapMut, g: &Radial, under: Option<[u8
 /// that [`covers`] the pixmap (its memset for an opaque colour, else `source_over_rgba`).
 pub(crate) fn fill_cover_solid(pm: &mut geom::PixmapMut, color: geom::Color) {
     let s = premultiplied(color);
-    solid_span(pm.data_mut().as_chunks_mut::<4>().0, s, color.is_opaque());
+    let w = pm.width() as usize;
+    let rows = crate::render::cover_rows(pm.height() as usize);
+    let data = &mut pm.data_mut()[rows.start * w * 4..rows.end * w * 4];
+    solid_span(data.as_chunks_mut::<4>().0, s, color.is_opaque());
 }
 
 // ---- fixed point (tiny-skia `fixed_point.rs`, `math.rs`) ----

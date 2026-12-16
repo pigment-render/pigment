@@ -122,3 +122,88 @@ export function buildRow(ep, items) {
   if (ep.k > 1 && okCpu.length) { row.perRenderMedian = r1(row.okMedian / ep.k); row.perRenderMin = r1(Math.min(...okCpu) / ep.k); }
   return row;
 }
+
+// ---- Strips (Task 11 round 23 X2) ----
+
+/** A strip child's request id (`<parent id>.c<k>`, as worker.ts's /strips makes it): its parent and index. */
+export function childId(id) {
+  const m = /^(.+)\.c(\d+)$/.exec(id ?? "");
+  return m ? { parent: m[1], k: Number(m[2]) } : undefined;
+}
+
+/**
+ * The strips endpoint's figures. `items`: one per request sent, { ev (the parent's tail event or
+ * undefined), children (the tail events of its child invocations) }; `n` is the strips asked for.
+ * The Free plan's 10 ms applies per invocation, if Cloudflare counts each child on its own: that is
+ * what these figures show (`over10`, `childKilled`).
+ */
+export function buildStripRow(items, n) {
+  const parents = items.map((i) => i.ev).filter(Boolean);
+  const kids = items.flatMap((i) => i.children ?? []);
+  const maxChild = items.filter((i) => i.children?.length).map((i) => Math.max(...i.children.map((e) => e.cpuTime)));
+  // Children the parent saw fail (`failed: [{ k, status, error }]` in its log): their tail events may
+  // be missing too, so the parent's word is the count.
+  let failedChildren = 0;
+  const failReasons = {};
+  for (const i of items) {
+    for (const f of (i.ev && mergeLogs(i.ev.logs)?.failed) ?? []) {
+      failedChildren++;
+      const key = `${f.status} ${String(f.error).slice(0, 80)}`;
+      failReasons[key] = (failReasons[key] ?? 0) + 1;
+    }
+  }
+  // Pump errors after the 200 went out (a child body not the length its header says): the client got a
+  // cut-off body. The parent logs `streamError` from its waitUntil.
+  let streamErrors = 0;
+  const streamErrorReasons = {};
+  for (const i of items) {
+    const e = i.ev && mergeLogs(i.ev.logs)?.streamError;
+    if (!e) continue;
+    streamErrors++;
+    const key = String(e).slice(0, 80);
+    streamErrorReasons[key] = (streamErrorReasons[key] ?? 0) + 1;
+  }
+  let same = 0;
+  for (const i of items) {
+    const p = i.ev && mergeLogs(i.ev.logs)?.iso;
+    for (const c of i.children ?? []) if (p && mergeLogs(c.logs)?.iso === p) same++;
+  }
+  return {
+    parent: summarize(parents.map((e) => e.cpuTime)),
+    child: summarize(kids.map((e) => e.cpuTime)),
+    maxChild,
+    maxChildMedian: percentile(maxChild, 0.5),
+    childKilled: kids.filter((e) => e.outcome === "exceededCpu").length,
+    parentKilled: parents.filter((e) => e.outcome === "exceededCpu").length,
+    over10: kids.filter((e) => e.cpuTime > 10).length,
+    missingChildren: items.reduce((a, i) => a + Math.max(0, n - (i.children?.length ?? 0)), 0),
+    childSameIsolate: same,
+    childIsolates: new Set(kids.map((e) => mergeLogs(e.logs)?.iso).filter(Boolean)).size,
+    parentWallMedian: percentile(parents.map((e) => e.wallTime), 0.5),
+    failedChildren,
+    failReasons,
+    streamErrors,
+    streamErrorReasons,
+  };
+}
+
+/**
+ * Requests answered with something other than 200, or not at all, grouped by status, the start of the
+ * body and the `x-pigment-build` header, with the rounds they were sent in (an old version answering
+ * early in a run, during a rollout, shows as its build in the first rounds). `items`: { status, round,
+ * note (body start), build, error }.
+ */
+export function httpErrors(items) {
+  const groups = new Map();
+  for (const i of items) {
+    let key;
+    if (i.error) key = `fetch failed: ${String(i.error).slice(0, 80)}`;
+    else if (i.status !== undefined && i.status !== 200) key = `${i.status} ${JSON.stringify(i.note ?? "")} build ${i.build ?? "-"}`;
+    else continue;
+    const g = groups.get(key) ?? { key, count: 0, rounds: [] };
+    g.count++;
+    g.rounds.push(i.round);
+    groups.set(key, g);
+  }
+  return [...groups.values()];
+}
