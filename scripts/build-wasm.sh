@@ -3,6 +3,9 @@
 # .wasm (`pigment_wasm_bg.wasm`, optimised by wasm-opt straight from cargo's output) and Pigment's
 # own JS glue (`pigment_wasm.js`, joined from crates/pigment-wasm/js/: glue.js plus web.js or
 # node.js). No wasm-bindgen. The outputs are generated and gitignored.
+# It also builds the nebula variant (feature `nebula`: the same renderer plus Seedwall's nebula
+# generator, `pg_nebula`) into packages/render/wasm/nebula/{web,node}/, in its own target folder,
+# for `@pigment/render/nebula`; the default build has none of the nebula code.
 # `--profile` instead builds the Node build with the `profile` feature (per-stage times, for
 # bench/perf.mjs) into packages/render/wasm/profile/, in its own target folder.
 set -e
@@ -59,3 +62,14 @@ cp "$OUT/web/pigment_wasm_bg.wasm" "$OUT/node/pigment_wasm_bg.wasm"
 cat "$JS/glue.js" "$JS/web.js" > "$OUT/web/pigment_wasm.js"
 node_glue "$OUT/node"
 ls -l "$OUT/web/pigment_wasm_bg.wasm"
+# The nebula variant.
+RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_DIR=target/nebula build -p pigment-wasm \
+  --features nebula --profile wasm-release --target wasm32-unknown-unknown
+NOUT="$OUT/nebula"
+rm -rf "$NOUT"
+mkdir -p "$NOUT/web" "$NOUT/node"
+opt target/nebula/wasm32-unknown-unknown/wasm-release/pigment_wasm.wasm "$NOUT/web/pigment_wasm_bg.wasm"
+cp "$NOUT/web/pigment_wasm_bg.wasm" "$NOUT/node/pigment_wasm_bg.wasm"
+cat "$JS/glue.js" "$JS/web.js" > "$NOUT/web/pigment_wasm.js"
+node_glue "$NOUT/node"
+ls -l "$NOUT/web/pigment_wasm_bg.wasm"

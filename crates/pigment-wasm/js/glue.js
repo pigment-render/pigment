@@ -3,7 +3,8 @@
 // module) into packages/render/wasm/{node,web,profile}/pigment_wasm.js.
 //
 // bind(exports) gives the functions packages/render/wasm/api.mjs calls: renderFlat, renderPngFlat,
-// encodePng and nebulaFlat (plus profileTake and profileStages in the profile build). Each call copies its
+// encodePng and nebulaFlat (pg_nebula: the nebula build only; plus profileTake and profileStages
+// in the profile build). Each call copies its
 // inputs into linear memory (pg_alloc), calls the export, copies the output out, and frees it all.
 // A nonzero status means the output is an error message: it is thrown as an Error. A call that
 // does not return (a trap, or the runtime stopping it) marks the instance `broken`; `renew()`
@@ -39,8 +40,8 @@ function bind(x, module) {
     throw new TypeError(`input ${i} must be a Uint8Array or an array of bytes, got ${a === null ? "null" : Array.isArray(a) ? "an array" : typeof a}`);
   };
   // Copies each input into memory, calls f(ptr, len, ...per input, ...rest), frees the inputs,
-  // and returns the output or throws it.
-  const call = (f, inputs, ...rest) => {
+  // and returns [status, output]. Status 1: the output is an error message, thrown here.
+  const invoke = (f, inputs, ...rest) => {
     if (busy) throw new Error("Pigment: this WASM instance stopped mid-call earlier and cannot be used again");
     const bytes = inputs.map(bytesOf);
     busy = true;
@@ -55,7 +56,13 @@ function bind(x, module) {
     const o = out();
     for (let i = 0; i < held.length; i += 2) x.pg_free(held[i], held[i + 1]);
     busy = false;
-    if (status) throw new Error(utf8.decode(o));
+    if (status === 1) throw new Error(utf8.decode(o));
+    return [status, o];
+  };
+  // As `invoke` for the exports whose only statuses are 0 (ok) and 1 (error): the output.
+  const call = (f, inputs, ...rest) => {
+    const [status, o] = invoke(f, inputs, ...rest);
+    if (status !== 0) throw new Error(`Pigment: unexpected status ${status}`);
     return o;
   };
   const code = (table, v, what) => {
@@ -96,26 +103,16 @@ function bind(x, module) {
   // crates/pigment-wasm/src/lib.rs `nebula_scene_bytes` (asked for, or because it has text).
   // The same protocol as `call`, with pg_nebula's third status (2: the scene).
   api.nebulaFlat = (params, preset, frame, outKind, q, encode, alpha) => {
+    if (!x.pg_nebula) throw new Error("Pigment: this build has no nebula: load it with @pigment/render/nebula");
     const qc = quality(q);
     const ec = encoding(encode);
+    // Coerced before the call, as in renderPngFlat.
     const f = Array.from(frame, (v) => +v);
     if (f.length !== 6) throw new Error("nebula: frame needs 6 numbers");
     const ok = +outKind, af = +alpha;
-    if (busy) throw new Error("Pigment: this WASM instance stopped mid-call earlier and cannot be used again");
-    const bytes = [params, preset].map(bytesOf);
-    busy = true;
-    const held = [];
-    for (const a of bytes) {
-      const p = x.pg_alloc(a.length) >>> 0;
-      held.push(p, a.length);
-      mem().set(a, p);
-    }
-    const status = x.pg_nebula(held[0], held[1], held[2], held[3], f[0], f[1], f[2], f[3], f[4], f[5], ok, qc, ec, af);
-    const o = out();
-    for (let i = 0; i < held.length; i += 2) x.pg_free(held[i], held[i + 1]);
-    busy = false;
-    if (status === 1) throw new Error(utf8.decode(o));
-    return { scene: status === 2, bytes: o };
+    const fn = (pp, pl, sp, sl) => x.pg_nebula(pp, pl, sp, sl, f[0], f[1], f[2], f[3], f[4], f[5], ok, qc, ec, af);
+    const [status, bytes] = invoke(fn, [params, preset]);
+    return { scene: status === 2, bytes };
   };
   // True once a call has not returned (see `busy`).
   Object.defineProperty(api, "broken", { get: () => busy });

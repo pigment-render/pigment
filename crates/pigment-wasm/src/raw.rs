@@ -23,10 +23,14 @@ thread_local! {
 
 /// Stores a result in the output slot; returns the status code for the glue.
 fn finish(r: Result<Vec<u8>, String>) -> u32 {
-    let (bytes, status) = match r {
-        Ok(v) => (v, 0),
-        Err(e) => (e.into_bytes(), 1),
-    };
+    match r {
+        Ok(v) => finish_with(v, 0),
+        Err(e) => finish_with(e.into_bytes(), 1),
+    }
+}
+
+/// Puts `bytes` in the output slot and returns `status`.
+fn finish_with(bytes: Vec<u8>, status: u32) -> u32 {
     OUT.set(bytes);
     status
 }
@@ -169,12 +173,13 @@ pub unsafe extern "C" fn pg_encode_png(
     ))
 }
 
-/// [`crate::nebula_flat`] over glue-owned inputs (track X1). `frame` is width, height, crop x,
+/// [`crate::nebula_flat`] over glue-owned inputs (track X1; feature `nebula`). `frame` is width, height, crop x,
 /// crop y, crop width, crop height. Returns 0 with the image, 2 with the scene (mode 0, or a
 /// scene with text), 1 with an error message.
 ///
 /// # Safety
 /// Each `(ptr, len)` pair as for [`bytes`].
+#[cfg(feature = "nebula")]
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn pg_nebula(
@@ -197,9 +202,9 @@ pub unsafe extern "C" fn pg_nebula(
     let (params, preset) = unsafe { (bytes(params, params_len), bytes(preset, preset_len)) };
     let frame = [width, height, crop_x, crop_y, crop_w, crop_h];
     match crate::nebula_flat(params, preset, frame, mode, quality, encode, alpha != 0) {
-        Ok(crate::NebulaOut::Image(b)) => finish(Ok(b)),
-        Ok(crate::NebulaOut::Scene(b)) => finish(Ok(b)) + 2,
-        Err(e) => finish(Err(e)),
+        Ok(crate::NebulaOut::Image(b)) => finish_with(b, 0),
+        Ok(crate::NebulaOut::Scene(b)) => finish_with(b, 2),
+        Err(e) => finish_with(e.into_bytes(), 1),
     }
 }
 

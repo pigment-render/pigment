@@ -21,7 +21,9 @@ mod geom;
 mod gradient;
 mod hairline;
 mod layer;
-// Seedwall's nebula generator: builds its command buffer in Rust (track X1, round 23).
+// Seedwall's nebula generator: builds its command buffer in Rust (track X1, round 23). Only in
+// the nebula build (feature `nebula`).
+#[cfg(feature = "nebula")]
 pub mod nebula;
 pub mod profile;
 mod raster;

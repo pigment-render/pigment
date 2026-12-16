@@ -711,6 +711,23 @@ fn range(rng: &mut Rng, min: f64, max: f64) -> f64 {
     min + next(rng) * (max - min)
 }
 
+/// The most a scene may draw, counting 5 per gas blob (two commands of about 250 bytes in all)
+/// and 1 per star or dust grain (about 40 bytes). At the limit the commands are about 10 MB, so
+/// the build and the render fit a 128 MB isolate. A 1:1 scene costs about 3000 at the most stars;
+/// a 66:1 strip at 3x stars about 200 000.
+pub const MAX_COST: u32 = 200_000;
+
+#[inline(never)]
+fn too_many(blobs: f64, stars: f64) -> String {
+    let mut e = err("scene", "would draw ");
+    // Whole numbers: n() writes them as they are.
+    text::push_n(&mut e, blobs);
+    e.push_str(" gas blobs and ");
+    text::push_n(&mut e, stars);
+    e.push_str(" stars, over the limit (5 per blob plus 1 per star, at most 200000): use a less extreme aspect ratio, fewer stars or larger clouds");
+    e
+}
+
 /// `Math.floor(seed) >>> 0`: the rng's state.
 fn rng_for(seed: f64) -> Rng {
     Rng::new(seed.floor().rem_euclid(4_294_967_296.0))
@@ -792,6 +809,14 @@ pub fn build(p: &Params, frame: Frame) -> Result<Scene, String> {
     let length = hypot(b[0] - a[0], b[1] - a[1]);
     let size_u = 30.0 * p.num(SCALE);
     let count = js_max(6.0, (length / (size_u * u * 0.45)).ceil());
+    // The star and dust counts grow with the aspect ratio (the area in units of the short side):
+    // 8192 x 1 with 3x stars would be 24 million shapes. Refused before anything big is made.
+    let area_u = (w / u) * (h / u);
+    let n_stars = round(area_u * 0.03 * p.num(STARS));
+    let n_dust = round(area_u * 0.07 * p.num(STARS));
+    if 5.0 * count + n_stars + n_dust > MAX_COST as f64 {
+        return Err(too_many(count, n_stars + n_dust));
+    }
     let bend = if band {
         0.0
     } else {
@@ -855,8 +880,6 @@ pub fn build(p: &Params, frame: Frame) -> Result<Scene, String> {
     }
 
     // Stars, written now into their own buffers (small ones first, then bright ones, when drawn).
-    let area_u = (w / u) * (h / u);
-    let n_stars = round(area_u * 0.03 * p.num(STARS));
     let star = rgb(p.str(STAR));
     let tints = [
         star,
@@ -928,7 +951,6 @@ pub fn build(p: &Params, frame: Frame) -> Result<Scene, String> {
         }
         i += 1.0;
     }
-    let n_dust = round(area_u * 0.07 * p.num(STARS));
     let mut i = 0.0;
     while i < n_dust {
         let mut x = next(&mut rng) * w;

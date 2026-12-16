@@ -11,6 +11,10 @@ profile = []
 # Measurement-only coarse-frame modes (`coarse::Mode::Every`, `Mode::Whole`), for the crate's own
 # tests: never enabled by the WASM build.
 measure = []
+# Seedwall's nebula generator (`nebula`): only in the separate nebula WASM build
+# (scripts/build-wasm.sh, packages/render's `@pigment/render/nebula`), so the default build carries
+# none of its code.
+nebula = []
 
 # None: Pigment's runtime is std and alloc only (scripts/check-deps.sh).
 [dependencies]
@@ -23,5 +27,5 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 # encode's size reference.
 png = "0.18"
 # The crate's tests see the `measure` modes.
-pigment-render = { path = ".", features = ["measure"] }
+pigment-render = { path = ".", features = ["measure", "nebula"] }
 resvg = { version = "0.50", default-features = false }

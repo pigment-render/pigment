@@ -186,7 +186,7 @@ fn scene(preset: &str, w: u32, h: u32) -> Scene {
 #[test]
 fn builds_every_preset_at_every_size_and_renders() {
     for preset in PRESETS {
-        for (w, h) in [(1, 1), (3, 7), (64, 36), (39, 85), (8192, 1)] {
+        for (w, h) in [(1, 1), (3, 7), (64, 36), (39, 85), (60, 1), (1, 60)] {
             let s = scene(preset, w, h);
             assert_eq!(&s.cmds[..4], b"PGM1");
             assert_eq!(s.externals.len(), (preset == "oled-quote") as usize);
@@ -317,4 +317,60 @@ fn seeds_wrap_as_uint32() {
     assert_eq!(a(-1.0), a(4_294_967_295.0));
     assert_eq!(a(4_294_967_296.0 + 7.0), a(7.0));
     assert_ne!(a(8.0), a(7.0));
+}
+
+/// The largest side `n` (scene `n` x 1, or 1 x `n` when `portrait`) that `p` builds at, found by
+/// bisection (the cost grows with the long side), with the error past it.
+fn cost_edge(p: &Params, portrait: bool) -> (u32, String) {
+    let frame = |n: u32| {
+        if portrait {
+            Frame::full(1, n)
+        } else {
+            Frame::full(n, 1)
+        }
+    };
+    let (mut lo, mut hi) = (1u32, 8192u32);
+    assert!(build(p, frame(lo)).is_ok());
+    let err = build(p, frame(hi)).expect_err("8192 x 1 is over the limit");
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if build(p, frame(mid)).is_ok() {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let past = build(p, frame(lo + 1)).expect_err("one more pixel is over");
+    assert!(
+        err.contains("over the limit") && past.contains("over the limit"),
+        "{past}"
+    );
+    (lo, past)
+}
+
+#[test]
+fn extreme_aspect_ratios_are_refused_not_run_out_of_memory() {
+    let mut p = Params::default();
+    p.apply(&wire(&[("stars", "n:3")])).unwrap();
+    for f in [Frame::full(8192, 1), Frame::full(1, 8192)] {
+        let e = build(&p, f).unwrap_err();
+        assert!(
+            e.contains("gas blobs and") && e.contains("over the limit"),
+            "{e}"
+        );
+    }
+    // At 1x stars an n x 1 strip has 1000 n stars and dust (and a few blobs): the edge is near 200.
+    p.apply(&wire(&[("stars", "n:1")])).unwrap();
+    let (n, _) = cost_edge(&p, false);
+    assert!((150..200).contains(&n), "{n}");
+    let (n, _) = cost_edge(&p, true);
+    assert!((150..200).contains(&n), "{n}");
+    // No stars: the gas blobs alone reach it (5 each).
+    p.apply(&wire(&[("stars", "n:0"), ("scale", "n:0.5")]))
+        .unwrap();
+    let (n, past) = cost_edge(&p, false);
+    assert!(n > 200 && past.contains(" and 0 stars"), "{n} {past}");
+    // A square scene at the most stars is far from it.
+    p.apply(&wire(&[("stars", "n:3")])).unwrap();
+    assert!(build(&p, Frame::full(8192, 8192)).is_ok());
 }

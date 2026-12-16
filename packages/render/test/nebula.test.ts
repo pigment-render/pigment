@@ -4,18 +4,22 @@
 // preset, random params and seeds, every size class and crops. Then the PNGs, the errors, and
 // Node's own Math against the hashes the Rust port is pinned to.
 //
+// The nebula is its own entry (`@pigment/render/nebula`) with its own build (wasm/nebula/); the
+// root entry must not reach it, which is checked here too.
+//
 // Seedwall's draw comes from SEEDWALL_DIR (default: ../seedwall-pigment-nebula next to the
 // pigment checkout, as cmd-bytes.test.ts); without it the comparisons are skipped.
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { arch } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { Canvas } from "../src/canvas";
-import { loadPigment, type PigmentApi } from "../src/load";
-import { nebulaScene, renderNebulaWith, type NebulaScene } from "../src/nebula";
+import type { PigmentApi } from "../src/load";
+import { loadNebula, nebulaScene, renderNebula, renderNebulaWith, type NebulaScene } from "../src/nebula";
+import { nebulaMathProbe } from "../src/nebula-probe";
 import { PigmentCanvas } from "../src/pigment-canvas";
-import { renderNebula, renderToPng } from "../src/index";
+import { renderToPng } from "../src/index";
 import { decodePng, requireWasm, resvgExternal } from "./helpers";
 
 type Params = Record<string, string | number | boolean>;
@@ -30,7 +34,7 @@ let createRng: (seed: number) => () => number;
 
 beforeAll(async () => {
   requireWasm();
-  api = await loadPigment();
+  api = await loadNebula();
   if (!hasSeedwall) return;
   gen = ((await import(pathToFileURL(`${seedwallDir}/src/generators/nebula.ts`).href)) as { nebula: Gen }).nebula;
   createRng = ((await import(pathToFileURL(`${seedwallDir}/src/generators/shared/rng.ts`).href)) as { createRng: typeof createRng }).createRng;
@@ -161,6 +165,37 @@ describe.runIf(hasSeedwall)("renderNebula builds Seedwall's command buffer, byte
     same({ preset: "violet", width: 64, height: 48, params: { clouds: 0, stars: 0, "background.trueBlack": true } });
     same({ preset: "milky-way", width: 1, height: 1, params: { clouds: 1, stars: 3, scale: 2.5 } });
   });
+  it("extreme aspect ratios: the edge of the cost limit builds Seedwall's bytes, one pixel past it is an error", () => {
+    // The largest n for an n x 1 (or 1 x n) scene that builds, by bisection (the cost grows with n).
+    const edge = (k: Omit<Case, "width" | "height">, portrait: boolean) => {
+      const at = (n: number): Case => ({ ...k, width: portrait ? 1 : n, height: portrait ? n : 1 });
+      const ok = (n: number) => {
+        try {
+          nebulaScene(api, at(n));
+          return true;
+        } catch (e) {
+          expect(String(e)).toMatch(/over the limit/);
+          return false;
+        }
+      };
+      let lo = 1, hi = 8192;
+      expect(ok(hi)).toBe(false);
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (ok(mid)) lo = mid;
+        else hi = mid;
+      }
+      same(at(lo));
+      expect(ok(lo + 1)).toBe(false);
+      return lo;
+    };
+    for (const portrait of [false, true]) {
+      // Stars and dust: about 1000 n at 1x stars.
+      expect(edge({ preset: "violet", params: { stars: 1 } }, portrait)).toBeGreaterThan(150);
+      // Gas blobs only (no stars), small clouds: the blobs reach the limit.
+      expect(edge({ preset: "veil", params: { stars: 0, scale: 0.5 } }, portrait)).toBeGreaterThan(200);
+    }
+  });
   // NEBULA_CASES=2000 for a longer sweep.
   const n = Number(process.env.NEBULA_CASES ?? 60);
   it(`${n} random params, seeds and sizes`, () => {
@@ -195,11 +230,55 @@ describe.runIf(hasSeedwall)("renderNebula renders the same pixels as renderToPng
   });
 });
 
+describe.runIf(hasSeedwall)("the nebula's params follow Seedwall's live schema", () => {
+  it("every key, every range's ends (and just past them), every option, every text length", () => {
+    const ok = (params: Params) => nebulaScene(api, { width: 8, height: 8, params });
+    const bad = (params: Params) => expect(() => ok(params), JSON.stringify(params)).toThrow(/nebula/);
+    const defs = gen.params as Record<string, { kind: string; min?: number; max?: number; maxLength?: number; options?: (string | { value: string })[]; default: unknown }>;
+    for (const [key, d] of Object.entries(defs)) {
+      ok({ [key]: d.default as Params[string] });
+      if (d.kind === "range") {
+        const [min, max] = [d.min!, d.max!];
+        ok({ [key]: min });
+        ok({ [key]: max });
+        const step = (v: number) => Math.max(Math.abs(v), 1) * 1e-12;
+        bad({ [key]: min - step(min) });
+        bad({ [key]: max + step(max) });
+      } else if (d.kind === "select") {
+        for (const o of d.options!) ok({ [key]: typeof o === "string" ? o : o.value });
+        bad({ [key]: "not-an-option" });
+      } else if (d.kind === "text") {
+        const n = d.maxLength ?? 400;
+        ok({ [key]: "x".repeat(n) });
+        bad({ [key]: "x".repeat(n + 1) });
+      } else if (d.kind === "color") {
+        ok({ [key]: "#a1B2c3" });
+        bad({ [key]: "a1b2c3" });
+      } else if (d.kind === "toggle") {
+        ok({ [key]: true });
+        bad({ [key]: 1 });
+      }
+    }
+    bad({ "not.a.param": 1 });
+  });
+});
+
 describe("renderNebula", () => {
   it("renders every preset, 1x1 and a phone, without Seedwall", async () => {
     for (const preset of PRESETS.slice(0, 4)) expect(decodePng(await renderNebulaWith(api, { preset, width: 1, height: 1 })).width).toBe(1);
     const phone = decodePng(await renderNebulaWith(api, { preset: "veil", width: 1179, height: 2556 }));
     expect([phone.width, phone.height]).toEqual([1179, 2556]);
+  });
+  it("loads its own build: the default build has no nebula", async () => {
+    const { loadPigment } = await import("../src/load");
+    const plain = await loadPigment();
+    expect(plain).not.toBe(api);
+    expect(() => plain.nebula(new Uint8Array(0), new Uint8Array(0), [1, 1, 0, 0, 1, 1], 1, "fast", "speed", false)).toThrow(/no nebula/);
+    // The web nebula build from a Module (as a Worker passes it) gives the same bytes.
+    const bytes = readFileSync(new URL("../wasm/nebula/web/pigment_wasm_bg.wasm", import.meta.url));
+    const web = await loadNebula({ module: new WebAssembly.Module(bytes) });
+    const k = { preset: "ember", width: 64, height: 36 };
+    expect(Buffer.compare(Buffer.from(await renderNebulaWith(web, k)), Buffer.from(await renderNebulaWith(api, k)))).toBe(0);
   });
   it("hands text to rasterizeExternal and needs it", async () => {
     await expect(renderNebulaWith(api, { preset: "oled-quote", width: 64, height: 64 })).rejects.toThrow(/rasterizeExternal/);
@@ -231,6 +310,9 @@ describe("renderNebula", () => {
     await bad({ width: 10, height: 10, output: "jpeg" as "png" }, /output/);
     await bad({ width: 10, height: 10, crop: { x: 0, y: 0, width: 0, height: 5 } }, /size|crop/);
     await bad({ width: 10, height: 10, crop: { x: NaN, y: 0, width: 5, height: 5 } }, /crop/);
+    await bad({ width: 10, height: 10, params: { "text.line1": "a\uD83D" } }, /lone UTF-16 surrogate/);
+    // The extreme strips: refused (they used to run out of memory), quickly.
+    for (const [width, height] of [[8192, 1], [1, 8192]] as const) await bad({ width, height, params: { stars: 3 } }, /over the limit/);
     // The API still works after the errors.
     expect(decodePng(await renderNebulaWith(api, { width: 4, height: 4 })).width).toBe(4);
   });
@@ -238,29 +320,25 @@ describe("renderNebula", () => {
 
 // ---------- Node's Math against the port ----------
 
-/** FNV-1a over each result's little-endian bytes, as crates/pigment-render/src/nebula/tests.rs. */
-function fnv(values: Iterable<number>): number {
-  const b = new DataView(new ArrayBuffer(8));
-  let h = 0x811c9dc5;
-  for (const v of values) {
-    b.setFloat64(0, v, true);
-    for (let i = 0; i < 8; i++) h = Math.imul(h ^ b.getUint8(i), 0x01000193) >>> 0;
-  }
-  return h;
-}
-
-it("Node's Math gives the results the Rust port is pinned to (tests.rs maths_match_v8)", () => {
-  const rng = mulberry32(2023);
-  const angles: number[] = [];
-  for (let k = 0; k <= 18000; k++) angles.push(((k / 100) * Math.PI) / 180);
-  for (let i = 0; i < 100_000; i++) angles.push(-1 + rng() * 5);
-  const pows: number[] = [];
-  for (let i = 0; i < 100_000; i++) pows.push(rng() ** 14);
-  for (let c = 0; c < 256; c++) pows.push(((c / 255 + 0.055) / 1.055) ** 2.4);
-  const hyp: number[] = [];
-  for (let i = 0; i < 50_000; i++) hyp.push(Math.hypot((rng() - 0.5) * 4000, (rng() - 0.5) * 3000));
-  const got = [fnv(angles.map(Math.sin)), fnv(angles.map(Math.cos)), fnv(pows), fnv(hyp)];
+it("Node's Math gives the results the Rust port is pinned to (nebulaMathProbe; tests.rs maths_match_v8)", () => {
+  const probe = nebulaMathProbe();
   // V8 builds fdlibm with fused multiply-adds on arm64 and without on x86-64 (jsmath.rs).
-  const want = arch() === "arm64" ? [0x2f2264cf, 0x0c62b4d2, 0xf603036a, 0x8309f75f] : [0x04c43434, 0xf93198df, 0xfb663b3a, 0x8309f75f];
-  expect(got.map((h) => h.toString(16))).toEqual(want.map((h) => h.toString(16)));
+  expect(probe.matches).toBe(arch() === "arm64" ? "fdlibm-fma" : "fdlibm");
+  expect(probe.hashes.hypot).toBe(probe.expected.fdlibm.hypot);
+  if (arch() !== "arm64") expect(probe.differs).toEqual([]);
+});
+
+it("the root entry and the default build never reach the nebula", () => {
+  // Every module the root entry imports, transitively: none is nebula.ts or names the nebula build.
+  const seen = new Set<string>();
+  const walk = (file: string) => {
+    if (seen.has(file)) return;
+    seen.add(file);
+    const src = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+    expect(src, file).not.toMatch(/wasm\/nebula|from "\.\/nebula\.js"/);
+    for (const [, dep] of src.matchAll(/from "\.\/([\w-]+)\.js"/g)) walk(`${dep}.ts`);
+  };
+  walk("index.ts");
+  expect(seen.has("render.ts")).toBe(true);
+  expect(seen.has("nebula.ts")).toBe(false);
 });

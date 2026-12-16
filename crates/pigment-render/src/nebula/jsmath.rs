@@ -19,7 +19,29 @@
 //! the x86-64 results (`sin`, `cos`, `pow`), the platform Seedwall serves from. The `::<true>`
 //! results matched Node 22 on an M4 (V8 12.4) for 1.1 million inputs with no difference.
 //!
-//! The fdlibm parts are a port of fdlibm 5.3, under its notice:
+//! # If V8 uses libm's trig functions
+//!
+//! V8 has a build flag, `v8_use_libm_trig_functions` (GN; `V8_USE_LIBM_TRIG_FUNCTIONS` in the
+//! code, since V8 11.x), that takes `Math.sin` and `Math.cos` from a copy of glibc's `s_sin.c` in
+//! V8's tree (`third_party/glibc`) instead of fdlibm. Node's build (gyp) does not set it: Node
+//! 22's results match fdlibm here. Whether workerd (Cloudflare Workers, built with Bazel) sets it
+//! is not known; packages/render/src/nebula-probe.ts reports it from inside the runtime. If it
+//! does:
+//!
+//! - `pow`, `hypot` and `round` do not change (the flag is about sin and cos only).
+//! - glibc's sin and cos are correctly rounded in practice and fdlibm's are within 1 ulp, so they
+//!   differ by 1 ulp on a small share of inputs. In the nebula, sin and cos give the blob
+//!   rotations (written to the commands as full f32, so a 1-ulp f64 difference changes a byte
+//!   only when it straddles an f32 rounding boundary, about 1 in 500 million values), and the
+//!   cloud's direction and the blobs' offsets (positions, rounded to 2 decimals before they are
+//!   written, so changed only when a value sits on a rounding tie). The bytes would match Seedwall's in all but a
+//!   vanishing share of scenes, and the pixels in all.
+//! - To match it bit for bit, this file would need glibc's `__sin`/`__cos` (its own tables and
+//!   reduction) in place of fdlibm's: a port of LGPL code, so a licensing decision first.
+//!
+//! # Notices
+//!
+//! The fdlibm parts are a port of fdlibm 5.3 (`k_sin.c`, `k_cos.c`, `e_rem_pio2.c`, `e_pow.c`):
 //!
 //! > Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 //! >
@@ -27,8 +49,31 @@
 //! > Permission to use, copy, modify, and distribute this software is freely granted, provided
 //! > that this notice is preserved.
 //!
-//! V8's changes to it (`src/base/ieee754.cc`) and its `MathHypot` are V8's, under V8's BSD-style
-//! license (Copyright 2016 the V8 project authors).
+//! The changes V8 made to it (`src/base/ieee754.cc`) and `MathHypot` (`src/builtins/math.tq`)
+//! are V8's:
+//!
+//! > Copyright 2016 the V8 project authors. All rights reserved.
+//! >
+//! > Redistribution and use in source and binary forms, with or without modification, are
+//! > permitted provided that the following conditions are met:
+//! >
+//! > * Redistributions of source code must retain the above copyright notice, this list of
+//! >   conditions and the following disclaimer.
+//! > * Redistributions in binary form must reproduce the above copyright notice, this list of
+//! >   conditions and the following disclaimer in the documentation and/or other materials
+//! >   provided with the distribution.
+//! > * Neither the name of Google Inc. nor the names of its contributors may be used to endorse
+//! >   or promote products derived from this software without specific prior written permission.
+//! >
+//! > THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS
+//! > OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+//! > MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+//! > COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+//! > EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+//! > SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+//! > HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR
+//! > TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+//! > SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Written as fdlibm is, so it can be checked against its source line for line: the constants with
 // fdlibm's digits (more than an f64 holds; some are ln 2, 2/pi, ... to the last bit) and its

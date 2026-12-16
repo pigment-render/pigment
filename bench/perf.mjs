@@ -10,7 +10,8 @@
 //                                        (TurboFan never compiles WASM), the tier Cloudflare's
 //                                        Workers appear to run Pigment in (round 21). Combines with
 //                                        the flags above.
-//   node bench/perf.mjs --scene wasm     the command buffer built in WASM (renderNebula, round 23)
+//   node bench/perf.mjs --scene wasm     the command buffer built in WASM (renderNebula, round 23;
+//                                        the nebula build, wasm/nebula/, for everything measured)
 //                                        instead of Seedwall's draw through PigmentCanvas; the total
 //                                        is then one WASM call (build + render + encode). Also prints
 //                                        the build alone, JS against WASM: cold (the first build in
@@ -64,14 +65,17 @@ for (const [name, file, how] of [["production", "../packages/render/wasm/node/pi
 }
 
 register();
-const { PigmentCanvas, SvgCanvas, loadPigment, nebulaScene } = await import("../packages/render/dist/internal.js");
+const { PigmentCanvas, SvgCanvas, loadPigment } = await import("../packages/render/dist/internal.js");
+// `--scene wasm`: the nebula build (@pigment/render/nebula, wasm/nebula/), the default build's
+// renderer plus the nebula generator; it renders everything below in that mode.
+const { loadNebula, nebulaScene } = await import("../packages/render/dist/nebula.js");
 const { bindApi } = await import("../packages/render/wasm/api.mjs");
 const { Resvg } = require("@resvg/resvg-js");
 const { loadNebulaScenes } = await import("./scenes/nebula.ts");
 const scene = (await loadNebulaScenes())?.scenes.find((s) => s.id === "nebula-violet");
 if (!scene) { console.error("nebula violet could not be loaded (see bench/scenes/nebula.ts)"); process.exit(1); }
 
-const api = await loadPigment();
+const api = SCENE === "wasm" ? await loadNebula() : await loadPigment();
 const profWasm = require("../packages/render/wasm/profile/pigment_wasm.js");
 const prof = bindApi(profWasm);
 const STAGES = profWasm.profileStages().split(",");
