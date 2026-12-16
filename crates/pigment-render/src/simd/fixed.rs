@@ -375,10 +375,11 @@ mod imp {
     /// at most 255, so nothing saturates) and added to the source, saturating. Returns how many
     /// bytes it did.
     pub(super) fn bulk_const(dst: &mut [u8], src: &[u8], k: i16) -> usize {
-        let (d16, _) = dst.as_chunks_mut::<16>();
-        let (s16, _) = src.as_chunks::<16>();
+        let n = dst.len().min(src.len()) / 16;
+        let (d16, _) = dst[..n * 16].as_chunks_mut::<16>();
+        let (s16, _) = src[..n * 16].as_chunks::<16>();
         let kv = i16x8_splat(k);
-        for (d, s) in d16.iter_mut().zip(s16) {
+        let one = |d: &mut [u8; 16], s: &[u8; 16]| {
             // SAFETY: `d` and `s` are 16 bytes each; wasm loads and stores need no alignment.
             unsafe {
                 let dv = v128_load(d.as_ptr() as *const v128);
@@ -390,8 +391,18 @@ mod imp {
                     u8x16_add_sat(sv, u8x16_narrow_i16x8(lo, hi)),
                 );
             }
+        };
+        // Two vectors per loop step: V8's baseline compiler (Liftoff) does not unroll.
+        let (d32, d_rest) = d16.as_chunks_mut::<2>();
+        let (s32, s_rest) = s16.as_chunks::<2>();
+        for (d, s) in d32.iter_mut().zip(s32) {
+            one(&mut d[0], &s[0]);
+            one(&mut d[1], &s[1]);
         }
-        d16.len().min(s16.len()) * 16
+        if let ([d], [s]) = (d_rest, s_rest) {
+            one(d, s);
+        }
+        n * 16
     }
 
     /// Four pixels at a time. Returns how many bytes it did.
