@@ -1,5 +1,6 @@
 // renderToPng (Pigment WASM) against resvg rendering renderToSvg's output for the same draw
 // function, over the fidelity bar; the rasterizeExternal protocol. Needs scripts/build-wasm.sh output.
+import { createHash } from "node:crypto";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { Canvas, Paint, Region } from "../src/canvas";
 import { renderToPng, renderToSvg } from "../src/index";
@@ -106,6 +107,21 @@ describe("Turbo on the benchmark's nebula scenes (fidelity bar)", () => {
         const p = resolveParams(nebula, preset) as Parameters<typeof nebulaDraw>[0];
         return parity(`nebula ${preset} ${w}x${h}`, (c) => nebulaDraw(p, { w, h }, createRng(p.seed), c), w, h, "turbo");
       });
+});
+
+// Turbo's milky way at 1080p, pinned (sha-256 of the decoded RGBA, first 32 hex digits) to its
+// bytes at 4afb7d5 (round 21): Turbo may change bytes, but only in a commit that re-pins with the
+// fidelity table, so drift (as on round 22's fused flat layers, which must keep these bytes) shows
+// up here. The nebula violet's Turbo pin is crates/pigment-render/tests/golden.rs.
+const TURBO_MILKY_WAY_1080P = "7e7593cc1a72462c8feaeff1050f2105";
+
+it("Turbo nebula milky-way 1920x1080 matches its pin", { timeout: 60_000 }, async () => {
+  const p = resolveParams(nebula, "milky-way") as Parameters<typeof nebulaDraw>[0];
+  const [w, h] = [1920, 1080];
+  const draw: Draw = (c) => nebulaDraw(p, { w, h }, createRng(p.seed), c);
+  const png = await renderToPng(draw, { width: w, height: h }, { quality: "turbo", rasterizeExternal: resvgExternal() });
+  const got = createHash("sha256").update(decodePng(png).rgba).digest("hex").slice(0, 32);
+  expect(got).toBe(TURBO_MILKY_WAY_1080P);
 });
 
 describe("renderToPng options and externals", () => {

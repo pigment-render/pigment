@@ -2208,8 +2208,10 @@ fn each_block<const N: usize>(
     }
 }
 
-/// Blocks of four pixels (see [`merge_layer`]) out to one pixel per entry of `acc` (a transpose
-/// per block, which is what LLVM makes of the lane by lane copy anyway).
+/// Blocks of four pixels (see [`merge_layer`]) out to one pixel per entry of `acc`, a transpose
+/// per block. On the 8-bit merge (Fast's nebula gas at 1080p) it beats the lane by lane copy
+/// under both tiers: composite 25.54 against 25.94 ms under Liftoff, 13.71 against 14.01 under
+/// TurboFan (Task 11 round 22).
 fn unblock(blocks: &[[[f32; 4]; 4]], acc: &mut [[f32; 4]]) {
     for (b, a) in blocks.iter().zip(acc.as_chunks_mut::<4>().0) {
         *a = F4::transpose(b.map(|c| F4::load(&c))).map(F4::to_array);
