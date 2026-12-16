@@ -50,6 +50,12 @@ describe("Pigment's own glue (no wasm-bindgen)", () => {
     expect(WebAssembly.Module.exports(mod).map((e) => e.name).sort()).toEqual(
       ["memory", "pg_alloc", "pg_encode_png", "pg_free", "pg_out_free", "pg_out_len", "pg_out_ptr", "pg_render", "pg_render_png"],
     );
+    // The nebula variant (@pigment/render/nebula): the same, plus pg_nebula.
+    const neb = new WebAssembly.Module(readFileSync(new URL("../wasm/nebula/web/pigment_wasm_bg.wasm", import.meta.url)));
+    expect(WebAssembly.Module.imports(neb)).toEqual([]);
+    expect(WebAssembly.Module.exports(neb).map((e) => e.name).sort()).toEqual(
+      ["memory", "pg_alloc", "pg_encode_png", "pg_free", "pg_nebula", "pg_out_free", "pg_out_len", "pg_out_ptr", "pg_render", "pg_render_png"],
+    );
   });
 
   it("Node and web builds share one .wasm (the same bytes)", () => {
