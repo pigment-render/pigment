@@ -113,7 +113,7 @@ test("buildRow: first and later requests, killed requests with only the entry li
   assert.equal(r.firstReqN, 2);
   assert.equal(r.laterReqN, 1);
   assert.equal(r.laterReqMedian, 10);
-  assert.equal(r.okMedian, 10);
+  assert.equal(r.okMedian, 30); // nearest rank of [10, 30] is the upper value
   assert.equal(r.outcomes["no event (HTTP 503)"], 1);
   assert.equal(r.outcomes["no event"], 1);
 });
