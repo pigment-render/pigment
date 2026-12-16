@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deploy, LOCAL } from "./deploy.mjs";
-import { compareWarnings, countSuspectKilled, diffRows, mergeLogs, percentile as q, summarize } from "./stats.mjs";
+import { buildRow, compareWarnings, diffRows, mergeLogs } from "./stats.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "../..");
@@ -71,7 +71,6 @@ const ALL = [
 const ENDPOINTS = ONLY ? ALL.filter((e) => ONLY.includes(e.name)) : ALL;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const r1 = (x) => (x === undefined ? undefined : Math.round(x * 10) / 10);
 
 /** Saved runs, oldest first (unreadable lines are skipped). */
 function savedRuns() {
@@ -155,7 +154,7 @@ function startTail(onEvent) {
     if (!cleaned) poll();
     cleanup();
   };
-  return { ready, poll, stop };
+  return { ready, poll, stop, cleanup };
 }
 
 async function main() {
@@ -182,7 +181,7 @@ async function main() {
   let stopping = false, tail;
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.on(sig, () => {
-      if (stopping) return;
+      if (stopping) { tail?.cleanup(); process.exit(130); } // a second signal: clean up synchronously and go
       stopping = true;
       console.error(`${sig}: stopping the tail`);
       (tail ? tail.stop() : Promise.resolve()).finally(() => process.exit(130));
@@ -229,48 +228,8 @@ async function main() {
 
   const rows = {};
   for (const ep of ENDPOINTS) {
-    const ids = [...sent].filter(([, s]) => s.ep === ep).map(([id]) => id);
-    const evs = ids.map((id) => events.get(id)).filter(Boolean);
-    const cpu = evs.map((e) => e.cpuTime), wall = evs.map((e) => e.wallTime);
-    const outcomes = {}, exceptions = {};
-    for (const e of evs) {
-      outcomes[e.outcome] = (outcomes[e.outcome] ?? 0) + 1;
-      for (const x of e.exceptions ?? []) { const m = `${x.name}: ${x.message}`.slice(0, 120); exceptions[m] = (exceptions[m] ?? 0) + 1; }
-    }
-    const suspectKilled = countSuspectKilled(ids.map((id) => ({ ...sent.get(id), hasEvent: events.has(id) })));
-    for (const id of ids.filter((x) => !events.has(x))) {
-      const s = sent.get(id);
-      const k = s.error ? "no event (fetch failed)" : s.status === 200 ? "no event" : `no event (HTTP ${s.status})`;
-      outcomes[k] = (outcomes[k] ?? 0) + 1;
-    }
-    // The Worker logs several lines per request (entry first, so killed requests have it): merge them.
-    const logs = evs.map((e) => mergeLogs(e.logs));
-    const isolates = new Set(logs.filter(Boolean).map((l) => l.iso)).size;
-    const inst = logs.filter((l) => l?.inst).length;
-    const warmCpu = evs.filter((_, i) => logs[i] && !logs[i].inst && !logs[i].built).map((e) => e.cpuTime);
-    // A request stopped for exceeding the CPU limit (exceededCpu) did not finish its work: the
-    // per-render figures use finished (ok) requests only.
-    const okCpu = evs.filter((e) => e.outcome === "ok").map((e) => e.cpuTime);
-    // First request in its isolate (seq 1: cold code, WASM instantiation) against later ones.
-    const firstReq = evs.filter((_, i) => logs[i]?.first === true).map((e) => e.cpuTime);
-    const laterReq = evs.filter((_, i) => logs[i]?.first === false).map((e) => e.cpuTime);
-    const row = {
-      path: ep.path, k: ep.k,
-      ...summarize(cpu), killed: outcomes.exceededCpu ?? 0, suspectKilled, exceptions, wallMedian: wall.length ? q(wall, 0.5) : undefined, outcomes, isolates, instantiated: inst,
-      okN: okCpu.length, okMedian: okCpu.length ? q(okCpu, 0.5) : undefined, okP90: okCpu.length ? q(okCpu, 0.9) : undefined,
-      firstReqN: firstReq.length, firstMedian: percentile(firstReq, 0.5), laterReqN: laterReq.length, laterReqMedian: percentile(laterReq, 0.5),
-      warmMedian: warmCpu.length ? q(warmCpu, 0.5) : undefined,
-      clientMedian: r1(q(ids.map((id) => sent.get(id).clientMs).filter((x) => x !== undefined), 0.5)),
-    };
-    // The isolate's first 1920x1080 render (r = 0) against later ones: the cold-code cost.
-    const firstCpu = evs.filter((e, i) => logs[i]?.r === 0 && e.outcome === "ok").map((e) => e.cpuTime);
-    const laterCpu = evs.filter((e, i) => logs[i]?.r > 0 && e.outcome === "ok").map((e) => e.cpuTime);
-    if (ep.k >= 1 && !ep.path.startsWith("/build") && !ep.path.startsWith("/tiny")) {
-      row.firstRender = firstCpu;
-      row.laterMedian = laterCpu.length ? q(laterCpu, 0.5) : undefined;
-    }
-    if (ep.k > 1 && okCpu.length) { row.perRenderMedian = r1(row.okMedian / ep.k); row.perRenderMin = r1(Math.min(...okCpu) / ep.k); }
-    rows[ep.name] = row;
+    const items = [...sent].filter(([, x]) => x.ep === ep).map(([id, x]) => ({ ...x, ev: events.get(id) }));
+    rows[ep.name] = buildRow(ep, items);
   }
 
   const pad = (s, n) => String(s ?? "-").padStart(n);

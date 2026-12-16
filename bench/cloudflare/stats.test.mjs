@@ -1,7 +1,7 @@
 // node --test bench/cloudflare/stats.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { compareWarnings, countSuspectKilled, diffRows, mergeLogs, percentile, summarize, trimmedMean, DIFF_FIELDS } from "./stats.mjs";
+import { buildRow, compareWarnings, countSuspectKilled, diffRows, mergeLogs, percentile, summarize, trimmedMean, DIFF_FIELDS } from "./stats.mjs";
 
 test("percentile: nearest rank over the sorted values", () => {
   const xs = [5, 1, 3, 2, 4];
@@ -92,4 +92,58 @@ test("compareWarnings flags different settings", () => {
   assert.equal(compareWarnings(base, { ...base, requests: 40, gapMs: 100 }).length, 2);
   assert.equal(compareWarnings(base, { ...base, endpoints: { a: {} } }).length, 1);
   assert.deepEqual(compareWarnings({}, base), [], "old lines lacking fields do not warn");
+});
+
+const ev = (cpu, outcome, lines) => ({ cpuTime: cpu, wallTime: cpu + 1, outcome, logs: lines.map((o) => ({ message: [JSON.stringify(o)] })) });
+const ep = { name: "x", path: "/prebuilt?discard=1", k: 1 };
+
+test("buildRow: first and later requests, killed requests with only the entry line", () => {
+  const items = [
+    { ev: ev(30, "ok", [{ iso: "a", seq: 1, first: true }, { inst: true, r: 0 }]), clientMs: 100, status: 200 },
+    { ev: ev(10, "ok", [{ iso: "a", seq: 2, first: false }, { inst: false, r: 1 }]), clientMs: 90, status: 200 },
+    { ev: ev(10, "exceededCpu", [{ iso: "b", seq: 1, first: true }]), clientMs: 80, status: 200 },
+    { clientMs: 70, status: 503 },
+    { clientMs: 60, status: 200 },
+  ];
+  const r = buildRow(ep, items);
+  assert.equal(r.n, 3);
+  assert.equal(r.killed, 1);
+  assert.equal(r.suspectKilled, 1);
+  assert.equal(r.isolates, 2);
+  assert.equal(r.firstReqN, 2);
+  assert.equal(r.laterReqN, 1);
+  assert.equal(r.laterReqMedian, 10);
+  assert.equal(r.okMedian, 10);
+  assert.equal(r.outcomes["no event (HTTP 503)"], 1);
+  assert.equal(r.outcomes["no event"], 1);
+});
+
+test("buildRow: no first requests and no later requests do not throw", () => {
+  const onlyLater = buildRow(ep, [{ ev: ev(5, "ok", [{ iso: "a", seq: 3, first: false }]), status: 200 }]);
+  assert.equal(onlyLater.firstReqN, 0);
+  assert.equal(onlyLater.firstMedian, undefined);
+  assert.equal(onlyLater.laterReqMedian, 5);
+  const onlyFirst = buildRow(ep, [{ ev: ev(5, "ok", [{ iso: "a", seq: 1, first: true }]), status: 200 }]);
+  assert.equal(onlyFirst.laterReqN, 0);
+  assert.equal(onlyFirst.laterReqMedian, undefined);
+  assert.equal(onlyFirst.firstMedian, 5);
+});
+
+test("buildRow: no events, no logs, no items", () => {
+  const none = buildRow(ep, [{ status: 200 }, { error: "boom" }]);
+  assert.equal(none.n, 0);
+  assert.equal(none.median, undefined);
+  assert.equal(none.firstMedian, undefined);
+  assert.equal(none.laterReqMedian, undefined);
+  assert.equal(none.outcomes["no event (fetch failed)"], 1);
+  assert.equal(buildRow(ep, []).n, 0);
+  const noLogs = buildRow({ name: "y", path: "/calib?kind=js", k: 0 }, [{ ev: { cpuTime: 4, wallTime: 4, outcome: "ok" }, status: 200 }]);
+  assert.equal(noLogs.median, 4);
+  assert.equal(noLogs.firstReqN, 0);
+  assert.equal(noLogs.isolates, 0);
+});
+
+test("buildRow: per-render figures for K > 1", () => {
+  const r = buildRow({ name: "k", path: "/prebuilt?discard=1&n=3", k: 3 }, [{ ev: ev(30, "ok", [{ iso: "a", first: true, r: 0 }]), status: 200 }]);
+  assert.equal(r.perRenderMedian, 10);
 });
