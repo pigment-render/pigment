@@ -26,5 +26,9 @@ export function bindApi(wasm) {
     encodePng(rgba, width, height, alpha, encode) {
       return live().encodePng(rgba, width, height, alpha, encode);
     },
+    // Seedwall's nebula built in Rust (track X1): see PigmentApi.nebula.
+    nebula(params, preset, frame, out, quality, encode, alpha) {
+      return live().nebulaFlat(params, preset, frame, out, qualityName(quality), encode, alpha);
+    },
   };
 }

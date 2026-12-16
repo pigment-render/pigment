@@ -20,6 +20,10 @@
     "./prepare": {
       "types": "./dist/prepare.d.ts",
       "default": "./dist/prepare.js"
+    },
+    "./nebula": {
+      "types": "./dist/nebula.d.ts",
+      "default": "./dist/nebula.js"
     }
   },
   "files": [
@@ -28,7 +32,8 @@
     "wasm/api.d.mts",
     "wasm/externals.mjs",
     "wasm/web",
-    "wasm/node"
+    "wasm/node",
+    "wasm/nebula"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
