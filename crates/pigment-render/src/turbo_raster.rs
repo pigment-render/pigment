@@ -747,6 +747,9 @@ pub(crate) fn star(
     // A gate before the arcs are made: a box wider or taller than [`DOT_SIDE`] (the radii
     // through the transform's columns bound it), or anything not finite, is declined. The
     // outline's own box is checked below; this only saves the arcs of a large ellipse.
+    // Round 22 made this bound the ellipse's true half-extent (`hx`, `hy`, from the radii
+    // through the transform) where it was the mapped ends' box: stricter only for ellipses
+    // that the outline's own box check below declines anyway, so no star changes way.
     let side = DOT_SIDE as f32;
     let (hx, hy) = (
         rx * ts.sx.abs() + ry * ts.kx.abs(),
@@ -1445,5 +1448,411 @@ mod tests {
             "{drawn} radial ellipses drawn ({off} off-centre, worst {worst}), {declined} declined"
         );
         assert!(drawn > 400 && off > 20 && declined > 50);
+    }
+
+    /// The glow rows as they were before round 22 (the per-pixel `raster::blend` at the edges,
+    /// `Unit::shade` then `over` inside, in `ellipse`'s closure): the reference [`rows`] and
+    /// [`unit_span`] must match byte for byte.
+    fn rows_reference(
+        pm: &mut geom::PixmapMut,
+        (l, t, bw, b): (usize, usize, usize, usize),
+        shape: &Shape,
+        g: &Radial,
+        table: &Unit,
+        baked: Option<&Table>,
+        op: u32,
+    ) {
+        let one = |t: f32| match baked {
+            Some(baked) => baked.one(t),
+            None => table.shade(table.index(t), op),
+        };
+        let stride = pm.width() as usize;
+        let px = pm.data_mut().as_chunks_mut::<4>().0;
+        let mut runs = vec![0u8; bw + 2];
+        let m = &g.ts;
+        let (sx, ky) = (F4::splat(m.sx), F4::splat(m.ky));
+        for py in t..b {
+            let spans = shape.spans(py as u32);
+            let full = full_range(&spans);
+            let row_px = &mut px[py * stride + l..][..bw];
+            let y = py as f32 + 0.5;
+            let (row_x, row_y) = (y * m.kx + m.tx, y * m.sy + m.ty);
+            let (lo, hi) = accumulate(&mut runs, &spans, full);
+            let hi = hi.min(bw);
+            for (k, (p, a)) in row_px[lo..hi].iter_mut().zip(&mut runs[lo..hi]).enumerate() {
+                if *a != 0 {
+                    let x = (l + lo + k) as f32 + 0.5;
+                    let (nx, ny) = (x * m.sx + row_x, x * m.ky + row_y);
+                    let s = one((nx * nx + ny * ny).sqrt());
+                    raster::blend(p, s.to_le_bytes().map(u16::from), false, *a);
+                    *a = 0;
+                }
+            }
+            runs[bw] = 0;
+            runs[bw + 1] = 0;
+            let (fl, fr) = full;
+            if fl >= fr {
+                continue;
+            }
+            if let Some(baked) = baked {
+                shade_span(&mut row_px[fl..fr], l + fl, y, g, baked, false);
+                continue;
+            }
+            let x = (l + fl) as f32;
+            let mut xs = F4::load(&[x + 0.5, x + 1.5, x + 2.5, x + 3.5]);
+            let (rx4, ry4) = (F4::splat(row_x), F4::splat(row_y));
+            let (quads, rest) = row_px[fl..fr].as_chunks_mut::<4>();
+            let done = fl + quads.len() * 4;
+            for q in quads {
+                let (nx, ny) = (xs.mul(sx).add(rx4), xs.mul(ky).add(ry4));
+                let i = nx
+                    .mul(nx)
+                    .add(ny.mul(ny))
+                    .sqrt()
+                    .min_num(F4::splat(1.0))
+                    .mul(F4::splat(table.scale))
+                    .add(F4::splat(0.5))
+                    .to_array();
+                for (p, i) in q.iter_mut().zip(i) {
+                    let i = (i as i32 as usize).min(table.lut.len() - 1);
+                    *p = over(table.shade(i, op), u32::from_le_bytes(*p)).to_le_bytes();
+                }
+                xs = xs.add(F4::splat(4.0));
+            }
+            for (k, p) in rest.iter_mut().enumerate() {
+                let x = (l + done + k) as f32 + 0.5;
+                let (nx, ny) = (x * m.sx + row_x, x * m.ky + row_y);
+                *p = over(one((nx * nx + ny * ny).sqrt()), u32::from_le_bytes(*p)).to_le_bytes();
+            }
+        }
+    }
+
+    /// A pixmap's bytes: opaque (`alpha` off) or translucent premultiplied (each channel at
+    /// most its alpha, zero alpha included).
+    fn backdrop(rng: &mut Rng, w: u32, h: u32, opaque: bool) -> Vec<u8> {
+        let mut v = vec![0u8; (w * h * 4) as usize];
+        for p in v.as_chunks_mut::<4>().0 {
+            let a = if opaque {
+                255
+            } else {
+                (rng.next() * 256.0) as u8
+            };
+            let mut c = || ((rng.next() * 256.0) as u8).min(a);
+            *p = [c(), c(), c(), a];
+        }
+        v
+    }
+
+    /// The pixmap sizes of the edge cases: 1 x 1, odd widths and heights, a phone's width.
+    const SIZES: [(u32, u32); 9] = [
+        (1, 1),
+        (1, 5),
+        (3, 1),
+        (3, 3),
+        (5, 7),
+        (7, 5),
+        (7, 9),
+        (33, 17),
+        (1179, 3),
+    ];
+
+    /// [`rows`] (with [`unit_span`] and the edge `blend_solid`) writes what the old per-pixel
+    /// path ([`rows_reference`]) wrote, byte for byte: boxes from one pixel to the whole pixmap,
+    /// touching each edge, on the sizes of [`SIZES`] and larger, below and above the size at
+    /// which the table is made at the opacity (`baked`), over opaque and translucent pixels.
+    #[test]
+    fn glow_rows_match_the_old_path() {
+        let mut rng = Rng::new(22.9);
+        let mut cases = 0;
+        let mut unbaked = 0;
+        for i in 0..12_000 {
+            let (w, h) = match i % 12 {
+                k @ 0..9 => SIZES[k],
+                9 => (64, 48),
+                10 => (131, 70),
+                _ => (97, 129),
+            };
+            let opaque = i % 2 == 0;
+            // The box: anywhere inside, or flush with an edge (or two).
+            let bw = 1 + (rng.next() * w as f64) as usize % w as usize;
+            let bh = 1 + (rng.next() * h as f64) as usize % h as usize;
+            let l = match i % 3 {
+                0 => 0,
+                1 => w as usize - bw,
+                _ => (rng.next() * (w as usize - bw + 1) as f64) as usize,
+            };
+            let t = match i / 3 % 3 {
+                0 => 0,
+                1 => h as usize - bh,
+                _ => (rng.next() * (h as usize - bh + 1) as f64) as usize,
+            };
+            // The ellipse within the box (its radii at least half a pixel, as `ellipse`'s).
+            let ax = (bw as f32 * 0.5 * rng.range(0.6, 1.0) as f32).max(0.5);
+            let ay = (bh as f32 * 0.5 * rng.range(0.6, 1.0) as f32).max(0.5);
+            let (ex, ey) = (l as f32 + bw as f32 * 0.5, t as f32 + bh as f32 * 0.5);
+            let Some(stops) = random_stops(&mut rng, i % 4 != 3) else {
+                continue;
+            };
+            let gr = ax.max(ay) * rng.range(0.7, 1.4) as f32;
+            let Some(g1) = radial(&stops, 1.0, ex, ey, gr) else {
+                continue;
+            };
+            let Some(n) = entries(&g1) else { continue };
+            let table = Unit::new(&g1, n);
+            let op = match i % 5 {
+                0 => 65536,
+                1 => 0,
+                _ => (rng.next() * 65536.0) as u32,
+            };
+            let baked = (i % 7 != 0).then(|| Table {
+                lut: (0..n).map(|k| table.shade(k, op)).collect(),
+                scale: table.scale,
+            });
+            // Mostly the unbaked path, which `unit_span` serves.
+            let baked = if i % 3 == 0 { baked } else { None };
+            unbaked += usize::from(baked.is_none());
+            let shape = Shape {
+                ex: ex - l as f32,
+                ey,
+                ax,
+                inv_ay: 1.0 / ay,
+            };
+            let start = backdrop(&mut rng, w, h, opaque);
+            let (mut got, mut want) = (start.clone(), start);
+            let b = t + bh;
+            rows(
+                &mut geom::PixmapMut::from_bytes(&mut got, w, h).unwrap(),
+                (l, t, bw, b),
+                &shape,
+                &g1,
+                &table,
+                baked.as_ref(),
+                op,
+            );
+            rows_reference(
+                &mut geom::PixmapMut::from_bytes(&mut want, w, h).unwrap(),
+                (l, t, bw, b),
+                &shape,
+                &g1,
+                &table,
+                baked.as_ref(),
+                op,
+            );
+            assert!(
+                got == want,
+                "case {i}: {w}x{h}, box {l},{t} {bw}x{bh}, op {op}, opaque {opaque}"
+            );
+            cases += 1;
+        }
+        assert!(cases > 5_000 && unbaked > 3_000, "{cases} {unbaked}");
+    }
+
+    /// [`ellipse`] on the edge-case sizes: where it draws, its bytes are the old path's (the
+    /// same table, opacity and box through [`rows_reference`]); a box touching an edge is
+    /// drawn, one crossing an edge is declined and leaves every byte as it was.
+    #[test]
+    fn glow_ellipses_at_the_edges() {
+        let mut rng = Rng::new(22.11);
+        let (mut drawn, mut declined, mut flush) = (0, 0, 0);
+        for i in 0..40_000 {
+            let (w, h) = match i % 11 {
+                k @ 0..9 => SIZES[k],
+                9 => (40, 31),
+                _ => (64, 64),
+            };
+            let opaque = i % 2 == 0;
+            let r = rng.range(0.5, 0.5 * w.min(h) as f64 + 2.0) as f32;
+            let ry = if i % 3 == 0 {
+                r * rng.range(0.6, 1.4) as f32
+            } else {
+                r
+            };
+            // Centred so the box touches the left, right, top or bottom edge, or is a little
+            // past it, or is anywhere.
+            let along = |rng: &mut Rng, n: u32, rad: f32| match (rng.next() * 5.0) as u32 {
+                0 => rad,
+                1 => n as f32 - rad,
+                2 => rad - rng.range(0.05, 1.5) as f32,
+                3 => n as f32 - rad + rng.range(0.05, 1.5) as f32,
+                _ => rng.range(0.0, f64::from(n)) as f32,
+            };
+            let (cx, cy) = (along(&mut rng, w, r), along(&mut rng, h, ry));
+            // A gradient gone to nothing before the rim (as the nebula's glows, which
+            // `ellipse` needs): a colour at the centre, another part way, transparent from 0.7.
+            let mut colour = |a: f32| {
+                geom::Color::from_rgba(rng.next() as f32, rng.next() as f32, rng.next() as f32, a)
+                    .unwrap()
+            };
+            let (a0, a1) = (if i % 2 == 0 { 1.0 } else { 0.6 }, 0.3);
+            let stops = vec![
+                (0.0, colour(a0)),
+                (0.35, colour(a1)),
+                (0.7, colour(0.0)),
+                (1.0, colour(0.0)),
+            ];
+            let op = if i % 4 == 0 {
+                1.0
+            } else {
+                rng.range(0.05, 1.0) as f32
+            };
+            let gr = r.max(ry) * 1.1;
+            let (Some(g), Some(g1)) = (
+                radial(&stops, op, cx, cy, gr),
+                radial(&stops, 1.0, cx, cy, gr),
+            ) else {
+                continue;
+            };
+            let start = backdrop(&mut rng, w, h, opaque);
+            let mut got = start.clone();
+            let ts = geom::Transform::identity();
+            let mut pm = geom::PixmapMut::from_bytes(&mut got, w, h).unwrap();
+            let g1c = radial(&stops, 1.0, cx, cy, gr);
+            if !ellipse(&mut pm, cx, cy, r, ry, ts, &g, || g1c.map(|g1| (g1, op))) {
+                declined += 1;
+                assert!(got == start, "case {i}: declined but drew");
+                continue;
+            }
+            drawn += 1;
+            let (l, t) = ((cx - r).floor() as usize, (cy - ry).floor() as usize);
+            let (rr, b) = ((cx + r).ceil() as usize, (cy + ry).ceil() as usize);
+            assert!(
+                rr <= w as usize && b <= h as usize,
+                "case {i}: drew past the pixmap"
+            );
+            flush += usize::from(l == 0 || t == 0 || rr == w as usize || b == h as usize);
+            let n = entries(&g1).unwrap();
+            let table = Unit::new(&g1, n);
+            let op = (op.clamp(0.0, 1.0) * 65536.0 + 0.5) as u32;
+            let bw = rr - l;
+            let baked = (bw * (b - t) >= 4 * table.lut.len()).then(|| Table {
+                lut: (0..table.lut.len()).map(|k| table.shade(k, op)).collect(),
+                scale: table.scale,
+            });
+            let shape = Shape {
+                ex: cx - l as f32,
+                ey: cy,
+                ax: r,
+                inv_ay: 1.0 / ry,
+            };
+            let mut want = start;
+            rows_reference(
+                &mut geom::PixmapMut::from_bytes(&mut want, w, h).unwrap(),
+                (l, t, bw, b),
+                &shape,
+                &g,
+                &table,
+                baked.as_ref(),
+                op,
+            );
+            assert!(got == want, "case {i}: {w}x{h}, r {r} ry {ry} at {cx},{cy}");
+        }
+        println!("{drawn} glows drawn ({flush} flush with an edge), {declined} declined");
+        assert!(
+            drawn > 500 && flush > 200 && declined > 500,
+            "{drawn} {flush} {declined}"
+        );
+    }
+
+    /// [`star`] on the edge-case sizes: a star at each corner, flush with or past an edge, and
+    /// one wider than the pixmap. Where it draws, the bytes are `crate::raster::fill`'s of
+    /// `ellipse_within`'s outline; where it declines, nothing changes.
+    #[test]
+    fn stars_at_the_edges() {
+        let mut rng = Rng::new(22.13);
+        let (mut taken, mut declined, mut wide) = (0, 0, 0);
+        for i in 0..40_000 {
+            let (w, h) = match i % 10 {
+                k @ 0..9 => SIZES[k],
+                _ => (24, 23),
+            };
+            let opaque = i % 2 == 0;
+            let r = match i % 4 {
+                // Wider than the pixmap.
+                0 => w.max(h) as f32 * rng.range(0.55, 1.5) as f32,
+                _ => 0.05 + 3.0 * rng.next() as f32,
+            };
+            let ry = if i % 3 == 0 {
+                r * rng.range(0.5, 1.5) as f32
+            } else {
+                r
+            };
+            let (cx, cy) = match i / 4 % 3 {
+                // A corner.
+                0 => (
+                    if rng.next() < 0.5 { 0.0 } else { w as f32 },
+                    if rng.next() < 0.5 { 0.0 } else { h as f32 },
+                ),
+                // Near a corner, a little in or out.
+                1 => (
+                    rng.range(-1.0, 1.0) as f32 + if i % 2 == 0 { 0.0 } else { w as f32 },
+                    rng.range(-1.0, 1.0) as f32 + if i % 3 == 0 { 0.0 } else { h as f32 },
+                ),
+                _ => (
+                    rng.range(-0.5, f64::from(w) + 0.5) as f32,
+                    rng.range(-0.5, f64::from(h) + 0.5) as f32,
+                ),
+            };
+            let (cx, cy) = ((cx * 100.0).round() / 100.0, (cy * 100.0).round() / 100.0);
+            let a = if i % 3 == 0 { 1.0 } else { rng.next() as f32 };
+            let color =
+                geom::Color::from_rgba(rng.next() as f32, rng.next() as f32, 0.9, a).unwrap();
+            let ts = geom::Transform::identity();
+            let start = backdrop(&mut rng, w, h, opaque);
+            let mut want = start.clone();
+            let o =
+                raster::Outline::ellipse_within(cx, cy, r, ry, ts, w, h, raster::MAX_SOLID_SIDE);
+            if let Some(o) = &o {
+                raster::fill(
+                    &mut geom::PixmapMut::from_bytes(&mut want, w, h).unwrap(),
+                    o,
+                    &raster::Paint::Solid(color),
+                );
+            }
+            let mut got = start.clone();
+            let mut pm = geom::PixmapMut::from_bytes(&mut got, w, h).unwrap();
+            wide += usize::from(2.0 * r > w as f32);
+            if star(&mut pm, (cx, cy, r, ry), ts, color) {
+                taken += 1;
+                assert!(
+                    o.is_some(),
+                    "case {i}: drawn where the exact path takes another way"
+                );
+                assert!(got == want, "case {i}: {w}x{h}, r {r} ry {ry} at {cx},{cy}");
+            } else {
+                declined += 1;
+                assert!(got == start, "case {i}: declined but drew");
+            }
+        }
+        println!(
+            "{taken} stars at the edges byte-identical, {declined} declined ({wide} wider than the pixmap)"
+        );
+        assert!(
+            taken > 2_000 && declined > 2_000 && wide > 5_000,
+            "{taken} {declined} {wide}"
+        );
+    }
+
+    /// [`blend_solid`] with a translucent destination rule (`opaque` false) and an opaque
+    /// source (alpha 255), as [`rows`] calls it on a glow's edge pixels when the shaded colour
+    /// is opaque: `crate::raster::blend` bit for bit at every coverage.
+    #[test]
+    fn blend_solid_opaque_source_not_flagged() {
+        let mut rng = Rng::new(22.17);
+        let mut byte = || (rng.next() * 256.0) as u8;
+        for a in 0..=255u8 {
+            for _ in 0..300 {
+                let s = [byte(), byte(), byte(), 255];
+                let d = [byte(), byte(), byte(), byte()];
+                let mut want = d;
+                raster::blend(&mut want, s.map(u16::from), false, a);
+                let got = blend_solid(
+                    u32::from_le_bytes(d),
+                    u32::from_le_bytes(s),
+                    false,
+                    u32::from(a),
+                );
+                assert_eq!(got.to_le_bytes(), want, "{s:?} over {d:?} at {a}");
+            }
+        }
     }
 }

@@ -246,6 +246,10 @@ thread_local! {
 /// side of it ([`SPLIT_MARGIN`]). Anything else (a straight line, an ellipse, radii past the
 /// `powf` bound, a chord far from a quarter's, a sweep not near a quarter turn, a rounding too
 /// close to call: about one quarter in a thousand of the stars') is [`to_cubics`]'.
+///
+/// Radii: any sign, as kurbo takes them (their absolute values); radii within 1e-5 of zero
+/// make a straight line (`None`), as `to_cubics` says; non-finite radii are `to_cubics`'.
+/// The stars always pass positive radii. Tested in `quarter_radii_of_any_sign`.
 pub(crate) fn quarter(
     from: (f32, f32),
     to: (f32, f32),
@@ -883,6 +887,33 @@ pub(crate) mod tests {
 
     /// The split point [`super::quarter`] compares against is the cosine of kurbo's: a quarter
     /// takes two segments past `2 pi / 3.999999` radians.
+    /// [`quarter`] with negative, zero, tiny and non-finite radii: the same f32 points (or
+    /// the same straight line) as `to_cubics`, never a panic.
+    #[test]
+    fn quarter_radii_of_any_sign() {
+        type Pt32 = (f32, f32);
+        let cases: [(Pt32, Pt32, Pt32); 10] = [
+            ((10.0, 5.0), (5.0, 10.0), (-5.0, -5.0)),
+            ((10.0, 5.0), (5.0, 10.0), (-5.0, 5.0)),
+            ((10.0, 5.0), (5.0, 10.0), (5.0, -5.0)),
+            ((10.0, 5.0), (5.0, 10.0), (-5.0, -7.0)),
+            ((10.0, 5.0), (5.0, 10.0), (0.0, 0.0)),
+            ((10.0, 5.0), (5.0, 10.0), (-0.0, 5.0)),
+            ((10.0, 5.0), (5.0, 10.0), (1e-6, -1e-6)),
+            ((10.0, 5.0), (5.0, 10.0), (f32::NAN, 5.0)),
+            ((10.0, 5.0), (5.0, 10.0), (f32::INFINITY, f32::NEG_INFINITY)),
+            ((0.01, 0.0), (0.0, 0.01), (-0.01, -0.01)),
+        ];
+        for (from, to, radii) in cases {
+            let got = quarter_bits(from, to, radii);
+            assert_eq!(
+                got,
+                quarter_want(from, to, radii),
+                "{from:?} {to:?} {radii:?}"
+            );
+        }
+    }
+
     #[test]
     fn quarter_split_cosine() {
         let want = (2.0 * std::f64::consts::PI / 3.999_999).cos();
