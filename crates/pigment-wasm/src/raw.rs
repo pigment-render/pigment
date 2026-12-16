@@ -3,8 +3,9 @@
 //!
 //! Protocol, per call:
 //! 1. The glue allocates each input with [`pg_alloc`] and writes its bytes there.
-//! 2. It calls an entry point ([`pg_render`], [`pg_render_png`], [`pg_encode_png`]), passing each
-//!    input as `(ptr, len)`. The entry point returns 0 on success and 1 on error.
+//! 2. It calls an entry point ([`pg_render`], [`pg_render_png`], [`pg_encode_png`], [`pg_nebula`]),
+//!    passing each input as `(ptr, len)`. The entry point returns 0 on success and 1 on error
+//!    ([`pg_nebula`] also 2: see there).
 //! 3. It copies the output out of `pg_out_ptr()..+pg_out_len()`: the result bytes, or the error
 //!    message as UTF-8. Then it calls [`pg_out_free`] and [`pg_free`] for each input.
 //!
@@ -166,6 +167,40 @@ pub unsafe extern "C" fn pg_encode_png(
         alpha != 0,
         encode,
     ))
+}
+
+/// [`crate::nebula_flat`] over glue-owned inputs (track X1). `frame` is width, height, crop x,
+/// crop y, crop width, crop height. Returns 0 with the image, 2 with the scene (mode 0, or a
+/// scene with text), 1 with an error message.
+///
+/// # Safety
+/// Each `(ptr, len)` pair as for [`bytes`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pg_nebula(
+    params: *const u8,
+    params_len: usize,
+    preset: *const u8,
+    preset_len: usize,
+    width: f64,
+    height: f64,
+    crop_x: f64,
+    crop_y: f64,
+    crop_w: f64,
+    crop_h: f64,
+    mode: u32,
+    quality: u32,
+    encode: u32,
+    alpha: u32,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    let (params, preset) = unsafe { (bytes(params, params_len), bytes(preset, preset_len)) };
+    let frame = [width, height, crop_x, crop_y, crop_w, crop_h];
+    match crate::nebula_flat(params, preset, frame, mode, quality, encode, alpha != 0) {
+        Ok(crate::NebulaOut::Image(b)) => finish(Ok(b)),
+        Ok(crate::NebulaOut::Scene(b)) => finish(Ok(b)) + 2,
+        Err(e) => finish(Err(e)),
+    }
 }
 
 #[cfg(feature = "profile")]

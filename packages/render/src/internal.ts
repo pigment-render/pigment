@@ -5,3 +5,5 @@ export { loadPigment, type LoadOptions, type PigmentApi, type ExternalImage } fr
 // prepare's own public entry is "@pigment/render/prepare"; re-exported here for the benchmarks
 // (bench/cloudflare's Worker feature-detects `internal.prepare`).
 export { prepare, warmScene, type PrepareOptions } from "./prepare.js";
+// The nebula built in WASM, without rendering, and rendered with a given API (track X1).
+export { nebulaScene, renderNebulaWith, type NebulaScene } from "./nebula.js";

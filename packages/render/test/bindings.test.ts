@@ -48,7 +48,7 @@ describe("Pigment's own glue (no wasm-bindgen)", () => {
     const mod = new WebAssembly.Module(wasmBytes());
     expect(WebAssembly.Module.imports(mod)).toEqual([]);
     expect(WebAssembly.Module.exports(mod).map((e) => e.name).sort()).toEqual(
-      ["memory", "pg_alloc", "pg_encode_png", "pg_free", "pg_out_free", "pg_out_len", "pg_out_ptr", "pg_render", "pg_render_png"],
+      ["memory", "pg_alloc", "pg_encode_png", "pg_free", "pg_nebula", "pg_out_free", "pg_out_len", "pg_out_ptr", "pg_render", "pg_render_png"],
     );
   });
 

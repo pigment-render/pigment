@@ -10,6 +10,12 @@
 //                                        (TurboFan never compiles WASM), the tier Cloudflare's
 //                                        Workers appear to run Pigment in (round 21). Combines with
 //                                        the flags above.
+//   node bench/perf.mjs --scene wasm     the command buffer built in WASM (renderNebula, round 23)
+//                                        instead of Seedwall's draw through PigmentCanvas; the total
+//                                        is then one WASM call (build + render + encode). Also prints
+//                                        the build alone, JS against WASM: cold (the first build in
+//                                        this process) and warm (alternating, median of 15 each),
+//                                        and checks the two builds give the same bytes.
 //
 // Total = building the command buffer in JS (PigmentCanvas, as the benchmark's draw time counts
 // it) + `renderPng` (decode, draw, encode, copy out), on the production build (scripts/build-wasm.sh).
@@ -37,6 +43,9 @@ if (argv.includes("--liftoff") && !liftoff) {
   process.exit(child.status ?? 1);
 }
 const gate = argv.includes("--gate");
+const sceneAt = argv.indexOf("--scene");
+const SCENE = sceneAt >= 0 ? argv[sceneAt + 1] : "js";
+if (SCENE !== "js" && SCENE !== "wasm") { console.error(`--scene must be js or wasm, got ${SCENE}`); process.exit(1); }
 const rowAt = argv.indexOf("--row");
 const RUNS = { warmups: 2, runs: 9 };
 const W = 1920, H = 1080, GATE_MS = 5.0;
@@ -55,7 +64,7 @@ for (const [name, file, how] of [["production", "../packages/render/wasm/node/pi
 }
 
 register();
-const { PigmentCanvas, SvgCanvas, loadPigment } = await import("../packages/render/dist/internal.js");
+const { PigmentCanvas, SvgCanvas, loadPigment, nebulaScene } = await import("../packages/render/dist/internal.js");
 const { bindApi } = await import("../packages/render/wasm/api.mjs");
 const { Resvg } = require("@resvg/resvg-js");
 const { loadNebulaScenes } = await import("./scenes/nebula.ts");
@@ -67,7 +76,29 @@ const profWasm = require("../packages/render/wasm/profile/pigment_wasm.js");
 const prof = bindApi(profWasm);
 const STAGES = profWasm.profileStages().split(",");
 
-const build = () => { const c = new PigmentCanvas(W, H); scene.draw(c); return c.finish().cmds; };
+const jsBuild = () => { const c = new PigmentCanvas(W, H); scene.draw(c); return c.finish().cmds; };
+// ---------- the build alone, JS against WASM (--scene wasm) ----------
+// Cold first: the first build of each in this process (for WASM: its first call of the nebula
+// code, compiled lazily by Liftoff), before anything below warms either up.
+const NEB = { preset: "violet", width: W, height: H };
+let buildCmp;
+if (SCENE === "wasm") {
+  const once = (fn) => { const s = performance.now(); const r = fn(); return { ms: performance.now() - s, r }; };
+  const coldWasm = once(() => nebulaScene(api, NEB).cmds);
+  const coldJs = once(jsBuild);
+  const sameBytes = Buffer.compare(Buffer.from(coldWasm.r), Buffer.from(coldJs.r)) === 0;
+  const tj = [], tw = [];
+  for (let i = 0; i < 2 + 15; i++) {
+    const a = once(jsBuild).ms, b = once(() => nebulaScene(api, NEB).cmds).ms;
+    if (i >= 2) { tj.push(a); tw.push(b); }
+  }
+  buildCmp = { coldJs: coldJs.ms, coldWasm: coldWasm.ms, js: median(tj), wasm: median(tw), sameBytes, bytes: coldJs.r.length };
+}
+const BUILD_STAGE = SCENE === "wasm" ? "build (WASM)" : "build (JS)";
+const build = SCENE === "wasm" ? () => nebulaScene(api, NEB).cmds : jsBuild;
+const VIOLET = new TextEncoder().encode("violet");
+/** The whole request in one WASM call: build, render, encode (renderNebula without text). */
+const nebulaPng = (q) => api.nebula(new Uint8Array(0), VIOLET, [W, H, 0, 0, W, H], 1, q, "speed", false).bytes;
 
 // ---------- per stage (profile build) ----------
 profWasm.profileTake();
@@ -84,16 +115,16 @@ for (let i = 0; i < RUNS.warmups + RUNS.runs; i++) {
   if (i >= RUNS.warmups) samples.push({ build: t1 - t0, stages: [...st], boundary: t2 - t1 - inside, call: t2 - t1 });
 }
 const stageMs = Object.fromEntries([
-  ["build (JS)", median(samples.map((s) => s.build))],
+  [BUILD_STAGE, median(samples.map((s) => s.build))],
   ...STAGES.map((n, k) => [n, median(samples.map((s) => s.stages[k]))]),
   ["boundary", median(samples.map((s) => s.boundary))],
 ]);
 
 // ---------- total (production build) ----------
-const total = time(() => api.renderPng(build(), QUALITY, [], "speed", false), RUNS);
+const total = SCENE === "wasm" ? time(() => nebulaPng(QUALITY), RUNS) : time(() => api.renderPng(build(), QUALITY, [], "speed", false), RUNS);
 const callOnly = (() => { const cmds = build(); return time(() => api.renderPng(cmds, QUALITY, [], "speed", false), RUNS).ms; })();
 const png = total.last;
-const fastTotal = time(() => api.renderPng(build(), "fast", [], "speed", false), RUNS);
+const fastTotal = SCENE === "wasm" ? time(() => nebulaPng("fast"), RUNS) : time(() => api.renderPng(build(), "fast", [], "speed", false), RUNS);
 
 // ---------- fidelity against resvg-js, and the PNG against the pixels ----------
 const cmds = build();
@@ -128,12 +159,19 @@ function pngMatches(bytes, rgba) {
 const f2 = (v) => v.toFixed(2);
 const NAME = { fast: "Fast", exact: "Exact", turbo: "Turbo" }[QUALITY];
 console.log(`nebula violet ${W}x${H}, Pigment WASM ${NAME}, encode "speed", median of ${RUNS.runs} after ${RUNS.warmups} warm-ups (ms)`);
+console.log(`scene built in: ${SCENE === "wasm" ? "WASM (renderNebula)" : "JS (Seedwall's draw through PigmentCanvas)"}`);
 console.log(`WASM tier: ${liftoff ? `Liftoff only (node ${LIFTOFF_FLAG})` : "V8 default (Liftoff, then TurboFan for hot functions)"}`);
 console.log("\nper stage (profile build):");
 for (const [n, v] of Object.entries(stageMs)) console.log(`  ${n.padEnd(12)} ${f2(v).padStart(8)}`);
 const stageSum = Object.values(stageMs).reduce((a, b) => a + b, 0);
 console.log(`  ${"sum".padEnd(12)} ${f2(stageSum).padStart(8)}   (profile build, wall per call ${f2(median(samples.map((s) => s.build + s.call)))})`);
-console.log(`\ntotal (production build): ${f2(total.ms)} ms  (renderPng alone ${f2(callOnly)} ms; build in JS ${f2(stageMs["build (JS)"])} ms)`);
+console.log(`\ntotal (production build): ${f2(total.ms)} ms  (renderPng alone ${f2(callOnly)} ms; ${BUILD_STAGE} ${f2(stageMs[BUILD_STAGE])} ms)`);
+if (buildCmp) {
+  const b = buildCmp;
+  console.log(`build alone, ${b.bytes} command bytes, the same from JS and WASM: ${b.sameBytes ? "yes" : "NO"}`);
+  console.log(`  cold (first in this process): JS ${f2(b.coldJs)} ms, WASM ${f2(b.coldWasm)} ms`);
+  console.log(`  warm (alternating, median of 15): JS ${f2(b.js)} ms, WASM ${f2(b.wasm)} ms`);
+}
 console.log(`PNG: ${png.length} bytes, decodes with Node zlib to the drawn pixels: ${pngOk ? "yes" : "NO"}`);
 const showFid = (f) => `PSNR ${f2(f.psnr)} dB, ${(f.within2 * 100).toFixed(3)}% within ±2, ${(f.within4 * 100).toFixed(3)}% within ±4, max error ${f.maxErr}: ${meetsBar(f) ? "meets" : "MISSES"} the bar`;
 console.log(`fidelity vs resvg-js: ${showFid(fid)} (PSNR >= ${BAR.psnr}, ${BAR.within2 * 100}% / ${BAR.within4 * 100}%, max ${BAR.maxErr})`);
@@ -148,4 +186,4 @@ if (rowAt >= 0) {
 const ok = total.ms <= GATE_MS && pass && pngOk;
 console.log(`\ngate (${NAME}): ${f2(total.ms)} ms <= ${GATE_MS} ms and the bar: ${ok ? "PASS" : "FAIL"}`);
 if (gate) process.exit(ok ? 0 : 1);
-if (!pngOk) process.exit(1);
+if (!pngOk || (buildCmp && !buildCmp.sameBytes)) process.exit(1);
