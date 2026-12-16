@@ -27,7 +27,7 @@ export function summarize(xs) {
   };
 }
 
-export const DIFF_FIELDS = ["min", "p25", "median", "trimmed", "p90", "okMedian", "firstMedian", "laterMedian"];
+export const DIFF_FIELDS = ["min", "p25", "median", "trimmed", "p90", "okMedian", "firstMedian", "laterReqMedian", "laterMedian"];
 
 /** Per endpoint (matched by name) and field: { a, b, delta, pct } from row set a to row set b. */
 export function diffRows(a, b, fields = DIFF_FIELDS) {
@@ -43,4 +43,33 @@ export function diffRows(a, b, fields = DIFF_FIELDS) {
     out.push(row);
   }
   return out;
+}
+
+/** Merges the JSON objects in a tail event's log lines into one (later lines win); null if none parse. */
+export function mergeLogs(logs) {
+  let out = null;
+  for (const l of logs ?? []) {
+    try {
+      const o = JSON.parse(l?.message?.[0] ?? "null");
+      if (o && typeof o === "object") out = { ...out, ...o };
+    } catch { /* not ours */ }
+  }
+  return out;
+}
+
+/** Requests with no tail event that got an HTTP answer other than 200: probably stopped (exceededCpu). */
+export function countSuspectKilled(sent) {
+  return sent.filter((s) => !s.hasEvent && !s.error && s.status !== undefined && s.status !== 200).length;
+}
+
+/** Warnings when a run is compared with a base run made with different settings. */
+export function compareWarnings(base, cur) {
+  const w = [];
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  if (base.requests !== undefined && base.requests !== cur.requests) w.push(`--requests differs: base ${base.requests}, this run ${cur.requests}`);
+  if (base.gapMs !== undefined && base.gapMs !== cur.gapMs) w.push(`--gap differs: base ${base.gapMs}, this run ${cur.gapMs}`);
+  const names = (o) => Object.keys(o ?? {}).sort();
+  if (base.endpoints && !same(names(base.endpoints), names(cur.endpoints))) w.push(`endpoints differ (--only?): base ${names(base.endpoints).join(", ")}; this run ${names(cur.endpoints).join(", ")}`);
+  if (base.interleaved !== undefined && base.interleaved !== cur.interleaved) w.push(`interleaving differs: base ${base.interleaved}, this run ${cur.interleaved}`);
+  return w;
 }

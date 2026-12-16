@@ -110,7 +110,7 @@ Run-to-run noise (a prebuilt median of 31 to 56 ms across runs) is larger than m
 compare two builds: deploy each, run `--requests 100 --label A` and `--requests 100 --label B
 --compare A` a few minutes apart, and read `trim`, `p25` and `min` as well as `med`. Interleaving
 means a slow minute affects every endpoint. On the Free plan the heavy K-render probes can cause
-`exceededCpu` kills that spread into later requests: use `--only` to leave them out.
+`exceededCpu` kills that spread into later requests: leave the heavy probes (`prebuilt n=3`, `prebuilt n=10`, `build n=10`) out of interleaved runs with `--only`. `kill` counts requests whose event says `exceededCpu`; `kill?` counts requests with no event and a non-200 answer. `--compare` warns when `--requests`, `--gap` or the endpoint set differ from the base run.
 
 ## Caveats
 

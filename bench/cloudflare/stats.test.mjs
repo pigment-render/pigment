@@ -1,7 +1,7 @@
 // node --test bench/cloudflare/stats.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { diffRows, percentile, summarize, trimmedMean } from "./stats.mjs";
+import { compareWarnings, countSuspectKilled, diffRows, mergeLogs, percentile, summarize, trimmedMean, DIFF_FIELDS } from "./stats.mjs";
 
 test("percentile: nearest rank over the sorted values", () => {
   const xs = [5, 1, 3, 2, 4];
@@ -60,4 +60,36 @@ test("diffRows: undefined or zero base does not divide by zero", () => {
   assert.equal(d[0].median.delta, 3);
   assert.equal(d[0].median.pct, undefined);
   assert.equal(diffRows({ x: {} }, { x: { median: 3 } })[0].median, undefined);
+});
+
+test("diffRows covers the first-in-isolate and later-request medians", () => {
+  assert.ok(DIFF_FIELDS.includes("firstMedian") && DIFF_FIELDS.includes("laterReqMedian"));
+  const d = diffRows({ x: { firstMedian: 40, laterReqMedian: 20 } }, { x: { firstMedian: 30, laterReqMedian: 22 } });
+  assert.equal(d[0].firstMedian.delta, -10);
+  assert.equal(d[0].laterReqMedian.pct, 10);
+});
+
+test("mergeLogs merges every JSON line of an event and skips junk", () => {
+  const m = mergeLogs([{ message: ['{"iso":"a","seq":1,"first":true}'] }, { message: ["hello"] }, { message: ['{"inst":true,"r":0}'] }, {}]);
+  assert.deepEqual(m, { iso: "a", seq: 1, first: true, inst: true, r: 0 });
+  assert.equal(mergeLogs([]), null);
+  assert.equal(mergeLogs(undefined), null);
+  assert.deepEqual(mergeLogs([{ message: ['{"iso":"k","first":true}'] }]), { iso: "k", first: true }, "a killed request has only the entry line");
+});
+
+test("countSuspectKilled: non-200 with no event, not failed fetches", () => {
+  const sent = [
+    { hasEvent: false, status: 503 }, { hasEvent: false, status: 200 }, { hasEvent: true, status: 500 },
+    { hasEvent: false, error: "x" }, { hasEvent: false, status: 1102 }, { hasEvent: false },
+  ];
+  assert.equal(countSuspectKilled(sent), 2);
+  assert.equal(countSuspectKilled([]), 0);
+});
+
+test("compareWarnings flags different settings", () => {
+  const base = { requests: 100, gapMs: 250, interleaved: true, endpoints: { a: {}, b: {} } };
+  assert.deepEqual(compareWarnings(base, { ...base }), []);
+  assert.equal(compareWarnings(base, { ...base, requests: 40, gapMs: 100 }).length, 2);
+  assert.equal(compareWarnings(base, { ...base, endpoints: { a: {} } }).length, 1);
+  assert.deepEqual(compareWarnings({}, base), [], "old lines lacking fields do not warn");
 });

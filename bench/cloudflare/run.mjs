@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deploy, LOCAL } from "./deploy.mjs";
-import { diffRows, percentile, percentile as q, summarize } from "./stats.mjs";
+import { compareWarnings, countSuspectKilled, diffRows, mergeLogs, percentile as q, summarize } from "./stats.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "../..");
@@ -33,7 +33,13 @@ const WRANGLER = join(REPO, "bench/node_modules/.bin/wrangler");
 const RESULTS = join(HERE, "results.jsonl");
 
 const argv = process.argv.slice(2);
-const opt = (name, dflt) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : dflt; };
+const opt = (name, dflt) => {
+  const i = argv.indexOf(name);
+  if (i < 0) return dflt;
+  const v = argv[i + 1];
+  if (v === undefined || v.startsWith("--")) { console.error(`${name} needs a value`); process.exit(2); }
+  return v;
+};
 const MAX_REQUESTS = 200;
 const REQUESTS = Number(opt("--requests", 40));
 if (!Number.isInteger(REQUESTS) || REQUESTS < 1 || REQUESTS > MAX_REQUESTS) { console.error(`--requests must be a whole number from 1 to ${MAX_REQUESTS}`); process.exit(2); }
@@ -78,7 +84,10 @@ function printDiff(baseLabel, baseRun, curLabel, rowsB) {
   const d = diffRows(baseRun.endpoints, rowsB);
   const f = (c) => (c ? `${c.a}->${c.b} (${c.delta >= 0 ? "+" : ""}${c.delta}${c.pct === undefined ? "" : `, ${c.pct >= 0 ? "+" : ""}${c.pct}%`})` : "-");
   console.log(`\ndiff: ${baseLabel} (${baseRun.date?.slice(0, 16)}, ${baseRun.requests} req) -> ${curLabel}, cpu ms`);
-  for (const r of d) console.log(`${r.name.padEnd(20)} med ${f(r.median)}  trimmed ${f(r.trimmed)}  min ${f(r.min)}  p25 ${f(r.p25)}  p90 ${f(r.p90)}`);
+  for (const r of d) {
+    console.log(`${r.name.padEnd(20)} med ${f(r.median)}  trimmed ${f(r.trimmed)}  min ${f(r.min)}  p25 ${f(r.p25)}  p90 ${f(r.p90)}`);
+    if (r.firstMedian || r.laterReqMedian) console.log(`${"".padEnd(20)} first-in-isolate med ${f(r.firstMedian)}  later requests med ${f(r.laterReqMedian)}`);
+  }
   if (!d.length) console.log("(no endpoints in common)");
 }
 
@@ -168,16 +177,23 @@ async function main() {
   const tag = Math.random().toString(36).slice(2, 8);
   const sent = new Map(); // id -> { ep, clientMs, status, bytes }
   const events = new Map(); // id -> tail event
-  const tail = startTail((ev) => {
+  // Ctrl-C, a closed terminal or a kill: stop the tail and remove its temp file, then exit. Registered
+  // before the tail starts, and repeated signals are ignored so a second Ctrl-C cannot cut cleanup short.
+  let stopping = false, tail;
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.on(sig, () => {
+      if (stopping) return;
+      stopping = true;
+      console.error(`${sig}: stopping the tail`);
+      (tail ? tail.stop() : Promise.resolve()).finally(() => process.exit(130));
+    });
+  }
+  tail = startTail((ev) => {
     const u = ev?.event?.request?.url;
     if (!u) return;
     const id = new URL(u).searchParams.get("id");
     if (id && sent.has(id)) events.set(id, ev);
   });
-  // Ctrl-C, a closed terminal or a kill: stop the tail and remove its temp file, then exit.
-  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-    process.once(sig, () => { console.error(`${sig}: stopping the tail`); tail.stop().finally(() => process.exit(130)); });
-  }
   try {
     await tail.ready;
     console.error(`run ${tag}: ${REQUESTS} requests x ${ENDPOINTS.length} endpoints, ${GAP_MS} ms apart, ${SEQUENTIAL ? "one endpoint at a time" : "interleaved"}`);
@@ -221,12 +237,14 @@ async function main() {
       outcomes[e.outcome] = (outcomes[e.outcome] ?? 0) + 1;
       for (const x of e.exceptions ?? []) { const m = `${x.name}: ${x.message}`.slice(0, 120); exceptions[m] = (exceptions[m] ?? 0) + 1; }
     }
+    const suspectKilled = countSuspectKilled(ids.map((id) => ({ ...sent.get(id), hasEvent: events.has(id) })));
     for (const id of ids.filter((x) => !events.has(x))) {
       const s = sent.get(id);
       const k = s.error ? "no event (fetch failed)" : s.status === 200 ? "no event" : `no event (HTTP ${s.status})`;
       outcomes[k] = (outcomes[k] ?? 0) + 1;
     }
-    const logs = evs.map((e) => { try { return JSON.parse(e.logs?.[0]?.message?.[0] ?? "null"); } catch { return null; } });
+    // The Worker logs several lines per request (entry first, so killed requests have it): merge them.
+    const logs = evs.map((e) => mergeLogs(e.logs));
     const isolates = new Set(logs.filter(Boolean).map((l) => l.iso)).size;
     const inst = logs.filter((l) => l?.inst).length;
     const warmCpu = evs.filter((_, i) => logs[i] && !logs[i].inst && !logs[i].built).map((e) => e.cpuTime);
@@ -238,7 +256,7 @@ async function main() {
     const laterReq = evs.filter((_, i) => logs[i]?.first === false).map((e) => e.cpuTime);
     const row = {
       path: ep.path, k: ep.k,
-      ...summarize(cpu), killed: outcomes.exceededCpu ?? 0, exceptions, wallMedian: wall.length ? q(wall, 0.5) : undefined, outcomes, isolates, instantiated: inst,
+      ...summarize(cpu), killed: outcomes.exceededCpu ?? 0, suspectKilled, exceptions, wallMedian: wall.length ? q(wall, 0.5) : undefined, outcomes, isolates, instantiated: inst,
       okN: okCpu.length, okMedian: okCpu.length ? q(okCpu, 0.5) : undefined, okP90: okCpu.length ? q(okCpu, 0.9) : undefined,
       firstReqN: firstReq.length, firstMedian: percentile(firstReq, 0.5), laterReqN: laterReq.length, laterReqMedian: percentile(laterReq, 0.5),
       warmMedian: warmCpu.length ? q(warmCpu, 0.5) : undefined,
@@ -257,24 +275,27 @@ async function main() {
 
   const pad = (s, n) => String(s ?? "-").padStart(n);
   console.log(`\ncpuTime and wallTime in ms (Cloudflare's tail); ${REQUESTS} requests per endpoint; run ${tag}`);
-  console.log(`${"endpoint".padEnd(20)}${pad("n", 4)}${pad("min", 6)}${pad("p25", 6)}${pad("med", 6)}${pad("trim", 7)}${pad("p90", 6)}${pad("max", 6)}${pad("kill", 5)}${pad("ok med", 7)}${pad("/K", 6)}${pad("wall med", 9)}${pad("isol", 6)}${pad("inst", 6)}  outcomes`);
+  console.log(`${"endpoint".padEnd(20)}${pad("n", 4)}${pad("min", 6)}${pad("p25", 6)}${pad("med", 6)}${pad("trim", 7)}${pad("p90", 6)}${pad("max", 6)}${pad("kill", 5)}${pad("kill?", 6)}${pad("ok med", 7)}${pad("/K", 6)}${pad("wall med", 9)}${pad("isol", 6)}${pad("inst", 6)}  outcomes`);
   for (const [name, r] of Object.entries(rows)) {
-    console.log(`${name.padEnd(20)}${pad(r.n, 4)}${pad(r.min, 6)}${pad(r.p25, 6)}${pad(r.median, 6)}${pad(r.trimmed, 7)}${pad(r.p90, 6)}${pad(r.max, 6)}${pad(r.killed, 5)}${pad(r.okMedian, 7)}${pad(r.perRenderMedian, 6)}${pad(r.wallMedian, 9)}${pad(r.isolates, 6)}${pad(r.instantiated, 6)}  ${Object.entries(r.outcomes).map(([k, v]) => `${k} ${v}`).join(", ")}`);
+    console.log(`${name.padEnd(20)}${pad(r.n, 4)}${pad(r.min, 6)}${pad(r.p25, 6)}${pad(r.median, 6)}${pad(r.trimmed, 7)}${pad(r.p90, 6)}${pad(r.max, 6)}${pad(r.killed, 5)}${pad(r.suspectKilled, 6)}${pad(r.okMedian, 7)}${pad(r.perRenderMedian, 6)}${pad(r.wallMedian, 9)}${pad(r.isolates, 6)}${pad(r.instantiated, 6)}  ${Object.entries(r.outcomes).map(([k, v]) => `${k} ${v}`).join(", ")}`);
   }
   for (const [name, r] of Object.entries(rows)) if (r.firstReqN) console.log(`${name}: first request in an isolate (${r.firstReqN}) median ${r.firstMedian} ms; later requests (${r.laterReqN}) median ${r.laterReqMedian ?? "-"} ms`);
   for (const [name, r] of Object.entries(rows)) if (r.firstRender?.length) console.log(`${name}: isolate's first render ${r.firstRender.join(", ")} ms; later requests median ${r.laterMedian ?? "-"} ms`);
   for (const [name, r] of Object.entries(rows)) for (const [m, c] of Object.entries(r.exceptions)) console.log(`exception x${c} in ${name}: ${m}`);
-  console.log("n, min, p25, med, trim, p90, max: every request with an event, killed (exceededCpu) ones included; percentiles are nearest rank; trim is the mean without the lowest and highest 10%. kill: requests stopped for exceeding the CPU limit.");
+  console.log("n, min, p25, med, trim, p90, max: every request with an event, killed (exceededCpu) ones included; percentiles are nearest rank; trim is the mean without the lowest and highest 10%. kill: requests whose event says exceededCpu. kill?: requests with no event and a non-200 answer (probably stopped too; their cpuTime is not in the statistics).");
   console.log("ok med: median cpu of the requests that finished (outcome ok). /K: ok med / renders per request. isol: distinct isolates. inst: requests that instantiated the WASM.");
 
-  const allIsolates = new Set([...events.values()].map((e) => { try { return JSON.parse(e.logs?.[0]?.message?.[0]).iso; } catch { return undefined; } }).filter(Boolean)).size;
+  const allIsolates = new Set([...events.values()].map((e) => { try { return mergeLogs(e.logs)?.iso; } catch { return undefined; } }).filter(Boolean)).size;
   const line = {
     date: new Date().toISOString(), sha: git("rev-parse", "HEAD"), dirty: Boolean(git("status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude)bench/cloudflare/results.jsonl")),
     wrangler: execFileSync(WRANGLER, ["--version"], { encoding: "utf8" }).trim().split("\n").pop(),
     requests: REQUESTS, gapMs: GAP_MS, run: tag, ...(LABEL ? { label: LABEL } : {}), interleaved: !SEQUENTIAL, isolates: allIsolates, endpoints: rows,
   };
   console.log(`isolates seen across the run: ${allIsolates}`);
-  if (baseRun) printDiff(COMPARE, baseRun, LABEL ?? tag, rows);
+  if (baseRun) {
+    for (const w of compareWarnings(baseRun, line)) console.log(`warning: ${w}`);
+    printDiff(COMPARE, baseRun, LABEL ?? tag, rows);
+  }
   if (!argv.includes("--no-save")) {
     appendFileSync(RESULTS, `${JSON.stringify(line)}\n`);
     console.error(`appended to ${RESULTS}`);
