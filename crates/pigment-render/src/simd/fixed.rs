@@ -662,6 +662,11 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// Bytes the wasm32 SIMD kernel blended in `over_const_matches_over_for_every_accepted_alpha`.
+        static SIMD_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// Every destination byte, every source byte at or under alpha, at every alpha that
     /// [`ConstAlpha::new`] accepts: [`over_const`] gives [`over`]'s bytes. Lengths that are not
     /// a multiple of 16 bytes (the scalar tail) are covered too. Alphas it refuses keep `over`.
@@ -695,11 +700,31 @@ mod tests {
                 over(&mut want, &src);
                 over_const(&mut got, &src, k);
                 assert!(want == got, "alpha {a}, {n} bytes");
+                // The kernel alone (no scalar tail) on the whole 16-byte part, so on wasm32 with
+                // simd128 the SIMD lanes are what this checks, not the scalar loop.
+                let mut bulk = dst.clone();
+                let done = imp::bulk_const(&mut bulk, &src, k.k);
+                if cfg!(all(target_arch = "wasm32", target_feature = "simd128")) {
+                    assert_eq!(done, n / 16 * 16, "the SIMD kernel ran");
+                    SIMD_CHECKED.set(SIMD_CHECKED.get() + done);
+                } else {
+                    assert_eq!(done, 0);
+                }
+                assert!(
+                    bulk[..done] == want[..done],
+                    "alpha {a}, {n} bytes, SIMD part"
+                );
             }
         }
         // Most alphas take the constant path; 0 never does (its factor is 2^15).
         assert!(accepted > 200, "{accepted}");
         assert!(ConstAlpha::new(0).is_none());
+        if cfg!(all(target_arch = "wasm32", target_feature = "simd128")) {
+            println!(
+                "SIMD kernel checked: {accepted} alphas, {} bytes",
+                SIMD_CHECKED.get()
+            );
+        }
     }
 
     /// The model of `i16x8.q15mulr_sat` the check relies on, against the spec's definition
