@@ -23,12 +23,18 @@ Options for `run.mjs`:
 
 | option | meaning |
 |---|---|
-| `--requests N` | requests per endpoint (default 40) |
+| `--requests N` | requests per endpoint, 1 to 200 (default 40) |
 | `--gap MS` | pause between requests (default 250) |
+| `--sequential` | one endpoint at a time (the old order). The default interleaves the endpoints: round 1 of each, then round 2, and so on, so drift hits them all equally |
+| `--label NAME` | name this run in `results.jsonl` |
+| `--compare LABEL` | after the run, print a diff against the latest saved run labelled LABEL (checked before any request is sent) |
+| `--diff A B` | no requests: print the diff between the latest saved runs labelled A and B |
 | `--deploy` | run `deploy.mjs` first |
 | `--no-build` | with `--deploy`: skip `scripts/build-wasm.sh`, but fail if the WASM is older than the sources |
 | `--only a,b` | only these endpoints, by name |
 | `--no-save` | do not append to `results.jsonl` |
+
+Unit tests for the statistics (percentiles, trimmed mean, diff): `node --test bench/cloudflare/stats.test.mjs`.
 
 Environment:
 
@@ -64,6 +70,7 @@ instantiated the WASM. From these lines, the table counts how many isolates serv
 | build n=10 | `/build?n=10` | the scene built 10 times in one request (a JS JIT probe) |
 | rgba (render only) | `/rgba?discard=1` | `api.render` without encode, from a cached command buffer |
 | prebuilt n=1, 3, 10 | `/prebuilt?discard=1&n=K` | render and encode K times in one request (the WASM JIT probe) |
+| warm | `/warm` | no work: reports whether this was the isolate's first request and whether the package's optional `prepare()` ran |
 | full discard | `/?discard=1` | build, render and encode, without the body |
 | full (PNG body) | `/` | the real request, returning a 6.2 MB PNG |
 
@@ -82,13 +89,28 @@ the JS loop takes 7.7 to 8.5 ms.
 
 Columns:
 
-- `min`, `med`, `p90` and `max` cover every request that has an event, including the ones stopped
-  for `exceededCpu`. Percentiles are nearest rank over the sorted values: the value at index
-  `round(p x (n - 1))`.
+- `min`, `p25`, `med`, `trim`, `p90` and `max` cover every request that has an event, including the
+  ones stopped for `exceededCpu`. Percentiles are nearest rank over the sorted values: the value at
+  index `round(p x (n - 1))`. `trim` is the mean after dropping the lowest and highest 10%.
+- `kill` is the number of requests stopped for `exceededCpu`.
 - `ok med` is the median over requests that finished.
 - `/K` is `ok med` divided by the number of renders.
 
+Every request also logs `first` (it is the first request its isolate served). `run.mjs` prints, per
+endpoint, the median cpuTime of first-in-isolate requests against later ones.
+
+If the package exports `prepare()`, the Worker feature-detects it and calls it once at global scope,
+with `{ module }` (the WASM module). `/warm` and the request log show `prep`: `absent`, `ok` or `error: ...`.
+
 If `/K` falls sharply as K grows, warm-up (tier-up) dominates a single render.
+
+## Steadier numbers
+
+Run-to-run noise (a prebuilt median of 31 to 56 ms across runs) is larger than many changes. To
+compare two builds: deploy each, run `--requests 100 --label A` and `--requests 100 --label B
+--compare A` a few minutes apart, and read `trim`, `p25` and `min` as well as `med`. Interleaving
+means a slow minute affects every endpoint. On the Free plan the heavy K-render probes can cause
+`exceededCpu` kills that spread into later requests: use `--only` to leave them out.
 
 ## Caveats
 
