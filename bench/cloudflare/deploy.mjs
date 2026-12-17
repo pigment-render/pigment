@@ -4,7 +4,8 @@
 //
 // 1. Builds the WASM (scripts/build-wasm.sh; cargo is incremental, so an unchanged tree is quick).
 //    `--no-build` skips that, but still refuses a build older than the Rust and glue sources.
-// 2. Bundles worker.ts with wrangler (packages/render's TypeScript source, the web .wasm, and
+// 2. Bundles worker.ts with wrangler (packages/render's TypeScript source, the web .wasm and the
+//    nebula build's web .wasm, and
 //    Seedwall's nebula draw from SEEDWALL_DIR via two aliases) and deploys it to workers.dev.
 // 3. Saves the workers.dev URL wrangler prints to bench/cloudflare/.local.json (git-ignored), for
 //    run.mjs. The URL holds the account's subdomain: never commit it.
@@ -19,6 +20,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "../..");
 export const LOCAL = join(HERE, ".local.json");
 const WASM = join(REPO, "packages/render/wasm/web/pigment_wasm_bg.wasm");
+// The nebula build, which the Worker also bundles (round 24: `/strips?child=rust`).
+const NEBULA_WASM = join(REPO, "packages/render/wasm/nebula/web/pigment_wasm_bg.wasm");
 const WRANGLER = join(REPO, "bench/node_modules/.bin/wrangler");
 
 /** Newest mtime of the files under `dir` (recursive) that `keep` accepts. */
@@ -32,15 +35,15 @@ function newest(dir, keep) {
   return m;
 }
 
-/** Throws unless the web .wasm is newer than every Rust source, Cargo manifest and JS glue file. */
+/** Throws unless both web .wasm builds (default and nebula) are newer than every Rust source, Cargo manifest and JS glue file. */
 export function checkWasmFresh() {
-  if (!existsSync(WASM)) throw new Error("the WASM build is missing: run bash scripts/build-wasm.sh");
+  for (const w of [WASM, NEBULA_WASM]) if (!existsSync(w)) throw new Error("the WASM build is missing: run bash scripts/build-wasm.sh");
   const src = Math.max(
     newest(join(REPO, "crates"), (f) => f.endsWith(".rs") || f.endsWith(".js") || f === "Cargo.toml"),
     statSync(join(REPO, "Cargo.toml")).mtimeMs,
     statSync(join(REPO, "Cargo.lock")).mtimeMs,
   );
-  if (statSync(WASM).mtimeMs < src) throw new Error("the WASM build is older than the Rust sources: run bash scripts/build-wasm.sh (or deploy without --no-build)");
+  if (Math.min(statSync(WASM).mtimeMs, statSync(NEBULA_WASM).mtimeMs) < src) throw new Error("the WASM build is older than the Rust sources: run bash scripts/build-wasm.sh (or deploy without --no-build)");
 }
 
 /** The Seedwall checkout whose nebula draw() the Worker bundles. */

@@ -83,7 +83,7 @@ instantiated the WASM. From these lines, the table counts how many isolates serv
 | strips n=4, 6, 8 | `/strips?n=K` | the picture in K strips: a parent and K child invocations, returning the stitched PNG (below) |
 | strips n=6 cached | `/strips?n=6&child=cached` | the children send a strip their isolate rendered once: the transfer and stitch alone |
 | strips n=6 fanout | `/strips?n=6&child=noop` | the children do nothing: the fan-out alone |
-| strips n=6 cached nocheck | `/strips?n=6&child=cached&check=0` | as `cached`, without the per-body length check (measurement only: the check's cost) |
+| strips n=6, 8, 10, 12 rust | `/strips?n=K&child=rust` | as `strips n=K`, with each child calling `renderNebulaStrip` (the nebula build: the scene built in Rust, one WASM call, no JS scene building) |
 
 `/mathprobe` is not one of the measured endpoints: it renders nothing and returns `nebulaMathProbe()`
 (`packages/render/src/nebula-probe.ts`) as JSON. It shows whether this runtime's `Math` (sin, cos, pow, hypot) gives the
@@ -118,6 +118,11 @@ endpoint, the median cpuTime of first-in-isolate requests against later ones.
 If the package exports `prepare()`, the Worker feature-detects it and calls it once at global scope,
 with `{ module }` (the WASM module). `/warm` and the request log show `prep`: `absent`, `ok` or `error: ...`.
 
+The Worker also loads the nebula build (`wasm/nebula/web/pigment_wasm_bg.wasm`) at global scope and
+warms it with `prepareNebula` (`@pigment/render/prepare`: one 1080p violet strip, rows 0 to 128), so a
+`child=rust` child's first request in an isolate pays neither the instantiation nor the first-call
+compile. `/warm` and the request log show it as `nprep`.
+
 If `/K` falls sharply as K grows, warm-up (tier-up) dominates a single render.
 
 ## Strips
@@ -127,7 +132,9 @@ If `/K` falls sharply as K grows, warm-up (tier-up) dominates a single render.
 whole render. The parent calls the Worker's own `Strip` entrypoint K times at once through
 `ctx.exports` (a loopback service binding: on by default from compatibility date 2025-11-17; this
 Worker's is 2026-12-01). Each call is its own invocation. Each child builds the scene in JS, then
-renders and encodes only its rows (`renderPngStrip`). Each child answers with its 40-byte strip
+renders and encodes only its rows (`renderPngStrip`); with `child=rust` it calls `renderNebulaStrip`
+instead (the scene built in Rust and its rows rendered in one call into the nebula build, which the
+parent then uses for the stitch too). Each child answers with its 40-byte strip
 header in `x-pigment-strip` (hex) and only its deflate blocks as the body. The parent never holds
 the blocks: it makes the PNG's head and tail from the headers (`stitchHeads`: a new IHDR, combined
 Adler-32 and CRC-32) and pipes head, each child's body and tail into a `FixedLengthStream`, which it
@@ -135,12 +142,13 @@ returns. The WASM is loaded before the fan-out, so children in the parent's isol
 A child that fails (an exception, a status other than 200, no header, or a `Content-Length` that is
 not its header's block length) is logged by the parent as `failed: [{ k, status, error }]`, and the
 request answers 502; `run.mjs` prints them. The total alone is not a check (one body short and
-another long by as much add up), so each body also goes through its own `FixedLengthStream` of its
-header's length: a body of the wrong length whose length was not known up front ends the response
-with an error after the 200, never a whole PNG with a bad IDAT. The parent logs that as
-`streamError`, and `run.mjs` counts it ("stream errors after the 200"). That check is JS per chunk
-(locally about 1,500 chunks of 4 KB per 6.2 MB PNG; workerd does not pipe one TransformStream into
-another, so a FixedLengthStream per body cannot do it natively); `cached nocheck` measures its cost.
+another long by as much add up), so **each child checks its own body against its header's length
+before it answers** (it holds the whole strip; it answers 500 otherwise, and the parent's 502 names
+it). The parent checks the total through the `FixedLengthStream`: a total of the wrong length (a body
+cut short in transit) ends the response with an error after the 200, never a whole PNG. The parent
+logs that as `streamError`, and `run.mjs` counts it ("stream errors after the 200"). Round 23's
+per-body check in the parent (a JS TransformStream counting each of about 1,500 chunks) cost 60 to
+90 ms of parent CPU on Cloudflare (run r23-merged) and is gone (round 24).
 
 In run h8ucze (round 23, the first deploy) the parent cost 8 to 14 ms. That parent read every
 strip into its own memory (`arrayBuffer`, 6.2 MB) and, without `discard`, built a Blob of them.
@@ -165,7 +173,9 @@ compare `/strips?n=6` with `/` after inflating both. They decode to the same pix
 
 Mac estimate: `node bench/cloudflare/strips-local.mjs` (and `--liftoff`) times each strip, the
 stitch and the scene build, checks that every strip's rows are the full render's and that the
-stitched PNG inflates to it, and prints the Cloudflare estimate (Mac Liftoff x 1.8).
+stitched PNG inflates to it, and prints the Cloudflare estimate (Mac Liftoff x 1.8). `--rust` times
+the `child=rust` child instead (`renderNebulaStrip`, and its strips checked against the JS path's);
+`--cold K` times the first strip in K fresh processes, with and without `prepareNebula`.
 
 ## Steadier numbers
 
