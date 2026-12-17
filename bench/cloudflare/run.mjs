@@ -84,6 +84,7 @@ const ALL = [
   { name: "strips n=8 rust", path: "/strips?n=8&child=rust", k: 1, strips: 8 },
   { name: "strips n=10 rust", path: "/strips?n=10&child=rust", k: 1, strips: 10 },
   { name: "strips n=12 rust", path: "/strips?n=12&child=rust", k: 1, strips: 12 },
+  { name: "strips n=16 rust", path: "/strips?n=16&child=rust", k: 1, strips: 16 },
 ];
 const ENDPOINTS = ONLY ? ALL.filter((e) => ONLY.includes(e.name)) : ALL;
 
