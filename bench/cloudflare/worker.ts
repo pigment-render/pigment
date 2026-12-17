@@ -48,8 +48,7 @@ import wasmModule from "../../packages/render/wasm/web/pigment_wasm_bg.wasm";
 import nebulaModule from "../../packages/render/wasm/nebula/web/pigment_wasm_bg.wasm";
 import * as internal from "../../packages/render/src/internal.ts";
 import { PigmentCanvas, loadPigment, type PigmentApi } from "../../packages/render/src/internal.ts";
-import { loadNebula, renderNebulaStripWith } from "../../packages/render/src/nebula.ts";
-import { prepareNebula } from "../../packages/render/src/prepare.ts";
+import { loadNebula, prepareNebula, renderNebulaStripWith } from "../../packages/render/src/nebula.ts";
 // `seedwall-nebula` and `seedwall-rng` are aliased at deploy time to the Seedwall checkout (deploy.mjs, SEEDWALL_DIR).
 import { nebula } from "seedwall-nebula";
 import { createRng } from "seedwall-rng";
@@ -182,9 +181,10 @@ function stripCount(v: string | null): number | undefined {
  * strips' worth of nothing: the fan-out alone, answered as text).
  *
  * Lengths: each child checks its body against its own header's length before it answers (it holds the
- * whole strip; 500 otherwise). The parent checks each child's Content-Length against its header when the
- * header arrives (502), and the total through the FixedLengthStream (a short or long total errors the
- * stream: the client gets a cut-off body). Round 23's per-body JS check in the parent (a TransformStream
+ * whole strip; 500 otherwise): that catches an encoder bug, a strip whose header and blocks disagree. A
+ * body damaged in transit (cut short or overlong between child and parent) is caught by the total: the
+ * FixedLengthStream errors the stream and the client gets a cut-off body, never a whole PNG. The parent
+ * also compares each child's Content-Length with its header when one arrives (502). Round 23's per-body JS check in the parent (a TransformStream
  * counting every chunk) is gone: it cost 60 to 90 ms of parent CPU on Cloudflare.
  */
 async function strips(url: URL, ctx: Loopback, log: Record<string, unknown>): Promise<Response> {
@@ -306,8 +306,9 @@ export class Strip extends WorkerEntrypoint {
       }
     }
     // The child holds the whole strip: its body must be the length its header says, or the parent's
-    // PNG would be corrupt. Checked here, once, natively cheap (two numbers), instead of per chunk in
-    // the parent.
+    // PNG would be corrupt. This catches encoder bugs (header and blocks disagree), checked once here
+    // (two numbers) instead of per chunk in the parent; damage in transit is caught by the parent's
+    // total length check (FixedLengthStream).
     if (strip.length < 40 || bodyLength(strip.subarray(0, 40)) !== strip.length - 40) {
       console.log(JSON.stringify({ role: "child", error: `strip ${strip.length} bytes, header says ${strip.length >= 40 ? bodyLength(strip.subarray(0, 40)) + 40 : "none"}` }));
       return new Response("strip body length differs from its header", { status: 500 });

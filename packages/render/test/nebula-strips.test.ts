@@ -32,6 +32,8 @@ let createRng: (seed: number) => () => number;
 
 beforeAll(async () => {
   requireWasm();
+  // A SEEDWALL_DIR that is set must be there: no silent fallback to the WASM-built scene.
+  if (process.env.SEEDWALL_DIR && !hasSeedwall) throw new Error(`SEEDWALL_DIR is set but has no src/generators/nebula.ts: ${seedwallDir}`);
   api = await loadNebula();
   if (!hasSeedwall) return;
   gen = ((await import(pathToFileURL(`${seedwallDir}/src/generators/nebula.ts`).href)) as { nebula: Gen }).nebula;
@@ -52,10 +54,11 @@ const raster = (_svg: string, b: Region): Uint8Array => {
 };
 
 /** The reference scene: Seedwall's draw through PigmentCanvas when there, else the scene WASM builds. */
-function referenceScene(preset: string, width: number, height: number) {
-  if (!gen) return nebulaScene(api, { preset, width, height });
+function referenceScene(preset: string, width: number, height: number, params?: Params, seed?: number) {
+  if (!gen) return nebulaScene(api, { preset, width, height, params, seed });
   const p: Params = Object.fromEntries(Object.entries(gen.params).map(([k, d]) => [k, d.default as Params[string]]));
-  Object.assign(p, gen.presets.find((x) => x.id === preset)!.params);
+  Object.assign(p, gen.presets.find((x) => x.id === preset)!.params, params ?? {});
+  if (seed !== undefined) p.seed = seed;
   const c = new PigmentCanvas(width, height);
   gen.draw(p, { w: width, h: height }, createRng(p.seed as number), c);
   return c.finish();
@@ -132,6 +135,10 @@ describe(`renderNebulaStrip equals renderPngStrip over the ${hasSeedwall ? "JS-b
     const opts = { preset: "ember", params: { shape: "band", stars: 2.5, grain: 0.2 }, seed: 77, width: 640, height: 360 };
     const whole = inflatePng(await renderNebulaWith(api, opts));
     const strips = await Promise.all(splitRows(360, 5).map((rows) => renderNebulaStripWith(api, { ...opts, rows })));
+    // Against Seedwall's JS draw with the same params and seed.
+    const ref = referenceScene("ember", 640, 360, opts.params, opts.seed);
+    for (const [i, [y0, y1]] of splitRows(360, 5).entries())
+      expect(Buffer.from(strips[i]!).equals(Buffer.from(api.renderPngStrip(ref.cmds, "turbo", [], "speed", false, y0, y1))), `${y0}-${y1}`).toBe(true);
     const { head, tail } = api.stitchHeads(strips.map((x) => x.subarray(0, STRIP_HEADER)));
     expect(inflatePng(Buffer.concat([head, ...strips.map((x) => x.subarray(STRIP_HEADER)), tail])).equals(whole)).toBe(true);
     expect(readStripHeader(strips[1]!)).toMatchObject({ width: 640, height: 360, alpha: false, small: false });
@@ -161,6 +168,21 @@ describe("renderNebulaStrip: errors, not panics", () => {
     const got = await renderNebulaStrip({ preset: "veil", width: 64, height: 36, rows: [12, 36] });
     expect(got).toEqual(await renderNebulaStripWith(api, { preset: "veil", width: 64, height: 36, rows: [12, 36] }));
     expect(readStripHeader(got)).toMatchObject({ y0: 12, y1: 36 });
+  });
+});
+
+describe("the glue checks the rows itself", () => {
+  it("nebulaFlat rejects rows that are not whole numbers, before the call", () => {
+    const glueSrc = readFileSync(new URL("../../../crates/pigment-wasm/js/glue.js", import.meta.url), "utf8");
+    const bind = new Function(`${glueSrc}; return bind;`)() as (x: unknown, m?: WebAssembly.Module) => { nebulaFlat: (...a: unknown[]) => { bytes: Uint8Array }; broken: boolean };
+    const m = new WebAssembly.Module(readFileSync(new URL("../wasm/nebula/web/pigment_wasm_bg.wasm", import.meta.url)));
+    const glue = bind(new WebAssembly.Instance(m, {}).exports, m);
+    const e = new TextEncoder();
+    const call = (y0: unknown, y1: unknown) => glue.nebulaFlat(e.encode(""), e.encode("violet"), [40, 30, 0, 0, 40, 30], 3, "turbo", "speed", false, y0, y1);
+    for (const [y0, y1] of [[0.5, 3], [0, NaN], [-1, 3], [0, Infinity], [0, 2 ** 32], ["0", 3], [0, 3n]] as [unknown, unknown][])
+      expect(() => call(y0, y1), `${String(y0)}..${String(y1)}`).toThrow(/rows/);
+    expect(glue.broken).toBe(false);
+    expect(call(0, 30).bytes.length).toBeGreaterThan(40);
   });
 });
 
@@ -200,7 +222,7 @@ describe("prepareNebula (a Worker's global scope)", () => {
   it("without a module in Node: loads the Node nebula build synchronously, once; loadNebula then gives it", async () => {
     vi.resetModules();
     const neb = await import("../src/nebula");
-    const pre = await import("../src/prepare");
+    const pre = neb;
     expect(pre.prepareNebula()).toBeUndefined();
     const got = await neb.loadNebula();
     const spy = vi.spyOn(WebAssembly, "Instance");
@@ -213,7 +235,7 @@ describe("prepareNebula (a Worker's global scope)", () => {
   it("from a Module or bytes: the web build, which loadNebula and renderNebulaStrip then use; strips keep their bytes", async () => {
     vi.resetModules();
     const neb = await import("../src/nebula");
-    const pre = await import("../src/prepare");
+    const pre = neb;
     expect(pre.prepareNebula({ module: new WebAssembly.Module(wasmBytes()) })).toBeUndefined();
     const web = await neb.loadNebula();
     pre.prepareNebula({ module: new Uint8Array(wasmBytes()) }); // ignored: loaded once
@@ -228,7 +250,7 @@ describe("prepareNebula (a Worker's global scope)", () => {
   it("warms once per set of options with the default strip; with times, every call; it renders a strip", async () => {
     vi.resetModules();
     const neb = await import("../src/nebula");
-    const pre = await import("../src/prepare");
+    const pre = neb;
     pre.prepareNebula({ module: new WebAssembly.Module(wasmBytes()) });
     const web = await neb.loadNebula();
     const spy = vi.spyOn(web, "nebula");
@@ -248,10 +270,53 @@ describe("prepareNebula (a Worker's global scope)", () => {
     vi.resetModules();
   });
 
+  it("the default preset and size are one warm-up key; times must be a whole number 0 to 20", async () => {
+    vi.resetModules();
+    const neb = await import("../src/nebula");
+    neb.prepareNebula({ module: new WebAssembly.Module(wasmBytes()) });
+    const web = await neb.loadNebula();
+    const spy = vi.spyOn(web, "nebula");
+    neb.prepareNebula({ preset: "violet", width: 1920, height: 1080, rows: [0, 128], quality: "turbo", encode: "speed", alpha: false });
+    expect(spy).not.toHaveBeenCalled();
+    for (const times of [-1, 1.5, 21, NaN, Infinity, "2" as never]) expect(() => neb.prepareNebula({ times }), String(times)).toThrow(/times/);
+    expect(spy).not.toHaveBeenCalled();
+    neb.prepareNebula({ preset: "veil", width: 32, height: 18, times: 0 });
+    expect(spy).not.toHaveBeenCalled();
+    vi.resetModules();
+  });
+
+  it("a renewed instance (after a stopped call) is warmed again", async () => {
+    vi.resetModules();
+    const neb = await import("../src/nebula");
+    const Real = WebAssembly.Instance;
+    let trap = false;
+    vi.spyOn(WebAssembly, "Instance").mockImplementation(function (this: unknown, m: WebAssembly.Module, imp?: WebAssembly.Imports) {
+      const real = new Real(m, imp).exports as Record<string, unknown>;
+      const pg_nebula = (...a: number[]) => {
+        if (trap) { trap = false; throw new Error("terminated"); }
+        return (real.pg_nebula as (...a: number[]) => number)(...a);
+      };
+      return { exports: { ...real, pg_nebula } };
+    } as never);
+    neb.prepareNebula({ module: new WebAssembly.Module(wasmBytes()) });
+    const web = await neb.loadNebula();
+    const opts = { preset: "violet", width: 480, height: 270, rows: [96, 192] as [number, number] };
+    trap = true;
+    await expect(neb.renderNebulaStrip(opts)).rejects.toThrow("terminated");
+    const spy = vi.spyOn(web, "nebula");
+    neb.prepareNebula();
+    expect(spy).toHaveBeenCalledTimes(1); // warmed again: the instance is new
+    neb.prepareNebula();
+    expect(spy).toHaveBeenCalledTimes(1);
+    vi.restoreAllMocks();
+    expect(await neb.renderNebulaStrip(opts)).toEqual(await renderNebulaStripWith(api, opts));
+    vi.resetModules();
+  });
+
   it("throws Errors for bad options, and the instance keeps working", async () => {
     vi.resetModules();
     const neb = await import("../src/nebula");
-    const pre = await import("../src/prepare");
+    const pre = neb;
     pre.prepareNebula();
     expect(() => pre.prepareNebula({ preset: "nope" })).toThrow(/preset/);
     expect(() => pre.prepareNebula({ rows: [5, 2] })).toThrow(/rows/);

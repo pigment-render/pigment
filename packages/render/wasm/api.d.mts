@@ -10,6 +10,8 @@ export interface ExternalImage { rgba: Uint8Array; x: number; y: number; w: numb
 export type QualityArg = "fast" | "exact" | "turbo" | boolean;
 
 export interface PigmentApi {
+  /** The instance's generation: it changes when an instance broken by a stopped call is renewed (which reading this does first). */
+  readonly generation: number;
   /** Renders a PGM1 command buffer to premultiplied RGBA8 (width x height from the buffer's header). */
   render(cmds: Uint8Array, quality: QualityArg, externals?: ExternalImage[]): Uint8Array;
   /** Renders a command buffer straight to PNG bytes. */

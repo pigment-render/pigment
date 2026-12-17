@@ -328,17 +328,21 @@ it("Node's Math gives the results the Rust port is pinned to (nebulaMathProbe; t
   if (arch() !== "arm64") expect(probe.differs).toEqual([]);
 });
 
-it("the root entry and the default build never reach the nebula", () => {
-  // Every module the root entry imports, transitively: none is nebula.ts or names the nebula build.
-  const seen = new Set<string>();
-  const walk = (file: string) => {
-    if (seen.has(file)) return;
-    seen.add(file);
-    const src = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
-    expect(src, file).not.toMatch(/wasm\/nebula|from "\.\/nebula\.js"/);
-    for (const [, dep] of src.matchAll(/from "\.\/([\w-]+)\.js"/g)) walk(`${dep}.ts`);
-  };
-  walk("index.ts");
-  expect(seen.has("render.ts")).toBe(true);
-  expect(seen.has("nebula.ts")).toBe(false);
+it("the root, ./prepare and ./internal entries and the default build never reach the nebula", () => {
+  // Every module each entry imports, transitively: none is nebula.ts or names the nebula build (a
+  // bundler would emit the nebula .wasm for it).
+  for (const entry of ["index.ts", "prepare.ts", "internal.ts"]) {
+    const seen = new Set<string>();
+    const walk = (file: string) => {
+      if (seen.has(file)) return;
+      seen.add(file);
+      const src = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+      expect(src, `${entry}: ${file}`).not.toMatch(/wasm\/nebula|from "\.\/nebula\.js"/);
+      for (const [, dep] of src.matchAll(/from "\.\/([\w-]+)\.js"/g)) walk(`${dep}.ts`);
+    };
+    walk(entry);
+    expect(seen.has("render.ts") || seen.has("load.ts"), entry).toBe(true);
+    expect(seen.has("nebula.ts"), entry).toBe(false);
+  }
+  expect(readFileSync(new URL("../src/internal.ts", import.meta.url), "utf8")).toMatch(/from "\.\/prepare\.js"/);
 });

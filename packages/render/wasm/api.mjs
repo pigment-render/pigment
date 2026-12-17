@@ -15,6 +15,11 @@ export function bindApi(wasm) {
     return wasm;
   };
   return {
+    // The instance's generation (it changes when a broken instance is renewed, which this does
+    // first, as every call does): for state kept per instance, such as prepareNebula's warm-ups.
+    get generation() {
+      return live().generation ?? 0;
+    },
     render(cmds, quality, externals = []) {
       const { rgba, meta } = flattenExternals(externals);
       return live().renderFlat(cmds, qualityName(quality), rgba, meta);

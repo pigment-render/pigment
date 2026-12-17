@@ -61,7 +61,7 @@ if (coldChild) {
   const t0 = now();
   let api;
   if (coldChild === "prepare") {
-    const { prepareNebula } = await import("../../packages/render/dist/prepare.js");
+    const { prepareNebula } = await import("../../packages/render/dist/nebula.js");
     const prep = opt("--prep", undefined);
     prepareNebula(prep ? JSON.parse(prep) : undefined);
   }
