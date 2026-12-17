@@ -117,21 +117,22 @@ function bind(x, module) {
     },
   };
   // ---------- Seedwall's nebula, built in Rust (track X1) ----------
-  // nebulaFlat(params, preset, frame, out, quality, encode, alpha): `params` and `preset` are
-  // UTF-8 bytes (crates/pigment-render/src/nebula/mod.rs has the params' form), `frame` is
-  // [width, height, crop x, crop y, crop width, crop height], `out` 0 scene, 1 PNG, 2 RGBA.
+  // nebulaFlat(params, preset, frame, out, quality, encode, alpha, y0, y1): `params` and `preset`
+  // are UTF-8 bytes (crates/pigment-render/src/nebula/mod.rs has the params' form), `frame` is
+  // [width, height, crop x, crop y, crop width, crop height], `out` 0 scene, 1 PNG, 2 RGBA, 3 the
+  // PNG strip of rows y0..y1 (round 24; the other modes ignore the rows).
   // Returns { scene, bytes }: the image, or with `scene` true the scene in the flat form of
   // crates/pigment-wasm/src/lib.rs `nebula_scene_bytes` (asked for, or because it has text).
   // The same protocol as `call`, with pg_nebula's third status (2: the scene).
-  api.nebulaFlat = (params, preset, frame, outKind, q, encode, alpha) => {
+  api.nebulaFlat = (params, preset, frame, outKind, q, encode, alpha, y0 = 0, y1 = 0) => {
     if (!x.pg_nebula) throw new Error("Pigment: this build has no nebula: load it with @pigment/render/nebula");
     const qc = quality(q);
     const ec = encoding(encode);
     // Coerced before the call, as in renderPngFlat.
     const f = Array.from(frame, (v) => +v);
     if (f.length !== 6) throw new Error("nebula: frame needs 6 numbers");
-    const ok = +outKind, af = +alpha;
-    const fn = (pp, pl, sp, sl) => x.pg_nebula(pp, pl, sp, sl, f[0], f[1], f[2], f[3], f[4], f[5], ok, qc, ec, af);
+    const ok = +outKind, af = +alpha, r0 = +y0 >>> 0, r1 = +y1 >>> 0;
+    const fn = (pp, pl, sp, sl) => x.pg_nebula(pp, pl, sp, sl, f[0], f[1], f[2], f[3], f[4], f[5], ok, qc, ec, af, r0, r1);
     const [status, bytes] = invoke(fn, [params, preset]);
     return { scene: status === 2, bytes };
   };

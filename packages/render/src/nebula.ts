@@ -64,6 +64,31 @@ const MISSING = "Pigment's nebula WASM build is missing: run scripts/build-wasm.
 
 let nodeApi: Promise<PigmentApi> | undefined;
 let webApi: Promise<PigmentApi> | undefined;
+/** The builds loaded so far, for code that cannot await (`prepareNebula`, prepare.ts). */
+const loaded: { node?: PigmentApi; web?: PigmentApi } = {};
+
+/**
+ * The nebula build `kind` already loaded, else `make()`'s, kept as the loaded one (internal, for
+ * prepare.ts's `prepareNebula`). A load still in flight then resolves to this one.
+ */
+export function loadedNebulaOr(kind: "node" | "web", make: () => PigmentApi): PigmentApi {
+  const have = loaded[kind];
+  if (have) return have;
+  const api = make();
+  loaded[kind] = api;
+  if (kind === "node") nodeApi = Promise.resolve(api);
+  else webApi = Promise.resolve(api);
+  return api;
+}
+
+/** The nebula build loaded so far, web first as `loadNebula` prefers it (internal, for prepare.ts). */
+export const loadedNebula = (): PigmentApi | undefined => loaded.web ?? loaded.node;
+
+/** Records the API `p` resolves to as the loaded `kind`, unless `prepareNebula` loaded one first (then that one). */
+async function keep(kind: "node" | "web", p: Promise<PigmentApi>): Promise<PigmentApi> {
+  const api = await p;
+  return (loaded[kind] ??= api);
+}
 
 const isNode = (): boolean => {
   const p = (globalThis as { process?: { versions?: { node?: string } } }).process;
@@ -88,8 +113,8 @@ function loadError(e: unknown, notFound: boolean): Error {
  */
 export function loadNebula(opts: NebulaLoadOptions = {}): Promise<PigmentApi> {
   if (opts.module === undefined && webApi) return webApi;
-  if (opts.module === undefined && isNode()) return (nodeApi ??= retryable(loadNode(), () => (nodeApi = undefined)));
-  return (webApi ??= retryable(loadWeb(opts.module), () => (webApi = undefined)));
+  if (opts.module === undefined && isNode()) return (nodeApi ??= retryable(keep("node", loadNode()), () => (nodeApi = undefined)));
+  return (webApi ??= retryable(keep("web", loadWeb(opts.module)), () => (webApi = undefined)));
 }
 
 async function loadNode(): Promise<PigmentApi> {
@@ -128,8 +153,8 @@ const utf8Decode = new TextDecoder();
 const bits = new DataView(new ArrayBuffer(8));
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
-/** The params in the WASM's text form: key NUL tagged value, NUL between entries. */
-function wire(params: Record<string, NebulaParamValue> | undefined, seed: number | undefined): Uint8Array {
+/** The params in the WASM's text form: key NUL tagged value, NUL between entries. Internal (prepare.ts's `prepareNebula`). */
+export function wire(params: Record<string, NebulaParamValue> | undefined, seed: number | undefined): Uint8Array {
   const parts: string[] = [];
   const add = (key: string, v: unknown) => {
     if (key.includes("\0")) throw new Error("nebula: a param key cannot contain NUL");
@@ -157,7 +182,8 @@ function frame(o: NebulaOptions): number[] {
   return [o.width, o.height, c ? c.x : 0, c ? c.y : 0, c ? c.width : o.width, c ? c.height : o.height];
 }
 
-function decodeScene(b: Uint8Array): NebulaScene {
+/** A scene from the WASM's flat form. Internal (prepare.ts's `prepareNebula`). */
+export function decodeScene(b: Uint8Array): NebulaScene {
   const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
   let at = 0;
   const u32 = () => {
@@ -219,4 +245,46 @@ export async function renderNebulaWith(api: PigmentApi, opts: NebulaOptions): Pr
   const r = api.nebula(wire(opts.params, opts.seed), utf8.encode(opts.preset ?? ""), frame(opts), out, opts.quality ?? "turbo", opts.encode ?? "speed", !!opts.alpha);
   if (!r.scene) return r.bytes;
   return renderScene(api, decodeScene(r.bytes), opts, out);
+}
+
+// ---------- strips (round 24): one nebula rendered in rows, built and rendered in one WASM call ----------
+
+export interface NebulaStripOptions extends Omit<NebulaOptions, "output" | "crop"> {
+  /** The rows `[y0, y1)` to render, whole numbers with `0 <= y0 < y1 <= height`. */
+  rows: [number, number];
+}
+
+/**
+ * Rows `y0..y1` of Seedwall's nebula as a strip of its PNG (`stitchStripHeads` / `stitchStrips` in
+ * `@pigment/render` join the strips of one picture, in row order, into its PNG): the same bytes as
+ * `renderStripPng` gives for Seedwall's draw, with the scene built in WASM. Without text it is one
+ * WASM call (build, then render and encode the rows); with text the call hands back the scene,
+ * `rasterizeExternal` draws the text, and the strip is rendered from it. Each strip of one picture
+ * must use the same options apart from `rows`. Rejects on bad rows, options or params.
+ *
+ * Each strip still builds the whole scene and plans the whole frame; only Turbo and Fast draw less
+ * per strip (see `renderStripPng`).
+ */
+export async function renderNebulaStrip(opts: NebulaStripOptions): Promise<Uint8Array> {
+  return renderNebulaStripWith(await loadNebula({ module: opts.module }), opts);
+}
+
+/** renderNebulaStrip with a given API: the nebula build, as `loadNebula` (or `prepareNebula`) loaded it. */
+export async function renderNebulaStripWith(api: PigmentApi, opts: NebulaStripOptions): Promise<Uint8Array> {
+  const quality = opts.quality ?? "turbo";
+  const encode = opts.encode ?? "speed";
+  const alpha = !!opts.alpha;
+  const rows = opts.rows;
+  const f = frame({ ...opts, crop: undefined });
+  const r = api.nebula(wire(opts.params, opts.seed), utf8.encode(opts.preset ?? ""), f, 3, quality, encode, alpha, rows);
+  if (!r.scene) return r.bytes;
+  const scene = decodeScene(r.bytes);
+  const raster = opts.rasterizeExternal;
+  if (!raster) throw new Error("nebula: this nebula has text, which needs rasterizeExternal to draw it");
+  const images: ExternalImage[] = [];
+  for (const { svgMarkup, bounds } of scene.externals) {
+    const rgba = bounds.w > 0 && bounds.h > 0 ? await raster(svgMarkup, { ...bounds }) : new Uint8Array(0);
+    images.push({ rgba, ...bounds });
+  }
+  return api.renderPngStrip(scene.cmds, quality, images, encode, alpha, rows[0], rows[1]);
 }
