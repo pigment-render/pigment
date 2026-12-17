@@ -826,9 +826,67 @@ fn resample(p: &[f32], from: &Grid, to: &Grid, b: Bounds) -> Result<Vec<f32>, Er
     Ok(out)
 }
 
-/// `p` (cell centre values on `from`) interpolated bilinearly at the cell centres of `to`
-/// (clamped at the edges of `from`).
-fn bilinear(p: &[f32], from: &Grid, to: &Grid) -> Result<Vec<f32>, Error> {
+/// [`resample`] on the cells a strip's window needs (`win`, on `to`), the rest 0: each of them
+/// bit for bit as `resample` makes it (each cell's bilinear and share are its own).
+fn resample_window(
+    p: &[f32],
+    from: &Grid,
+    to: &Grid,
+    b: Bounds,
+    win: &GridRows,
+) -> Result<Vec<f32>, Error> {
+    let (tx, ty) = bilinear_taps(from, to);
+    // The source rows the wanted rows read, each as much of it as they want.
+    let mut src_want = vec![RowWant::Skip; from.gh];
+    for (&w, &(k0, k1, _)) in win.rows.iter().zip(&ty) {
+        for k in [k0, k1] {
+            src_want[k] = match (src_want[k], w) {
+                (RowWant::Full, _) | (_, RowWant::Full) => RowWant::Full,
+                (RowWant::Cols, _) | (_, RowWant::Cols) => RowWant::Cols,
+                _ => RowWant::Skip,
+            };
+        }
+    }
+    let src_rows = GridRows {
+        rows: src_want,
+        segs: win.segs.clone(),
+        gw: to.gw,
+    };
+    // Along x, as `bilinear` does, value by value.
+    let lerp = |src: &[f32], (k0, k1, w): (usize, usize, f32)| src[k0] + (src[k1] - src[k0]) * w;
+    let mut rows = zeros::<f32>(from.gh * to.gw)?;
+    for (k, (src, dst)) in p
+        .chunks_exact(from.gw)
+        .zip(rows.chunks_exact_mut(to.gw))
+        .enumerate()
+    {
+        for (c0, c1) in src_rows.ranges(k) {
+            for (o, &t) in dst[c0..c1].iter_mut().zip(&tx[c0..c1]) {
+                *o = lerp(src, t);
+            }
+        }
+    }
+    // Along y (`lerp_rows` gives each value as its scalar lerp, wherever the slice starts),
+    // then the box's share.
+    let wx = cover(to.x0, to.s, to.gw, b.x0, b.x1);
+    let wy = cover(to.y0, to.s, to.gh, b.y0, b.y1);
+    let mut out = zeros::<f32>(to.len())?;
+    for (j, (dst, &(k0, k1, w))) in out.chunks_exact_mut(to.gw).zip(&ty).enumerate() {
+        let (a, bb) = (&rows[k0 * to.gw..][..to.gw], &rows[k1 * to.gw..][..to.gw]);
+        for (c0, c1) in win.ranges(j) {
+            lerp_rows(&mut dst[c0..c1], &a[c0..c1], &bb[c0..c1], w);
+            for (v, &fx) in dst[c0..c1].iter_mut().zip(&wx[c0..c1]) {
+                *v *= fx * wy[j];
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// [`bilinear`]'s taps along x and y: per cell of `to`, the two cells of `from` and the weight
+/// of the second.
+#[allow(clippy::type_complexity)]
+fn bilinear_taps(from: &Grid, to: &Grid) -> (Vec<(usize, usize, f32)>, Vec<(usize, usize, f32)>) {
     let taps = |o_to: f64, n_to: usize, o_from: f64, n_from: usize| -> Vec<(usize, usize, f32)> {
         (0..n_to)
             .map(|i| {
@@ -840,8 +898,16 @@ fn bilinear(p: &[f32], from: &Grid, to: &Grid) -> Result<Vec<f32>, Error> {
             })
             .collect()
     };
-    let tx = taps(to.x0, to.gw, from.x0, from.gw);
-    let ty = taps(to.y0, to.gh, from.y0, from.gh);
+    (
+        taps(to.x0, to.gw, from.x0, from.gw),
+        taps(to.y0, to.gh, from.y0, from.gh),
+    )
+}
+
+/// `p` (cell centre values on `from`) interpolated bilinearly at the cell centres of `to`
+/// (clamped at the edges of `from`).
+fn bilinear(p: &[f32], from: &Grid, to: &Grid) -> Result<Vec<f32>, Error> {
+    let (tx, ty) = bilinear_taps(from, to);
     // Along x, every row of `from`, then along y.
     let mut rows = zeros::<f32>(from.gh * to.gw)?;
     let lerp = |src: &[f32], (k0, k1, w): (usize, usize, f32)| src[k0] + (src[k1] - src[k0]) * w;
@@ -927,6 +993,7 @@ fn normalise_edges(
     inside: &Inside,
     b: Bounds,
     (hold, turbo): (bool, bool),
+    profiles: &mut EdgeProfiles,
 ) -> Option<Edge> {
     let _p = profile::span(Stage::Blur);
     let kernels = pass_kernels(sigma, g.s, turbo);
@@ -957,12 +1024,61 @@ fn normalise_edges(
     for p in planes.iter_mut() {
         extend_edges_by(p, g, &qx, &qy, hold);
     }
+    let (x, y) = profiles.get(b, sigma);
     Some(Edge {
         x0: b.x0,
         y0: b.y0,
-        x: blur::box_profile(b.width() as usize, sigma),
-        y: blur::box_profile(b.height() as usize, sigma),
+        x,
+        y,
     })
+}
+
+/// The box profiles ([`blur::box_profile`]) of one layer box's width and height, made once per
+/// blur for the layers that share the box, and along y only as far down as the merge reads them
+/// (`end` rows from the box's top: a strip's last row; [`blur::box_profile_to`]).
+struct EdgeProfiles {
+    end: usize,
+    made: Vec<(u32, Vec<f32>, Vec<f32>)>,
+}
+
+impl EdgeProfiles {
+    /// Every row's.
+    #[cfg(test)]
+    fn whole() -> EdgeProfiles {
+        EdgeProfiles {
+            end: usize::MAX,
+            made: Vec::new(),
+        }
+    }
+
+    /// For the box `b` merged onto `tgt`: the rows [`merge_onto`] reads the profile along y at,
+    /// from the box's top, end before its last window row's last device row (`Target::rows`;
+    /// its reads are clamped to the profile's ends, so at least the first row).
+    fn for_target(tgt: &Target, b: Bounds) -> EdgeProfiles {
+        let end = match tgt.rows {
+            Some((_, r1)) => {
+                let last = i64::from(tgt.oy) + i64::from(r1) * i64::from(tgt.scale);
+                (last - b.y0).clamp(1, i64::from(u32::MAX)) as usize
+            }
+            None => usize::MAX,
+        };
+        EdgeProfiles {
+            end,
+            made: Vec::new(),
+        }
+    }
+
+    /// The profiles along x and y for a blur of `sigma` over `b`.
+    fn get(&mut self, b: Bounds, sigma: f32) -> (Vec<f32>, Vec<f32>) {
+        let key = sigma.to_bits();
+        if let Some((_, x, y)) = self.made.iter().find(|m| m.0 == key) {
+            return (x.clone(), y.clone());
+        }
+        let x = blur::box_profile(b.width() as usize, sigma);
+        let y = blur::box_profile_to(b.height() as usize, sigma, self.end);
+        self.made.push((key, x.clone(), y.clone()));
+        (x, y)
+    }
 }
 
 /// The grid blur copies resvg's: five box passes per axis, with everything outside the layer
@@ -2392,7 +2508,7 @@ fn noise_planes(
     alpha: &[f32],
     b: Bounds,
     user: geom::Transform,
-    want: Option<&[bool]>,
+    want: Option<&GridRows>,
 ) -> Result<Vec<Vec<Vec<f32>>>, Error> {
     let (sx, sy) = user.get_scale();
     let (sx, sy) = (f64::from(sx), f64::from(sy));
@@ -2501,96 +2617,108 @@ fn noise_planes(
         V4::splat(0.5),
     );
     let zero = F4::splat(0.0);
+    // A strip's window (`window_rows`): per row, the cells it needs, as column ranges; every
+    // other cell stays 0. Each range is made as a whole row whose shape shows only there: every
+    // value below is a function of its own cell (the turbulence of `row_lanes` too, whatever the
+    // range), so the cells in the range come out as the whole row's.
+    let whole_row = [(0, g.gw)];
     for j in 0..g.gh {
-        if want.is_some_and(|w| !w[j]) {
-            // A strip's window does not reach this row (`window_rows`): it stays 0.
-            continue;
-        }
-        let row = &alpha[j * g.gw..(j + 1) * g.gw];
-        // The first and last cells where the shape shows, four at a time (the padding is 0).
-        sa_row[..g.gw].copy_from_slice(row);
-        let shows = |k: &[f32; 4]| zero.lt(F4::load(k));
-        let sa4 = sa_row.as_chunks::<4>().0;
-        let Some(k0) = sa4.iter().position(|k| shows(k) != 0) else {
-            continue;
+        let ranges: &[(usize, usize)] = match want.map_or(RowWant::Full, |w| w.rows[j]) {
+            RowWant::Skip => &[],
+            RowWant::Cols => want.map_or(&[][..], |w| &w.segs[..]),
+            RowWant::Full => &whole_row,
         };
-        let k1 = sa4.iter().rposition(|k| shows(k) != 0).unwrap_or(k0);
-        let i0 = k0 * 4 + shows(&sa4[k0]).trailing_zeros() as usize;
-        let i1 = k1 * 4 + 31 - shows(&sa4[k1]).leading_zeros() as usize;
-        if poly {
-            let range = i0..i1 + 1;
-            t.row_lanes(&cxa, &cya, j, range, &chans, &mut v, &mut cache, fractal);
-        } else {
-            for i in i0..=i1 {
-                if row[i] <= 0.0 {
-                    continue;
-                }
-                let sum = sums(&cxa, &cya, (&cx, &cy, &ucx, &ucy), i, j);
-                for &c in &chans {
-                    v[c][i] = sum[c];
-                }
+        for &(c0, c1) in ranges {
+            let row = &alpha[j * g.gw..(j + 1) * g.gw];
+            // The first and last cells where the shape shows, four at a time (the padding is 0).
+            sa_row[..g.gw].copy_from_slice(row);
+            if (c0, c1) != (0, g.gw) {
+                sa_row[..c0].fill(0.0);
+                sa_row[c1..g.gw].fill(0.0);
             }
-        }
-        // `value` then `unit`, four cells at a time: `(x 255 + 255) / 2` as `(x 255 + 255) 0.5`
-        // (both the nearest float to the same number).
-        let (g0, g1) = (i0 / 4, (i1 + 1).div_ceil(4));
-        for &c in &chans {
-            let vc = &mut v[c].as_chunks_mut::<4>().0[g0..g1];
-            // Alpha's levels are kept, for the cells sampled `q` x `q` times.
-            let lv = if c == 3 { &mut lev3 } else { &mut lev };
-            let lv = &mut lv.as_chunks_mut::<4>().0[g0..g1];
-            for (x, lv) in vc.iter_mut().zip(lv) {
-                let s = V4::load(x).mul(v255);
-                let n = s.add(v255).mul(half).select(frac, s);
-                let l = n.clamp(v0, v255).add(half).floor();
-                l.store(lv);
-                l.div(v255).store(x);
-            }
-        }
-        if q > 1 {
-            // The cells where the shape shows (only those of `i0..=i1` do; the padding is 0) and
-            // alpha's level is under `a_min`, four at a time, in order.
-            let (lv, sa) = (lev3.as_chunks::<4>().0, sa_row.as_chunks::<4>().0);
-            let amin = F4::splat(a_min);
-            for k in g0..g1 {
-                let mut m = F4::load(&lv[k]).lt(amin) & zero.lt(F4::load(&sa[k]));
-                while m != 0 {
-                    fine_cells.push(j * g.gw + k * 4 + m.trailing_zeros() as usize);
-                    m &= m - 1;
-                }
-            }
-        }
-        let base = j * g.gw;
-        for ((l, &f), p) in layers.iter().zip(&flat).zip(planes.iter_mut()) {
-            let (m, k1) = (&l.matrix, l.opacity);
-            if f {
-                // `trunc8(k1 row(v, 15) sa)` where the shape shows, as below.
-                let mv: [V4; 5] = std::array::from_fn(|k| V4::splat(m[15 + k]));
-                let k1v = V4::splat(k1);
-                let trunc8 = |x: V4| x.clamp(v0, v1).mul(v255).floor().div(v255);
-                let sa = sa_row.as_chunks::<4>().0;
-                let vs: [&[[f32; 4]]; 4] = std::array::from_fn(|c| v[c].as_chunks::<4>().0);
-                let out = out_row.as_chunks_mut::<4>().0;
-                for k in g0..g1 {
-                    let r = V4::load(&vs[0][k])
-                        .mul(mv[0])
-                        .add(V4::load(&vs[1][k]).mul(mv[1]))
-                        .add(V4::load(&vs[2][k]).mul(mv[2]))
-                        .add(V4::load(&vs[3][k]).mul(mv[3]))
-                        .add(mv[4]);
-                    let sa = V4::load(&sa[k]);
-                    trunc8(k1v.mul(trunc8(r)).mul(sa))
-                        .keep(sa.gt0())
-                        .store(&mut out[k]);
-                }
-                p[0][base + i0..=base + i1].copy_from_slice(&out_row[i0..=i1]);
+            let shows = |k: &[f32; 4]| zero.lt(F4::load(k));
+            let sa4 = sa_row.as_chunks::<4>().0;
+            let Some(k0) = sa4.iter().position(|k| shows(k) != 0) else {
+                continue;
+            };
+            let k1 = sa4.iter().rposition(|k| shows(k) != 0).unwrap_or(k0);
+            let i0 = k0 * 4 + shows(&sa4[k0]).trailing_zeros() as usize;
+            let i1 = k1 * 4 + 31 - shows(&sa4[k1]).leading_zeros() as usize;
+            if poly {
+                let range = i0..i1 + 1;
+                t.row_lanes(&cxa, &cya, j, range, &chans, &mut v, &mut cache, fractal);
             } else {
                 for i in i0..=i1 {
-                    let sa = sa_row[i];
-                    if sa > 0.0 {
-                        let o = cell_matrix(m, k1, &[v[0][i], v[1][i], v[2][i], v[3][i]], sa);
-                        for (pc, o) in p.iter_mut().zip(o) {
-                            pc[base + i] = o;
+                    if row[i] <= 0.0 {
+                        continue;
+                    }
+                    let sum = sums(&cxa, &cya, (&cx, &cy, &ucx, &ucy), i, j);
+                    for &c in &chans {
+                        v[c][i] = sum[c];
+                    }
+                }
+            }
+            // `value` then `unit`, four cells at a time: `(x 255 + 255) / 2` as `(x 255 + 255) 0.5`
+            // (both the nearest float to the same number).
+            let (g0, g1) = (i0 / 4, (i1 + 1).div_ceil(4));
+            for &c in &chans {
+                let vc = &mut v[c].as_chunks_mut::<4>().0[g0..g1];
+                // Alpha's levels are kept, for the cells sampled `q` x `q` times.
+                let lv = if c == 3 { &mut lev3 } else { &mut lev };
+                let lv = &mut lv.as_chunks_mut::<4>().0[g0..g1];
+                for (x, lv) in vc.iter_mut().zip(lv) {
+                    let s = V4::load(x).mul(v255);
+                    let n = s.add(v255).mul(half).select(frac, s);
+                    let l = n.clamp(v0, v255).add(half).floor();
+                    l.store(lv);
+                    l.div(v255).store(x);
+                }
+            }
+            if q > 1 {
+                // The cells where the shape shows (only those of `i0..=i1` do; the padding is 0) and
+                // alpha's level is under `a_min`, four at a time, in order.
+                let (lv, sa) = (lev3.as_chunks::<4>().0, sa_row.as_chunks::<4>().0);
+                let amin = F4::splat(a_min);
+                for k in g0..g1 {
+                    let mut m = F4::load(&lv[k]).lt(amin) & zero.lt(F4::load(&sa[k]));
+                    while m != 0 {
+                        fine_cells.push(j * g.gw + k * 4 + m.trailing_zeros() as usize);
+                        m &= m - 1;
+                    }
+                }
+            }
+            let base = j * g.gw;
+            for ((l, &f), p) in layers.iter().zip(&flat).zip(planes.iter_mut()) {
+                let (m, k1) = (&l.matrix, l.opacity);
+                if f {
+                    // `trunc8(k1 row(v, 15) sa)` where the shape shows, as below.
+                    let mv: [V4; 5] = std::array::from_fn(|k| V4::splat(m[15 + k]));
+                    let k1v = V4::splat(k1);
+                    let trunc8 = |x: V4| x.clamp(v0, v1).mul(v255).floor().div(v255);
+                    let sa = sa_row.as_chunks::<4>().0;
+                    let vs: [&[[f32; 4]]; 4] = std::array::from_fn(|c| v[c].as_chunks::<4>().0);
+                    let out = out_row.as_chunks_mut::<4>().0;
+                    for k in g0..g1 {
+                        let r = V4::load(&vs[0][k])
+                            .mul(mv[0])
+                            .add(V4::load(&vs[1][k]).mul(mv[1]))
+                            .add(V4::load(&vs[2][k]).mul(mv[2]))
+                            .add(V4::load(&vs[3][k]).mul(mv[3]))
+                            .add(mv[4]);
+                        let sa = V4::load(&sa[k]);
+                        trunc8(k1v.mul(trunc8(r)).mul(sa))
+                            .keep(sa.gt0())
+                            .store(&mut out[k]);
+                    }
+                    p[0][base + i0..=base + i1].copy_from_slice(&out_row[i0..=i1]);
+                } else {
+                    for i in i0..=i1 {
+                        let sa = sa_row[i];
+                        if sa > 0.0 {
+                            let o = cell_matrix(m, k1, &[v[0][i], v[1][i], v[2][i], v[3][i]], sa);
+                            for (pc, o) in p.iter_mut().zip(o) {
+                                pc[base + i] = o;
+                            }
                         }
                     }
                 }
@@ -2910,10 +3038,142 @@ fn layer_step(blur: f32) -> usize {
     }
 }
 
-/// A strip's window (`Target::rows` on the coarse frame's cells): the rows of the noise grid
+/// Which cells of a grid row a strip's window needs (see [`GridRows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowWant {
+    /// None: the row stays 0.
+    Skip,
+    /// Only the cells in the window's column segments ([`GridRows::segs`]).
+    Cols,
+    /// Every cell.
+    Full,
+}
+
+/// The cells of a grid a strip's window needs, row by row ([`RowWant`]), and the column segments
+/// a [`RowWant::Cols`] row needs (at most two, in order, apart, none empty).
+struct GridRows {
+    rows: Vec<RowWant>,
+    segs: Vec<(usize, usize)>,
+    gw: usize,
+}
+
+impl GridRows {
+    /// The columns `a` and `b` (ranges, clamped to `gw`) of a `Cols` row, joined where they
+    /// meet or overlap.
+    fn new(rows: Vec<RowWant>, gw: usize, a: (usize, usize), b: (usize, usize)) -> GridRows {
+        let clamp = |(x, y): (usize, usize)| (x.min(gw), y.min(gw));
+        let mut segs: Vec<(usize, usize)> = [clamp(a), clamp(b)]
+            .into_iter()
+            .filter(|s| s.0 < s.1)
+            .collect();
+        segs.sort_unstable();
+        if let [x, y] = segs[..]
+            && y.0 <= x.1
+        {
+            segs = vec![(x.0, x.1.max(y.1))];
+        }
+        GridRows { rows, segs, gw }
+    }
+
+    /// Whether cell `i` of row `j` is needed.
+    #[cfg(test)]
+    fn wants(&self, j: usize, i: usize) -> bool {
+        match self.rows[j] {
+            RowWant::Skip => false,
+            RowWant::Full => true,
+            RowWant::Cols => self.segs.iter().any(|s| (s.0..s.1).contains(&i)),
+        }
+    }
+
+    /// The column ranges of row `j` to make: none, the segments, or the whole row.
+    fn ranges(&self, j: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let (whole, segs): (Option<(usize, usize)>, &[(usize, usize)]) = match self.rows[j] {
+            RowWant::Skip => (None, &[]),
+            RowWant::Cols => (None, &self.segs),
+            RowWant::Full => (Some((0, self.gw)), &[]),
+        };
+        whole.into_iter().chain(segs.iter().copied())
+    }
+}
+
+/// The farthest any of the blurs `blurs` (device pixels) on a grid of step `s` reaches, in cells:
+/// the sum of its passes' radii, Turbo's or the full ones, whichever is more, plus the cell
+/// [`reaches_edge`] adds.
+fn blur_reach(blurs: &[f32], s: usize) -> usize {
+    blurs
+        .iter()
+        .flat_map(|&b| [false, true].map(|t| pass_kernels(b, s, t)))
+        .map(|ks| ks.iter().map(|k| k.len() / 2).sum::<usize>())
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+/// A strip's window on a noise grid (see [`window_rows`]) for blurs reaching `reach` cells
+/// ([`blur_reach`]): the rows its merge reads, grown by the reach (`lo..=hi`), the bands at the
+/// box's top and bottom, and the columns near its sides.
+struct GridWindow {
+    lo: i64,
+    hi: i64,
+    /// Band rows: `j < band.0` or `j >= band.1`.
+    band: (i64, i64),
+    /// The window reaches a band: both bands are kept whole.
+    near_edge: bool,
+    /// The columns near the box's sides, `0..a` and `b..gw` (partly inside ones among them).
+    a: usize,
+    b: usize,
+}
+
+impl GridWindow {
+    /// `None` without a window (`Target::rows`).
+    fn new(tgt: &Target, g: &Grid, inside: &Inside, reach: usize) -> Option<GridWindow> {
+        let (r0, r1) = tgt.rows?;
+        // The window's device rows, then the grid rows the taps read (two cells either side of a
+        // row's centre, one more for rounding).
+        let k = i64::from(tgt.scale);
+        let (d0, d1) = (
+            i64::from(tgt.oy) + i64::from(r0) * k,
+            i64::from(tgt.oy) + i64::from(r1) * k,
+        );
+        let row_of = |d: i64| ((d as f64 - g.y0) / g.s as f64).floor() as i64;
+        let lo = row_of(d0) - 3 - reach as i64;
+        let hi = row_of(d1) + 3 + reach as i64;
+        // The first and last valid rows of the extrapolation sit within a reach of the box's
+        // edge; with the rows they read through the blur, twice the reach, and a few cells to
+        // spare.
+        let edge = (2 * reach + 4) as i64;
+        let band = (inside.y_lo as i64 + edge, inside.y_hi as i64 - edge);
+        let near_edge = lo < band.0 || hi >= band.1;
+        Some(GridWindow {
+            lo,
+            hi,
+            band,
+            near_edge,
+            a: inside.x_lo + reach,
+            b: inside.x_hi.saturating_sub(reach),
+        })
+    }
+
+    fn band(&self, j: i64) -> bool {
+        j < self.band.0 || j >= self.band.1
+    }
+
+    /// Rows every cell of which the window needs whatever the shape: the merge's rows grown by
+    /// the reach, and the bands when the window reaches one.
+    fn full(&self, j: i64) -> bool {
+        (self.lo..=self.hi).contains(&j) || (self.near_edge && self.band(j))
+    }
+
+    /// The column segments near the sides for a grid `gw` cells wide.
+    fn rows(&self, rows: Vec<RowWant>, gw: usize) -> GridRows {
+        GridRows::new(rows, gw, (0, self.a), (self.b, gw))
+    }
+}
+
+/// A strip's window (`Target::rows` on the coarse frame's cells): the cells of the noise grid
 /// `g` that the layers on it (blurred by `blurs`) need computed for that window to come out as
-/// the whole frame's, or `None` for every row (no window). Every other row is left 0 and nothing
-/// that is kept reads it:
+/// the whole frame's, or `None` for every cell (no window). Every other cell is left 0 and
+/// nothing that is kept reads it:
 ///
 /// - the rows the merge's taps read for the window's rows, grown by the blur passes' reach (the
 ///   grid blur is a sum of taps per pass: a row depends on rows within its kernels' radii, the
@@ -2923,66 +3183,65 @@ fn layer_step(blur: f32) -> usize {
 ///   and last rows whose share of the box, or its blurred profile, is large enough) reads and
 ///   writes; otherwise the band's rows where the shape shows at all (the choices below read every
 ///   cell of the rows near the top and bottom);
-/// - every row where the shape shows (alpha above 0) in a cell the data-dependent choices read:
-///   the cells near the box's sides and the partly inside ones (`reaches_edge`,
-///   `Inside::partial_cells_empty`). A layer's value is 0 wherever the shape's alpha is, so the
-///   rows left out hold 0 there in the whole frame too, and each choice comes out the same.
+/// - in every other row where the shape shows (alpha above 0) in a cell the data-dependent
+///   choices read, those cells: the columns near the box's sides and the partly inside ones
+///   (`reaches_edge`, `Inside::partial_cells_empty`). A layer's value is 0 wherever the shape's
+///   alpha is, so the cells left out hold 0 there in the whole frame too, and each choice comes
+///   out the same. The rest of such a row is read by nothing the window keeps: a row's blur
+///   along x stays in the row, and these rows are past the reach of the merge's rows.
+///
+/// `alpha` must hold the whole frame's values on the cells [`mask_rows`] asks for (with a reach
+/// at least this one's).
 fn window_rows(
     tgt: &Target,
     g: &Grid,
     alpha: &[f32],
     inside: &Inside,
     blurs: &[f32],
-) -> Option<Vec<bool>> {
-    let (r0, r1) = tgt.rows?;
-    let (gw, gh) = (g.gw, g.gh);
-    // The farthest reach of any layer's passes, Turbo's or the full ones, plus the cell
-    // `reaches_edge` adds.
-    let reach = blurs
-        .iter()
-        .flat_map(|&b| [false, true].map(|t| pass_kernels(b, g.s, t)))
-        .map(|ks| ks.iter().map(|k| k.len() / 2).sum::<usize>())
-        .max()
-        .unwrap_or(0)
-        + 1;
-    // The window's device rows, then the grid rows the taps read (two cells either side of a
-    // row's centre, one more for rounding).
-    let k = i64::from(tgt.scale);
-    let (d0, d1) = (
-        i64::from(tgt.oy) + i64::from(r0) * k,
-        i64::from(tgt.oy) + i64::from(r1) * k,
-    );
-    let row_of = |d: i64| ((d as f64 - g.y0) / g.s as f64).floor() as i64;
-    let lo = row_of(d0) - 3 - reach as i64;
-    let hi = row_of(d1) + 3 + reach as i64;
-    // The first and last valid rows of the extrapolation sit within a reach of the box's edge;
-    // with the rows they read through the blur, twice the reach, and a few cells to spare.
-    let edge = (2 * reach + 4) as i64;
-    let band = |j: i64| j < inside.y_lo as i64 + edge || j + edge >= inside.y_hi as i64;
-    // The window reaches the band at the box's top or bottom: the whole band is kept.
-    let near_edge = (lo..=hi).any(band);
-    // Columns the choices read: near the sides (`reaches_edge`) and partly inside.
-    let near = |i: usize| {
-        i < inside.x_lo + reach
-            || i + reach >= inside.x_hi
-            || (inside.x[i] > 0.0 && inside.x[i] < 1.0)
-    };
-    let cols: Vec<usize> = (0..gw).filter(|&i| near(i)).collect();
-    let want = (0..gh)
+) -> Option<GridRows> {
+    let win = GridWindow::new(tgt, g, inside, blur_reach(blurs, g.s))?;
+    let gw = g.gw;
+    let probe = win.rows(Vec::new(), gw);
+    let rows = (0..g.gh)
         .map(|j| {
             let row = &alpha[j * gw..(j + 1) * gw];
-            let j = j as i64;
-            if (lo..=hi).contains(&j) || (near_edge && band(j)) {
-                true
-            } else if band(j) {
+            let ji = j as i64;
+            let shows = |a: &f32| *a > 0.0;
+            if win.full(ji) {
+                RowWant::Full
+            } else if win.band(ji) {
                 // The choices read every cell of a row near the top or bottom.
-                row.iter().any(|&a| a > 0.0)
+                if row.iter().any(shows) {
+                    RowWant::Full
+                } else {
+                    RowWant::Skip
+                }
+            } else if probe.segs.iter().any(|&(a, b)| row[a..b].iter().any(shows)) {
+                RowWant::Cols
             } else {
-                cols.iter().any(|&i| row[i] > 0.0)
+                RowWant::Skip
             }
         })
-        .collect::<Vec<bool>>();
-    Some(want)
+        .collect();
+    Some(win.rows(rows, gw))
+}
+
+/// The cells of the shape's mask on `g` that [`window_rows`] and [`noise_planes`] read for a
+/// strip's window, for layers on `g` whose blurs reach at most `reach` cells: the merge's rows
+/// grown by the reach and the bands whole, the columns near the sides in every other row.
+/// `None` for every cell (no window).
+fn mask_rows(tgt: &Target, g: &Grid, inside: &Inside, reach: usize) -> Option<GridRows> {
+    let win = GridWindow::new(tgt, g, inside, reach)?;
+    let rows = (0..g.gh as i64)
+        .map(|j| {
+            if win.full(j) || win.band(j) {
+                RowWant::Full
+            } else {
+                RowWant::Cols
+            }
+        })
+        .collect();
+    Some(win.rows(rows, g.gw))
 }
 
 #[cfg(feature = "measure")]
@@ -3121,7 +3380,17 @@ pub(crate) fn noise_layers(
     for &s in &distinct {
         let g = Grid::covering(b, s, ctx.anchor);
         if let Some((gh, coarse)) = &turbo_mask {
-            grids.push((s, g, resample(coarse, gh, &g, b)?));
+            // A strip's window: only the cells its layers read (`mask_rows`).
+            let blurs: Vec<f32> = (opts.layers.iter().zip(&steps))
+                .filter(|&(_, &ls)| ls == s)
+                .map(|(l, _)| l.blur)
+                .collect();
+            let reach = blur_reach(&blurs, s);
+            let a = match mask_rows(tgt, &g, &Inside::new(&g, b), reach) {
+                Some(win) => resample_window(coarse, gh, &g, b, &win)?,
+                None => resample(coarse, gh, &g, b)?,
+            };
+            grids.push((s, g, a));
             continue;
         }
         let a = match (&shared, &direct) {
@@ -3177,13 +3446,14 @@ pub(crate) fn noise_layers(
         let blurs: Vec<f32> = ls.iter().map(|l| l.blur).collect();
         let want = window_rows(tgt, g, alpha, &Inside::new(g, b), &blurs);
         let q = NOISE_SAMPLES.min(s);
-        let planes = noise_planes(src, &ls, g, q, gain, alpha, b, user, want.as_deref())?;
+        let planes = noise_planes(src, &ls, g, q, gain, alpha, b, user, want.as_ref())?;
         for (k, p) in group.into_iter().zip(planes) {
             made[k] = Some(p);
         }
     }
     let mut layers = Vec::with_capacity(opts.layers.len());
     let mut tmp = Vec::new();
+    let mut profiles = EdgeProfiles::for_target(tgt, b);
     for (li, (l, &s)) in opts.layers.iter().zip(&steps).enumerate() {
         if let Some(pos) = exact.iter().position(|e| e.0 == li) {
             let (_, g, planes) = exact.swap_remove(pos);
@@ -3220,7 +3490,15 @@ pub(crate) fn noise_layers(
                 grid_blur(p, g, l.blur, &inside, &mut tmp, few);
             }
             if cut {
-                edge = normalise_edges(&mut planes, g, l.blur, &inside, b, (hold, few));
+                edge = normalise_edges(
+                    &mut planes,
+                    g,
+                    l.blur,
+                    &inside,
+                    b,
+                    (hold, few),
+                    &mut profiles,
+                );
             } else {
                 for p in planes.iter_mut() {
                     extend_edges(p, g, &inside, hold);
@@ -4598,7 +4876,15 @@ mod tests {
 
                         let mut want = [plane.clone()];
                         let mut got = vec![plane];
-                        let edge = normalise_edges(&mut got, &g, sigma, &inside, b, (false, false));
+                        let edge = normalise_edges(
+                            &mut got,
+                            &g,
+                            sigma,
+                            &inside,
+                            b,
+                            (false, false),
+                            &mut EdgeProfiles::whole(),
+                        );
                         // The reference: the same profile, then the reference extension.
                         let kernels = pass_kernels(sigma, g.s, false);
                         let profile = |share: &[f32]| {
@@ -5163,7 +5449,15 @@ mod tests {
         let inside = Inside::new(&g, b);
         let plane: Vec<f32> = (0..g.len()).map(|k| (k % 5) as f32 * 0.1).collect();
         let mut got = vec![plane.clone()];
-        let edge = normalise_edges(&mut got, &g, 9.0, &inside, b, (false, false));
+        let edge = normalise_edges(
+            &mut got,
+            &g,
+            9.0,
+            &inside,
+            b,
+            (false, false),
+            &mut EdgeProfiles::whole(),
+        );
         assert!(edge.is_none(), "no per-pixel profile on a sub-cell box");
         let mut want = plane;
         extend_edges(&mut want, &g, &inside, false);
@@ -5182,7 +5476,18 @@ mod tests {
         let g = Grid::covering(b, 7, (0.0, 0.0));
         let inside = Inside::new(&g, b);
         let mut planes = vec![vec![0.5f32; g.len()]];
-        assert!(normalise_edges(&mut planes, &g, 9.0, &inside, b, (false, false)).is_some());
+        assert!(
+            normalise_edges(
+                &mut planes,
+                &g,
+                9.0,
+                &inside,
+                b,
+                (false, false),
+                &mut EdgeProfiles::whole()
+            )
+            .is_some()
+        );
     }
 
     /// `fine_sample` one channel at a time, as a8bf351's `noise_planes` wrote it.
@@ -5282,6 +5587,26 @@ mod tests {
         let got = noise_planes(src, &ls, g, q, gain, alpha, b, user.own(), None).unwrap();
         let want = noise_planes_reference(src, &ls, g, q, gain, alpha, b, user).unwrap();
         assert_eq!(got.len(), want.len(), "{what}");
+        // A strip's window: the rows and columns it asks for come out as the whole planes',
+        // every other cell 0.
+        for (wi, win) in test_windows(g).iter().enumerate() {
+            let part = noise_planes(src, &ls, g, q, gain, alpha, b, user.own(), Some(win)).unwrap();
+            for (k, (pl, wl)) in part.iter().zip(&got).enumerate() {
+                for (c, (pp, wp)) in pl.iter().zip(wl).enumerate() {
+                    for (i, (&pv, &wv)) in pp.iter().zip(wp).enumerate() {
+                        let expect = if win.wants(i / g.gw, i % g.gw) {
+                            wv
+                        } else {
+                            0.0
+                        };
+                        assert!(
+                            pv.to_bits() == expect.to_bits(),
+                            "{what} window {wi} layer {k} plane {c} cell {i}: {pv} against {expect}"
+                        );
+                    }
+                }
+            }
+        }
         for (k, (gl, wl)) in got.iter().zip(&want).enumerate() {
             assert_eq!(gl.len(), wl.len(), "{what} layer {k}");
             for (c, (gp, wp)) in gl.iter().zip(wl).enumerate() {
@@ -5295,6 +5620,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Strip windows on `g` (see [`RowWant`]): every kind of row, column segments at the ends,
+    /// near each other, overlapping, empty and the whole row, and a band of whole rows.
+    fn test_windows(g: &Grid) -> Vec<GridRows> {
+        let (gw, gh) = (g.gw, g.gh);
+        let kinds = [RowWant::Skip, RowWant::Cols, RowWant::Full];
+        let mut out = Vec::new();
+        let cuts = [
+            ((0, 3), (gw.saturating_sub(3), gw)),
+            ((0, gw / 2), (gw / 2 + 1, gw)),
+            ((0, gw / 3), (gw / 4, gw)),
+            ((0, 0), (gw, gw)),
+            ((0, 1), (gw.saturating_sub(1), gw)),
+        ];
+        for (ci, &(a, b)) in cuts.iter().enumerate() {
+            let rows = (0..gh).map(|j| kinds[(j * 7 + ci) % 3]).collect();
+            out.push(GridRows::new(rows, gw, a, b));
+        }
+        let band = (0..gh)
+            .map(|j| {
+                if (gh / 3..gh / 2 + 1).contains(&j) {
+                    RowWant::Full
+                } else {
+                    RowWant::Cols
+                }
+            })
+            .collect();
+        out.push(GridRows::new(band, gw, (0, 4), (gw.saturating_sub(5), gw)));
+        out
+    }
+
+    /// `resample` over a strip's window gives the whole resample's cells where the window asks
+    /// for them (bit for bit), and 0 elsewhere: grids finer and coarser than the source, offset,
+    /// clamped at the edges, box shares under 1 on every side.
+    #[test]
+    fn resample_over_a_window_matches_resample() {
+        let mut rng = crate::rng::Rng::new(23.0);
+        let mut checked = 0;
+        for case in 0..60 {
+            let b = Bounds {
+                x0: rng.range(-30.0, 40.0) as i64,
+                y0: rng.range(-30.0, 40.0) as i64,
+                x1: rng.range(60.0, 400.0) as i64,
+                y1: rng.range(60.0, 300.0) as i64,
+            };
+            let anchor = (rng.range(-3.0, 3.0) as f32, rng.range(-3.0, 3.0) as f32);
+            let from = Grid::covering(b, 1 + case % 23, anchor);
+            let to = Grid::covering(b, 1 + (case * 7) % 11, anchor);
+            let p: Vec<f32> = (0..from.len())
+                .map(|_| {
+                    if rng.next() < 0.2 {
+                        0.0
+                    } else {
+                        rng.next() as f32
+                    }
+                })
+                .collect();
+            let whole = resample(&p, &from, &to, b).unwrap();
+            for win in test_windows(&to) {
+                let got = resample_window(&p, &from, &to, b, &win).unwrap();
+                for (i, (&gv, &wv)) in got.iter().zip(&whole).enumerate() {
+                    let expect = if win.wants(i / to.gw, i % to.gw) {
+                        wv
+                    } else {
+                        0.0
+                    };
+                    assert!(
+                        gv.to_bits() == expect.to_bits(),
+                        "case {case} cell {i}: {gv} against {expect}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 300);
     }
 
     /// The nebula's own noise calls, at 1080p and 1179x2556, on the masks Fast makes for them.
