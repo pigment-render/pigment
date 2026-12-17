@@ -1038,7 +1038,7 @@ fn normalise_edges(
 /// (`end` rows from the box's top: a strip's last row; [`blur::box_profile_to`]).
 struct EdgeProfiles {
     end: usize,
-    made: Vec<(u32, Vec<f32>, Vec<f32>)>,
+    made: Vec<(u32, Profiles)>,
 }
 
 impl EdgeProfiles {
@@ -1068,18 +1068,24 @@ impl EdgeProfiles {
         }
     }
 
-    /// The profiles along x and y for a blur of `sigma` over `b`.
-    fn get(&mut self, b: Bounds, sigma: f32) -> (Vec<f32>, Vec<f32>) {
+    /// The profiles along x and y for a blur of `sigma` over `b`, shared by every layer that
+    /// asks for the same blur.
+    fn get(&mut self, b: Bounds, sigma: f32) -> Profiles {
         let key = sigma.to_bits();
-        if let Some((_, x, y)) = self.made.iter().find(|m| m.0 == key) {
-            return (x.clone(), y.clone());
+        if let Some((_, p)) = self.made.iter().find(|m| m.0 == key) {
+            return p.clone();
         }
-        let x = blur::box_profile(b.width() as usize, sigma);
-        let y = blur::box_profile_to(b.height() as usize, sigma, self.end);
-        self.made.push((key, x.clone(), y.clone()));
-        (x, y)
+        let p: Profiles = (
+            blur::box_profile(b.width() as usize, sigma).into(),
+            blur::box_profile_to(b.height() as usize, sigma, self.end).into(),
+        );
+        self.made.push((key, p.clone()));
+        p
     }
 }
+
+/// A box's profiles along x and y ([`Edge::x`], [`Edge::y`]).
+type Profiles = (std::rc::Rc<[f32]>, std::rc::Rc<[f32]>);
 
 /// The grid blur copies resvg's: five box passes per axis, with everything outside the layer
 /// box cleared after each pass (resvg pads each pass with transparent pixels). A box `w` pixels
@@ -1630,8 +1636,8 @@ fn trunc_loss(c: [f32; 3]) -> [f32; 4] {
 struct Edge {
     x0: i64,
     y0: i64,
-    x: Vec<f32>,
-    y: Vec<f32>,
+    x: std::rc::Rc<[f32]>,
+    y: std::rc::Rc<[f32]>,
 }
 
 /// Upsample `layers` (Catmull-Rom), merge them source-over in order, convert to sRGB when `linear`,
