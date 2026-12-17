@@ -8,6 +8,16 @@
 //   --runs N        timed runs per strip after 2 warm-ups (default 9); strips are timed round-robin
 //                   (strip 1, 2, ..., n, then again), so drift hits each the same
 //   --json          also print one JSON line with every number
+//   --rust          (round 24) the `child=rust` child instead: renderNebulaStrip from the nebula build
+//                   (the scene built in Rust and the rows rendered in one WASM call), default
+//                   --n 6,8,10,12. Per strip: the whole child, and its parts (the Rust scene build
+//                   alone, and renderPngStrip of the Rust-built scene); every strip is checked
+//                   byte for byte against renderPngStrip over the JS-built scene, and the stitched
+//                   PNG against the full render.
+//   --cold K        (round 24) K fresh processes each time the first, second and third
+//                   renderNebulaStrip of the costliest n=8 strip, after prepareNebula() and without
+//                   it (loadNebula only): what a child's first request in an isolate pays.
+//   --prep JSON     with --cold: prepareNebula's options (default: none, its own default strip)
 //
 // For each n (rows from `splitRows`, multiples of 32): per strip, the median time of
 // `renderPngStrip` from a prebuilt command buffer, and of the JS scene build (the same for every
@@ -33,13 +43,37 @@ if (argv.includes("--liftoff") && !liftoff) {
   process.exit(child.status ?? 1);
 }
 const opt = (name, def) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : def; };
-const NS = opt("--n", "2,4,6,8").split(",").map(Number);
+const RUST = argv.includes("--rust");
+const COLD = argv.includes("--cold") ? Number(opt("--cold", "5")) : 0;
+const NS = opt("--n", RUST ? "6,8,10,12" : "2,4,6,8").split(",").map(Number);
 const RUNS = Number(opt("--runs", "9"));
 const WARM = 2;
 const W = 1920, H = 1080, CF = 1.8;
 const require = createRequire(import.meta.url);
 
 register();
+const STRIP_OPTS = { preset: "violet", width: W, height: H, quality: "turbo", encode: "speed" };
+
+// One fresh process of --cold: time the first strips after prepareNebula (or after loadNebula only).
+const coldChild = opt("--cold-child", undefined);
+if (coldChild) {
+  const now = () => performance.now();
+  const t0 = now();
+  let api;
+  if (coldChild === "prepare") {
+    const { prepareNebula } = await import("../../packages/render/dist/nebula.js");
+    const prep = opt("--prep", undefined);
+    prepareNebula(prep ? JSON.parse(prep) : undefined);
+  }
+  const { loadNebula, renderNebulaStripWith } = await import("../../packages/render/dist/nebula.js");
+  api = await loadNebula();
+  const setup = now() - t0;
+  const rows = JSON.parse(opt("--rows", "[0,128]"));
+  const t = [];
+  for (let i = 0; i < 3; i++) { const a = now(); await renderNebulaStripWith(api, { ...STRIP_OPTS, rows }); t.push(now() - a); }
+  console.log(JSON.stringify({ setup, strips: t }));
+  process.exit(0);
+}
 const { PigmentCanvas, loadPigment } = await import("../../packages/render/dist/internal.js");
 const { splitRows } = await import("../../packages/render/dist/strips.js");
 const { bindApi } = await import("../../packages/render/wasm/api.mjs");
@@ -86,6 +120,74 @@ function pngIsFull(png) {
     for (let x = 0; x < W; x++) for (let c = 0; c < 3; c++) if (raw[y * stride + 1 + x * 3 + c] !== fullRgba[(y * W + x) * 4 + c]) return false;
   }
   return true;
+}
+
+if (COLD) {
+  // Fresh processes, alternating with and without prepareNebula.
+  const rows = splitRows(H, 8);
+  const want = { prepare: [], none: [] };
+  for (let i = 0; i < COLD; i++) {
+    for (const mode of ["prepare", "none"]) {
+      // The costliest n=8 strip is in the middle (the sparkles); the second strip of 8 is used.
+      const prep = opt("--prep", undefined);
+      const r = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), "--cold-child", mode, "--rows", JSON.stringify(rows[3]), ...(prep ? ["--prep", prep] : [])], { encoding: "utf8" });
+      if (r.status !== 0) { console.error(r.stderr); process.exit(1); }
+      want[mode].push(JSON.parse(r.stdout.trim().split("\n").pop()));
+    }
+  }
+  const f2c = (v) => v.toFixed(2);
+  console.log(`first renderNebulaStrip in a fresh process (violet ${W}x${H}, rows ${rows[3].join("-")}), ${COLD} processes each; tier: ${liftoff ? "Liftoff only" : "V8 default"}`);
+  for (const [mode, runs] of Object.entries(want)) {
+    const k = (i) => f2c(median(runs.map((x) => x.strips[i])));
+    console.log(`  ${mode === "prepare" ? "after prepareNebula()" : "loadNebula() only    "}: setup ${f2c(median(runs.map((x) => x.setup)))} ms; strip 1 ${k(0)}, strip 2 ${k(1)}, strip 3 ${k(2)} ms (medians)`);
+  }
+  if (argv.includes("--json")) console.log(JSON.stringify({ liftoff, cold: want }));
+  process.exit(0);
+}
+
+if (RUST) {
+  const { loadNebula, renderNebulaStripWith, nebulaScene } = await import("../../packages/render/dist/nebula.js");
+  const neb = await loadNebula();
+  const rustCmds = nebulaScene(neb, STRIP_OPTS).cmds;
+  const sameScene = Buffer.from(rustCmds).equals(Buffer.from(cmds));
+  const rustBuildMs = (() => {
+    const t = [];
+    for (let i = 0; i < WARM + RUNS; i++) { const a = now(); nebulaScene(neb, STRIP_OPTS); if (i >= WARM) t.push(now() - a); }
+    return median(t);
+  })();
+  const out = [];
+  console.log(`child=rust: renderNebulaStrip (nebula build) of nebula violet ${W}x${H}, Turbo, "speed"; WASM tier: ${liftoff ? "Liftoff only" : "V8 default (Liftoff, then TurboFan)"}`);
+  console.log(`full renderPng ${f2(fullMs)} ms; Rust scene build (nebulaScene, copied out) ${f2(rustBuildMs)} ms, JS scene build ${f2(buildMs)} ms; Rust scene = Seedwall's JS scene: ${sameScene ? "yes" : "NO"} (median of ${RUNS})\n`);
+  for (const n of NS) {
+    const rows = splitRows(H, n);
+    const child = rows.map(() => []), render = rows.map(() => []);
+    let strips = [];
+    for (let r = 0; r < WARM + RUNS; r++) {
+      strips = [];
+      for (const [i, [y0, y1]] of rows.entries()) {
+        let a = now();
+        const s = await renderNebulaStripWith(neb, { ...STRIP_OPTS, rows: [y0, y1] });
+        if (r >= WARM) child[i].push(now() - a);
+        a = now();
+        neb.renderPngStrip(rustCmds, "turbo", [], "speed", false, y0, y1);
+        if (r >= WARM) render[i].push(now() - a);
+        strips.push(s);
+      }
+    }
+    // Exact: each strip equals renderPngStrip over the JS-built scene; the stitched PNG is the full render.
+    const exact = rows.every(([y0, y1], i) => Buffer.from(strips[i]).equals(Buffer.from(api.renderPngStrip(cmds, "turbo", [], "speed", false, y0, y1))));
+    const pngOk = pngIsFull(api.stitchPng(strips));
+    const med = child.map(median), rmed = render.map(median);
+    const max = Math.max(...med), worst = med.indexOf(max);
+    out.push({ n, rows, child_ms: med, render_ms: rmed, max_ms: max, worst_rows: rows[worst], exact, png_ok: pngOk });
+    console.log(`n=${n}: rows ${rows.map(([a, b]) => `${a}-${b}`).join(" ")}`);
+    console.log(`  child (renderNebulaStrip): ${med.map(f2).join(" ")}  max ${f2(max)} (rows ${rows[worst].join("-")})  sum ${f2(med.reduce((a, b) => a + b, 0))}`);
+    console.log(`  of which renderPngStrip:   ${rmed.map(f2).join(" ")}  max ${f2(Math.max(...rmed))}`);
+    console.log(`  predicted Cloudflare child: x${CF} ${f2(max * CF)} ms, x2.6 ${f2(max * 2.6)} ms`);
+    console.log(`  strips = renderPngStrip over the JS-built scene: ${exact ? "yes" : "NO"}; stitched PNG inflates to the full render: ${pngOk ? "yes" : "NO"}`);
+  }
+  if (argv.includes("--json")) console.log(JSON.stringify({ liftoff, rust: true, full_ms: fullMs, rust_build_ms: rustBuildMs, js_build_ms: buildMs, same_scene: sameScene, results: out }));
+  process.exit(out.every((r) => r.exact && r.png_ok) && sameScene ? 0 : 1);
 }
 
 const results = [];

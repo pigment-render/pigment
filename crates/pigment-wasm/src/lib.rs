@@ -196,7 +196,7 @@ pub fn stitch_parts_flat(headers: &[u8]) -> Result<Vec<u8>, String> {
 
 // ---------- Seedwall's nebula, built in Rust (track X1; feature `nebula`) ----------
 #[cfg(feature = "nebula")]
-pub use nebula::{NebulaOut, nebula_flat};
+pub use nebula::{NebulaOut, nebula_flat, nebula_strip_flat};
 
 #[cfg(feature = "nebula")]
 mod nebula {
@@ -228,28 +228,24 @@ mod nebula {
         out
     }
 
-    /// Builds Seedwall's nebula from a preset id (empty: the schema defaults) and params in
-    /// `pigment_render::nebula`'s wire form. `frame` is `[width, height, crop x, crop y, crop width,
-    /// crop height]`; `out` 0 the scene, 1 a PNG, 2 RGBA. A scene with text comes back as the scene
-    /// for modes 1 and 2 (the host draws the text and renders it).
-    pub fn nebula_flat(
+    /// The params from a preset id (empty: the schema defaults) and params in
+    /// `pigment_render::nebula`'s wire form, and the frame from `[width, height, crop x, crop y,
+    /// crop width, crop height]`, checked.
+    fn resolve(
         params: &[u8],
         preset: &[u8],
         frame: [f64; 6],
-        out: u32,
-        q: u32,
-        encode: u32,
-        alpha: bool,
-    ) -> Result<NebulaOut, String> {
-        use pigment_render::nebula::{Frame, Params, build};
+    ) -> Result<
+        (
+            pigment_render::nebula::Params,
+            pigment_render::nebula::Frame,
+        ),
+        String,
+    > {
+        use pigment_render::nebula::{Frame, Params};
         fn text<'a>(b: &'a [u8], what: &str) -> Result<&'a str, String> {
             std::str::from_utf8(b).map_err(|_| ["nebula: ", what, " not UTF-8"].concat())
         }
-        if out > 2 {
-            return Err("nebula: mode must be 0 (scene), 1 (PNG) or 2 (RGBA)".into());
-        }
-        let q = quality(q)?;
-        let encode = self::mode(encode)?;
         let preset = text(preset, "the preset is")?;
         let mut p = if preset.is_empty() {
             Params::default()
@@ -273,7 +269,31 @@ mod nebula {
             view_x: vx,
             view_y: vy,
         };
-        let scene = build(&p, frame)?;
+        Ok((p, frame))
+    }
+
+    /// Builds Seedwall's nebula from a preset id (empty: the schema defaults) and params in
+    /// `pigment_render::nebula`'s wire form. `frame` is `[width, height, crop x, crop y, crop width,
+    /// crop height]`; `out` 0 the scene, 1 a PNG, 2 RGBA. A scene with text comes back as the scene
+    /// for modes 1 and 2 (the host draws the text and renders it).
+    pub fn nebula_flat(
+        params: &[u8],
+        preset: &[u8],
+        frame: [f64; 6],
+        out: u32,
+        q: u32,
+        encode: u32,
+        alpha: bool,
+    ) -> Result<NebulaOut, String> {
+        if out > 2 {
+            return Err(
+                "nebula: mode must be 0 (scene), 1 (PNG), 2 (RGBA) or 3 (a PNG strip)".into(),
+            );
+        }
+        let q = quality(q)?;
+        let encode = self::mode(encode)?;
+        let (p, frame) = resolve(params, preset, frame)?;
+        let scene = pigment_render::nebula::build(&p, frame)?;
         if out == 0 || !scene.externals.is_empty() {
             return Ok(NebulaOut::Scene(nebula_scene_bytes(&scene)));
         }
@@ -286,6 +306,37 @@ mod nebula {
                 .map(|i| NebulaOut::Image(i.rgba))
                 .map_err(|e| e.to_string())
         }
+    }
+
+    /// As [`nebula_flat`], for rows `y0..y1` of the output only: the nebula's strip
+    /// (`pigment_render::render_png_strip`: the 40-byte strip header, then the rows' deflate
+    /// blocks), built and rendered in one call. A scene with text comes back as the scene, as in
+    /// [`nebula_flat`] (the host draws the text and renders the strip from it). Rows outside
+    /// `0 <= y0 < y1 <= crop height` are an error, before anything is built.
+    pub fn nebula_strip_flat(
+        params: &[u8],
+        preset: &[u8],
+        frame: [f64; 6],
+        q: u32,
+        encode: u32,
+        alpha: bool,
+        (y0, y1): (u32, u32),
+    ) -> Result<NebulaOut, String> {
+        let q = quality(q)?;
+        let encode = self::mode(encode)?;
+        let (p, frame) = resolve(params, preset, frame)?;
+        if !(y0 < y1 && y1 <= frame.out_h) {
+            return Err(
+                "nebula: rows must be whole numbers with 0 <= y0 < y1 <= the height".into(),
+            );
+        }
+        let scene = pigment_render::nebula::build(&p, frame)?;
+        if !scene.externals.is_empty() {
+            return Ok(NebulaOut::Scene(nebula_scene_bytes(&scene)));
+        }
+        pigment_render::render_png_strip(&scene.cmds, q, &[], alpha, encode, (y0, y1))
+            .map(NebulaOut::Image)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -373,6 +424,86 @@ mod tests {
             err(nebula_flat(&[0xff], b"", frame, 1, 2, 1, false))
                 .contains("the params are not UTF-8")
         );
+    }
+
+    /// A nebula strip is `render_png_strip` over the scene `build` makes, byte for byte, for
+    /// every preset without text, every quality and encode, alpha on and off, and splits of one
+    /// to several strips (even, and with one-row strips); a scene with text comes back as the
+    /// scene; bad rows are errors.
+    #[cfg(feature = "nebula")]
+    #[test]
+    fn nebula_strips_are_the_built_scenes_strips() {
+        use pigment_render::nebula::{Frame, Params, build};
+        let image = |r: Result<NebulaOut, String>| match r.unwrap() {
+            NebulaOut::Image(b) => b,
+            NebulaOut::Scene(_) => panic!("no text: an image"),
+        };
+        for preset in ["violet", "veil", "ember", "milky-way"] {
+            for (w, h) in [(1u32, 1u32), (7, 5), (64, 36), (39, 84)] {
+                let scene = build(&Params::preset(preset).unwrap(), Frame::full(w, h)).unwrap();
+                let frame = [w as f64, h as f64, 0.0, 0.0, w as f64, h as f64];
+                let mut splits: Vec<Vec<(u32, u32)>> = (1..=h.min(5))
+                    .map(|n| (0..n).map(|i| (h * i / n, h * (i + 1) / n)).collect())
+                    .collect();
+                if h > 2 {
+                    splits.push(vec![(0, 1), (1, h - 1), (h - 1, h)]);
+                }
+                for (q, enc, alpha) in [(2, 1, false), (2, 0, true), (0, 1, true), (1, 0, false)] {
+                    for rows in splits.iter().flatten().copied() {
+                        let got = image(nebula_strip_flat(
+                            b"",
+                            preset.as_bytes(),
+                            frame,
+                            q,
+                            enc,
+                            alpha,
+                            rows,
+                        ));
+                        let want =
+                            render_png_strip_flat(&scene.cmds, q, &[], &[], enc, alpha, rows)
+                                .unwrap();
+                        assert!(got == want, "{preset} {w}x{h} q{q} e{enc} {rows:?}");
+                    }
+                }
+            }
+        }
+        let frame = [64.0, 36.0, 0.0, 0.0, 64.0, 36.0];
+        let strip = |preset: &[u8], rows| nebula_strip_flat(b"", preset, frame, 2, 1, false, rows);
+        let Ok(NebulaOut::Scene(text)) = strip(b"oled-quote", (0, 18)) else {
+            panic!("oled-quote has text: the scene");
+        };
+        let Ok(NebulaOut::Scene(whole)) = nebula_flat(b"", b"oled-quote", frame, 0, 2, 1, false)
+        else {
+            panic!("mode 0: the scene");
+        };
+        assert!(text == whole);
+        for rows in [(0, 0), (5, 2), (0, 37), (36, 36), (u32::MAX, u32::MAX)] {
+            let e = strip(b"violet", rows).err().unwrap();
+            assert!(e.contains("rows"), "{rows:?}: {e}");
+            let e = strip(b"oled-quote", rows).err().unwrap();
+            assert!(e.contains("rows"), "{rows:?}: {e}");
+        }
+        // The same checks as nebula_flat's.
+        assert!(
+            strip(b"x", (0, 1))
+                .err()
+                .unwrap()
+                .contains("preset must be")
+        );
+        let bad = nebula_strip_flat(
+            b"",
+            b"",
+            [0.5, 36.0, 0.0, 0.0, 64.0, 36.0],
+            2,
+            1,
+            false,
+            (0, 1),
+        );
+        assert!(bad.err().unwrap().contains("width"));
+        let bad = nebula_strip_flat(b"", b"", frame, 9, 1, false, (0, 1));
+        assert!(bad.err().unwrap().contains("quality"));
+        let bad = nebula_strip_flat(b"", b"", frame, 2, 5, false, (0, 1));
+        assert!(bad.err().unwrap().contains("encode"));
     }
 
     #[test]

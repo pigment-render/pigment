@@ -15,6 +15,11 @@ export function bindApi(wasm) {
     return wasm;
   };
   return {
+    // The instance's generation (it changes when a broken instance is renewed, which this does
+    // first, as every call does): for state kept per instance, such as prepareNebula's warm-ups.
+    get generation() {
+      return live().generation ?? 0;
+    },
     render(cmds, quality, externals = []) {
       const { rgba, meta } = flattenExternals(externals);
       return live().renderFlat(cmds, qualityName(quality), rgba, meta);
@@ -57,8 +62,14 @@ export function bindApi(wasm) {
       return { head: out.subarray(4, 4 + n), tail: out.subarray(4 + n) };
     },
     // Seedwall's nebula built in Rust (track X1): see PigmentApi.nebula.
-    nebula(params, preset, frame, out, quality, encode, alpha) {
-      return live().nebulaFlat(params, preset, frame, out, qualityName(quality), encode, alpha);
+    nebula(params, preset, frame, out, quality, encode, alpha, rows) {
+      // Mode 3, the strip of `rows` (round 24): checked as renderPngStrip's rows.
+      if (out === 3) {
+        if (!Array.isArray(rows) || rows.length !== 2) throw new Error("rows must be [y0, y1]");
+        rowsArg(rows[0], rows[1]);
+      }
+      const [y0, y1] = out === 3 ? rows : [0, 0];
+      return live().nebulaFlat(params, preset, frame, out, qualityName(quality), encode, alpha, y0, y1);
     },
   };
 }

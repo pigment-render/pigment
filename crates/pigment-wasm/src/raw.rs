@@ -264,8 +264,9 @@ pub unsafe extern "C" fn pg_stitch_parts(headers: *const u8, headers_len: usize)
 }
 
 /// [`crate::nebula_flat`] over glue-owned inputs (track X1; feature `nebula`). `frame` is width, height, crop x,
-/// crop y, crop width, crop height. Returns 0 with the image, 2 with the scene (mode 0, or a
-/// scene with text), 1 with an error message.
+/// crop y, crop width, crop height. Mode 3 is [`crate::nebula_strip_flat`]: rows `y0..y1` as a
+/// strip (round 24); the other modes ignore the rows. Returns 0 with the image (or strip), 2 with
+/// the scene (mode 0, or a scene with text), 1 with an error message.
 ///
 /// # Safety
 /// Each `(ptr, len)` pair as for [`bytes`].
@@ -287,11 +288,18 @@ pub unsafe extern "C" fn pg_nebula(
     quality: u32,
     encode: u32,
     alpha: u32,
+    y0: u32,
+    y1: u32,
 ) -> u32 {
     // SAFETY: the caller's contract.
     let (params, preset) = unsafe { (bytes(params, params_len), bytes(preset, preset_len)) };
     let frame = [width, height, crop_x, crop_y, crop_w, crop_h];
-    match crate::nebula_flat(params, preset, frame, mode, quality, encode, alpha != 0) {
+    let r = if mode == 3 {
+        crate::nebula_strip_flat(params, preset, frame, quality, encode, alpha != 0, (y0, y1))
+    } else {
+        crate::nebula_flat(params, preset, frame, mode, quality, encode, alpha != 0)
+    };
+    match r {
         Ok(crate::NebulaOut::Image(b)) => finish_with(b, 0),
         Ok(crate::NebulaOut::Scene(b)) => finish_with(b, 2),
         Err(e) => finish_with(e.into_bytes(), 1),
@@ -388,6 +396,43 @@ mod tests {
         assert_eq!(&take_out()[1..4], b"PNG");
         // SAFETY: as above.
         unsafe { pg_free(p, n) };
+    }
+
+    /// Mode 3 is the strip of rows y0..y1, status 0; bad rows are status 1; a scene with text is
+    /// status 2; the other modes ignore the rows.
+    #[test]
+    fn nebula_mode_3_is_a_strip() {
+        let (p, pl) = input(b"");
+        let (v, vl) = input(b"violet");
+        let (o, ol) = input(b"oled-quote");
+        let frame = [40.0, 30.0, 0.0, 0.0, 40.0, 30.0];
+        let neb = |s: *const u8, sl, mode, y0, y1| {
+            let [w, h, x, y, cw, ch] = frame;
+            // SAFETY: the pairs come from pg_alloc and are freed once below.
+            let status =
+                unsafe { pg_nebula(p, pl, s, sl, w, h, x, y, cw, ch, mode, 2, 1, 0, y0, y1) };
+            (status, take_out())
+        };
+        let (status, strip) = neb(v, vl, 3, 10, 20);
+        assert_eq!(status, 0);
+        let want = match crate::nebula_strip_flat(b"", b"violet", frame, 2, 1, false, (10, 20)) {
+            Ok(crate::NebulaOut::Image(b)) => b,
+            _ => panic!("a strip"),
+        };
+        assert_eq!(strip, want);
+        assert_eq!(&strip[..4], b"PGS1");
+        let (status, msg) = neb(v, vl, 3, 20, 10);
+        assert_eq!(status, 1);
+        assert!(String::from_utf8(msg).unwrap().contains("rows"));
+        assert_eq!(neb(o, ol, 3, 0, 30).0, 2);
+        let (status, png) = neb(v, vl, 1, 0, 0);
+        assert_eq!(status, 0);
+        assert_eq!(&png[1..4], b"PNG");
+        assert_eq!(neb(v, vl, 4, 0, 1).0, 1);
+        for (q, n) in [(p, pl), (v, vl), (o, ol)] {
+            // SAFETY: as above.
+            unsafe { pg_free(q, n) };
+        }
     }
 
     #[test]
