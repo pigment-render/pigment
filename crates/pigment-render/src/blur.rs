@@ -154,6 +154,27 @@ pub fn box_blur(buf: &mut [f32], w: usize, h: usize, sigma: f32, tmp: &mut Vec<f
 /// its ends: how much of a constant survives at each position next to the buffer's edges (1 away
 /// from them). A rectangle's blur is the product of its two axes' profiles.
 pub fn box_profile(n: usize, sigma: f32) -> Vec<f32> {
+    box_profile_to(n, sigma, n)
+}
+
+/// The first `end` values of [`box_profile`]`(n, sigma)` (all `n` when `end >= n`), bit for bit,
+/// at the cost of about `end` plus the passes' reach values per pass instead of `n` (a strip
+/// reads only the rows down to its last one). Each pass's running sum makes a value from the
+/// values before it and those within its radius after: a line cut short is wrong only within
+/// that radius of the cut, so with the cut a whole reach (the radii's sum) past `end`, every
+/// pass is right up to `end`.
+pub fn box_profile_to(n: usize, sigma: f32, end: usize) -> Vec<f32> {
+    let reach = box_radii(sigma)
+        .iter()
+        .fold(0usize, |a, &r| a.saturating_add(r));
+    let n_cut = end.saturating_add(reach).min(n);
+    let mut a = box_profile_line(n_cut, sigma);
+    a.truncate(end.min(n));
+    a
+}
+
+/// [`box_profile`] of a line of `n` ones.
+fn box_profile_line(n: usize, sigma: f32) -> Vec<f32> {
     let mut a = vec![1f32; n];
     let mut b = vec![0f32; n];
     for &r in &box_radii(sigma) {
@@ -792,6 +813,42 @@ pub fn iir_8bit(buf: &mut [f64], w: usize, h: usize, sigma: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `box_profile_to` is `box_profile` cut to `end`, bit for bit, wherever `end` falls: at 0,
+    /// inside the first box, in the middle, within the passes' reach of the far end, at and past
+    /// it; for sigmas from none to wider than the line.
+    #[test]
+    fn box_profile_to_is_a_prefix_of_box_profile() {
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let mut cases = 0;
+        for n in [1usize, 2, 3, 7, 40, 191, 1080, 1497] {
+            for sigma in [0.0f32, 0.5, 2.0, 2.7, 8.64, 12.96, 40.0, 194.4, 3000.0] {
+                let full = box_profile(n, sigma);
+                let reach = box_reach(sigma);
+                for end in [
+                    0,
+                    1,
+                    2,
+                    n / 3,
+                    n / 2,
+                    n.saturating_sub(reach + 1),
+                    n.saturating_sub(reach),
+                    n - 1,
+                    n,
+                    n + 5,
+                ] {
+                    let got = box_profile_to(n, sigma, end);
+                    assert_eq!(
+                        bits(&got),
+                        bits(&full[..end.min(n)]),
+                        "n {n} sigma {sigma} end {end}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases > 500);
+    }
 
     /// One pass at a time over whole planes, one value at a time, in the documented order:
     /// columns (`0 + s0 t0 + ...` over the rows that exist, times `wy[y]` where not 1), then rows

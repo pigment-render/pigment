@@ -17,7 +17,7 @@ use pigment_render::encode::{
     EncodeMode, StripError, adler32, adler32_combine, crc32, crc32_combine, stitch_parts,
     stitch_png, strip_info,
 };
-use pigment_render::{Error, Quality, render, render_png_strip, render_rows, scenes};
+use pigment_render::{Error, External, Quality, render, render_png_strip, render_rows, scenes};
 
 const QUALITIES: [Quality; 3] = [Quality::Turbo, Quality::Fast, Quality::Exact];
 
@@ -86,11 +86,22 @@ fn with_sparkles(w: u32, h: u32) -> Vec<u8> {
 
 /// Every strip of every split matches the whole render's rows.
 fn check_rows(cmds: &[u8], q: Quality, splits: &[Vec<(u32, u32)>], what: &str) {
-    let full = render(cmds, q, &[]).unwrap();
+    check_rows_with(cmds, &[], q, splits, what);
+}
+
+/// [`check_rows`] with the scene's externals.
+fn check_rows_with(
+    cmds: &[u8],
+    ext: &[External],
+    q: Quality,
+    splits: &[Vec<(u32, u32)>],
+    what: &str,
+) {
+    let full = render(cmds, q, ext).unwrap();
     let stride = full.width as usize * 4;
     for split in splits {
         for &(y0, y1) in split {
-            let got = render_rows(cmds, q, &[], (y0, y1)).unwrap();
+            let got = render_rows(cmds, q, ext, (y0, y1)).unwrap();
             assert_eq!(
                 (got.width, got.height),
                 (full.width, y1 - y0),
@@ -187,6 +198,167 @@ fn rows_match_the_full_render_with_the_suffix_drawn_whole() {
             &[even(h, 3)],
             &format!("sparkles {w}x{h}"),
         );
+    }
+}
+
+/// Seedwall's nebula (the crate's port, `pigment_render::nebula`) for `params` (`key\0value`
+/// pairs over preset `preset`) at `w` x `h`, with each external slot given a patterned, partly
+/// transparent image of its size.
+fn seedwall(preset: &str, params: &str, w: u32, h: u32) -> (Vec<u8>, Vec<Vec<u8>>, Vec<[u32; 4]>) {
+    use pigment_render::nebula::{Frame, Params, build};
+    let mut p = Params::preset(preset).unwrap();
+    p.apply(params).unwrap();
+    let scene = build(&p, Frame::full(w, h)).unwrap();
+    let mut pixels = Vec::new();
+    let mut bounds = Vec::new();
+    for (k, e) in scene.externals.iter().enumerate() {
+        let [_, _, ew, eh] = e.bounds;
+        let mut v = vec![0u8; (ew * eh * 4) as usize];
+        for (i, px) in v.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % ew, i as u32 / ew);
+            let a = (((x * 7 + y * 13 + k as u32 * 31) % 256) as u8) | 1;
+            let c = |m: u32| (((x * m + y) % 256) * u32::from(a) / 255) as u8;
+            px.copy_from_slice(&[c(3), c(5), c(11), a]);
+        }
+        pixels.push(v);
+        bounds.push(e.bounds);
+    }
+    (scene.cmds, pixels, bounds)
+}
+
+fn externals<'a>(pixels: &'a [Vec<u8>], bounds: &[[u32; 4]]) -> Vec<External<'a>> {
+    pixels
+        .iter()
+        .zip(bounds)
+        .map(|(p, b)| External {
+            rgba: p,
+            bounds: (b[0], b[1], b[2], b[3]),
+        })
+        .collect()
+}
+
+/// The noise box of a scene's noise layers op.
+fn noise_box(cmds: &[u8]) -> pigment_render::cmd::Region {
+    use pigment_render::cmd::{Op, decode};
+    decode(cmds)
+        .unwrap()
+        .ops
+        .into_iter()
+        .find_map(|op| match op {
+            Op::NoiseLayers { opts, .. } => Some(opts.region),
+            _ => None,
+        })
+        .expect("a noise layers op")
+}
+
+/// The crate's nebula with its noise box moved to rows `y0..y1` (the box's four floats rewritten
+/// in the command buffer): the gas then runs past the box's top and bottom edges inside the
+/// canvas, so the blur's falloff at both edges (`fast::normalise_edges`, the box profile along y
+/// that a strip cuts at its last row) lands inside strips.
+fn with_inset_box(w: u32, h: u32, y0: f32, y1: f32) -> Vec<u8> {
+    let mut cmds = scenes::nebula_violet(w, h).cmds;
+    let r = noise_box(&cmds);
+    let bytes = |r: [f32; 4]| r.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let old = bytes([r.x, r.y, r.w, r.h]);
+    let at: Vec<usize> = (0..=cmds.len() - 16)
+        .filter(|&i| cmds[i..i + 16] == old[..])
+        .collect();
+    assert_eq!(at.len(), 1, "the noise box's floats should occur once");
+    cmds[at[0]..at[0] + 16].copy_from_slice(&bytes([r.x, y0, r.w, y1 - y0]));
+    let r = noise_box(&cmds);
+    assert_eq!((r.y, r.y + r.h), (y0, y1));
+    cmds
+}
+
+/// Splits of `0..h` cut at `c` (cuts out of range dropped).
+fn cuts_at(h: u32, c: &[u32]) -> Vec<(u32, u32)> {
+    let mut v: Vec<u32> = c.iter().copied().filter(|&y| y > 0 && y < h).collect();
+    v.sort_unstable();
+    v.dedup();
+    let mut out = Vec::new();
+    let mut a = 0;
+    for y in v.into_iter().chain([h]) {
+        out.push((a, y));
+        a = y;
+    }
+    out
+}
+
+/// Noise boxes inside the canvas, with strips ending inside the box, a row either side of its
+/// edges, within the blur's reach above its bottom, and in the bands and side columns the edge
+/// choices read (`fast::window_rows`):
+///
+/// - the crate's nebula with its noise box moved to rows 100..700 of 1080. A box that cuts the
+///   gas inside the canvas is not smooth (`coarse::smooth`), so this noise is drawn at full
+///   resolution after the cell prefix, in a whole suffix: strips of that path, and the case that
+///   shows the box profile along y (`fast::EdgeProfiles`) is only cut on the cell grid at a box
+///   edge at or past the canvas's (the strips at the top of the other tests check that cut);
+/// - Seedwall's cloud (seed 3, scale 0.5), on the cells in Turbo, its box inset on every side;
+/// - Seedwall's band (seeds 10 and 5, scale 0.5), on the cells in Turbo, inset at the top and
+///   bottom and cut at the canvas's sides. Seed 5's gas meets the box's sides only in rows a
+///   strip at 810..1080 does not otherwise make: the edge choice reads them through the
+///   near-side columns (`RowWant::Cols`), and leaving those rows out changes row 817.
+#[test]
+fn rows_match_the_full_render_with_an_inset_noise_box() {
+    let (w, h) = (1920, 1080);
+    let mut scenes: Vec<(String, Vec<u8>)> = vec![(
+        "nebula, box 100..700".into(),
+        with_inset_box(w, h, 100.0, 700.0),
+    )];
+    for params in [
+        "seed\0d:3\0scale\0d:0.5\0shape\0s:cloud",
+        "seed\0d:10\0scale\0d:0.5\0shape\0s:band",
+        "seed\0d:5\0scale\0d:0.5\0shape\0s:band",
+    ] {
+        scenes.push((
+            params.replace('\0', " "),
+            seedwall("violet", params, w, h).0,
+        ));
+    }
+    for (what, cmds) in &scenes {
+        let r = noise_box(cmds);
+        assert!(
+            r.y >= 80.0 && r.y + r.h <= 1000.0,
+            "{what}: the noise box {}..{} should be inset",
+            r.y,
+            r.y + r.h
+        );
+        let (t, b) = (r.y as u32, (r.y + r.h) as u32);
+        let mut splits = uneven(h);
+        splits.extend((2..=12).map(|n| even(h, n)));
+        for c in [
+            &[b - 1, b, b + 1][..],
+            &[b - 40, b + 2],
+            &[b - 3, b - 2],
+            &[b - 12, b - 11, b - 6, b - 5],
+            &[b - 24, b - 20, b - 17],
+            &[t - 1, t, t + 1, b - 1, b + 1, b + 7],
+            &[t + 30, b - 1, b + 1, b + 60],
+            &[b + 9, b + 10, b + 20, b + 21],
+        ] {
+            splits.push(cuts_at(h, c));
+        }
+        for q in [Quality::Turbo, Quality::Fast] {
+            check_rows(cmds, q, &splits, &format!("inset {what}"));
+        }
+    }
+}
+
+/// A slice of Seedwall's presets in strips at small sizes, every row alignment (`h i / n`):
+/// oled-quote (text externals over a masked gas) and milky-way, 390x844 and 333x191, Turbo and
+/// Fast.
+#[test]
+fn rows_match_the_full_render_seedwall_presets_small() {
+    for preset in ["oled-quote", "milky-way"] {
+        for (w, h) in [(390, 844), (333, 191)] {
+            let (cmds, pixels, bounds) = seedwall(preset, "", w, h);
+            let ext = externals(&pixels, &bounds);
+            let mut splits: Vec<Vec<(u32, u32)>> = (2..=12).map(|n| even(h, n)).collect();
+            splits.extend(uneven(h));
+            for q in [Quality::Turbo, Quality::Fast] {
+                check_rows_with(&cmds, &ext, q, &splits, &format!("{preset} {w}x{h}"));
+            }
+        }
     }
 }
 

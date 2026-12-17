@@ -319,10 +319,13 @@ fn cut(mut rgba: Vec<u8>, width: u32, (y0, y1): (u32, u32)) -> Vec<u8> {
     rgba[a..b].to_vec()
 }
 
-/// Device rows past a strip's own that the final pass reads cells for: a row reads the cell rows
-/// either side of its centre, and Turbo's and Fast's sharpen one more each way, so 4 cells (8
-/// rows) each side is more than enough.
-const WINDOW_MARGIN: i64 = 8;
+/// Device rows past a strip's own that the final pass reads cells for. Output row `y` reads cell
+/// rows `k - 1..=k + 1` with `k = (y - oy) / 2` (the pair around its centre, `pair`), and Turbo's
+/// and Fast's sharpen one more each way: `k - 2..=k + 2`. With `window_cells`' rounding down to
+/// whole cells, 3 rows is the exact minimum above the first row (an even first row's cell
+/// `k - 2` starts 4 rows up, which `(y0 - 3 - oy) / 2` still reaches); below the last row 2 would
+/// do (`window_cells` adds the cell past it). 4 keeps one spare row.
+const WINDOW_MARGIN: i64 = 4;
 
 /// The rows of the canvas's cell grid (`cells`) the final pass reads for a strip's `window`
 /// (device rows), or `None` for the whole frame (every row).
