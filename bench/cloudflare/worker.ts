@@ -21,10 +21,15 @@
 //                       bindings, each call its own invocation), each child builds the scene and
 //                       renders and encodes its rows as a strip, and the parent streams the PNG
 //                       stitched from them without re-encoding (always the body: no `discard`).
+//                       `child=rust` (round 24): each child calls renderNebulaStrip (the nebula
+//                       build: the scene built in Rust, one WASM call, no JS scene building).
 //                       `child=cached` or `noop` measure the transfer or the fan-out alone. Each
 //                       child's request carries `?id=<parent id>.c<k>`, so run.mjs matches the
 //                       children's tail events (their own cpuTime) to the parent; failed children
-//                       are logged by the parent as `failed: [{ k, status, error }]`.
+//                       are logged by the parent as `failed: [{ k, status, error }]`. Each child
+//                       checks its own body against its strip header's length before it answers
+//                       (500 otherwise); the parent checks the total (FixedLengthStream) and each
+//                       child's Content-Length when one arrives.
 //
 // Every response carries `x-pigment-build` and every invocation logs `build`: the deploy's id
 // (deploy.mjs), so a run can tell an old version answering during a rollout.
@@ -39,8 +44,11 @@
 // isolate had done before it (`r`); at the end `built` if it built the command buffer.
 // Timers are frozen inside a Worker, so all timing comes from the tail's cpuTime/wallTime.
 import wasmModule from "../../packages/render/wasm/web/pigment_wasm_bg.wasm";
+// The nebula build (round 23 X1): the renderer plus Seedwall's nebula built in Rust, for `child=rust`.
+import nebulaModule from "../../packages/render/wasm/nebula/web/pigment_wasm_bg.wasm";
 import * as internal from "../../packages/render/src/internal.ts";
-import { PigmentCanvas, loadPigment } from "../../packages/render/src/internal.ts";
+import { PigmentCanvas, loadPigment, type PigmentApi } from "../../packages/render/src/internal.ts";
+import { loadNebula, prepareNebula, renderNebulaStripWith } from "../../packages/render/src/nebula.ts";
 // `seedwall-nebula` and `seedwall-rng` are aliased at deploy time to the Seedwall checkout (deploy.mjs, SEEDWALL_DIR).
 import { nebula } from "seedwall-nebula";
 import { createRng } from "seedwall-rng";
@@ -102,6 +110,20 @@ if (typeof prepareFn === "function") {
   try { prepareFn({ module: wasmModule }); prepState = "ok"; } catch (e) { prepState = `error: ${String(e).slice(0, 80)}`; }
 }
 
+// The nebula build, loaded and warmed at global scope too (round 24): instantiated from its Module
+// and one strip of the violet 1080p rendered (Rust scene build, render, encode), so a `child=rust`
+// child's first request in an isolate pays neither the instantiation nor the first-call compile.
+// Logged as `nprep` and reported by /warm.
+let nebulaPrep = "absent";
+let nebulaReady = false;
+try {
+  prepareNebula({ module: nebulaModule, preset: "violet", width: 1920, height: 1080, quality: "turbo", encode: "speed" });
+  nebulaPrep = "ok";
+  nebulaReady = true;
+} catch (e) {
+  nebulaPrep = `error: ${String(e).slice(0, 80)}`;
+}
+
 // Per-isolate state. Random values are not allowed in global scope, so the id is made lazily.
 let iso: string | undefined;
 let seq = 0;
@@ -134,6 +156,9 @@ function unhex(s: string | null): Uint8Array | undefined {
   return Uint8Array.from({ length: 40 }, (_, i) => parseInt(s.slice(2 * i, 2 * i + 2), 16));
 }
 
+/** What `child=` may be: the JS scene build, the Rust scene build (nebula build), a cached strip, nothing. */
+const CHILD_KINDS = ["render", "rust", "cached", "noop"];
+
 /** The length of a strip's blocks, from its 40-byte header. */
 const bodyLength = (head: Uint8Array) => new DataView(head.buffer, head.byteOffset, 40).getUint32(36, true);
 
@@ -151,15 +176,22 @@ function stripCount(v: string | null): number | undefined {
  * the body; the parent stitches the PNG's head and tail from the headers (WASM, 40 bytes each) and pipes
  * head, each child's body and tail into a FixedLengthStream (native pipes: no JS per chunk, no 6 MB copy
  * or Blob). `?child=` picks what the children do, to place the parent's cost on Cloudflare: `render` (the
- * real request), `cached` (a strip rendered once per isolate: transfer and stitch only), `noop` (empty
+ * JS scene build, then renderPngStrip), `rust` (renderNebulaStrip: the nebula build, the real request
+ * from round 24), `cached` (a strip rendered once per isolate: transfer and stitch only), `noop` (empty
  * strips' worth of nothing: the fan-out alone, answered as text).
+ *
+ * Lengths: each child checks its body against its own header's length before it answers (it holds the
+ * whole strip; 500 otherwise): that catches an encoder bug, a strip whose header and blocks disagree. A
+ * body damaged in transit (cut short or overlong between child and parent) is caught by the total: the
+ * FixedLengthStream errors the stream and the client gets a cut-off body, never a whole PNG. The parent
+ * also compares each child's Content-Length with its header when one arrives (502). Round 23's per-body JS check in the parent (a TransformStream
+ * counting every chunk) is gone: it cost 60 to 90 ms of parent CPU on Cloudflare.
  */
 async function strips(url: URL, ctx: Loopback, log: Record<string, unknown>): Promise<Response> {
   const n = stripCount(url.searchParams.get("n"));
   const child = url.searchParams.get("child") ?? "render";
-  const checked = url.searchParams.get("check") !== "0";
   if (n === undefined) return new Response(`n must be a whole number from 2 to ${MAX_STRIPS}`, { status: 400 });
-  if (!["render", "cached", "noop"].includes(child)) return new Response("child must be render, cached or noop", { status: 400 });
+  if (!CHILD_KINDS.includes(child)) return new Response(`child must be ${CHILD_KINDS.join(", ")}`, { status: 400 });
   const id = url.searchParams.get("id") ?? "";
   const binding = ctx.exports?.Strip;
   if (!binding) return new Response("ctx.exports is off (compatibility_date before 2025-11-17?)", { status: 500 });
@@ -167,10 +199,11 @@ async function strips(url: URL, ctx: Loopback, log: Record<string, unknown>): Pr
   log.role = "parent";
   log.n = rows.length;
   log.child = child;
-  if (!checked) log.check = false;
-  // Loaded before the fan-out: children that run in this isolate find the WASM ready.
-  const api = await loadPigment({ module: wasmModule });
-  wasmReady = true;
+  // Loaded before the fan-out: children that run in this isolate find the WASM ready. `rust` uses the
+  // nebula build (prepared at global scope) for the stitch too, so its isolates need only that build.
+  const api: PigmentApi = child === "rust" ? await loadNebula({ module: nebulaModule }) : await loadPigment({ module: wasmModule });
+  if (child === "rust") nebulaReady = true;
+  else wasmReady = true;
   // The host is not looked up: a service binding delivers the request to the entrypoint.
   const settled = await Promise.allSettled(rows.map(([y0, y1], k) =>
     binding.fetch(new Request(`https://strip.invalid/strip?id=${encodeURIComponent(id)}.c${k}&pid=${encodeURIComponent(id)}&k=${k}&y0=${y0}&y1=${y1}&child=${child}`))));
@@ -188,7 +221,7 @@ async function strips(url: URL, ctx: Loopback, log: Record<string, unknown>): Pr
     // such errors can cancel out in the total): refused before the 200.
     const len = bodyLength(head);
     // (Through a service binding the child's Content-Length did not arrive in local workerd; the
-    // per-body check below covers that case.)
+    // child's own check of its body against its header covers that case.)
     const cl = r.headers.get("content-length");
     if (cl !== null && Number(cl) !== len) {
       failed.push({ k, status: r.status, error: `body length ${cl}, header says ${len}` });
@@ -220,37 +253,15 @@ async function strips(url: URL, ctx: Loopback, log: Record<string, unknown>): Pr
     let w = writable.getWriter();
     await w.write(head);
     w.releaseLock();
-    // Each body through a length check of its own header's length, so a body of the wrong length
-    // ends the response with an error instead of a whole PNG with a bad IDAT. (A FixedLengthStream
-    // per body would check natively, but workerd does not pipe one TransformStream into another;
-    // this check is JS per chunk, and the parent logs the chunk count.)
-    // `check=0` (measurement only: what the check costs on Cloudflare) pipes the bodies unchecked;
-    // the total is still checked by the FixedLengthStream.
-    let chunks = 0;
-    for (const [k, b] of bodies.entries()) {
-      if (!checked) { await b.pipeTo(writable, { preventClose: true }); continue; }
-      const want = bodyLength(heads[k]!);
-      let got = 0;
-      const check = new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, c) {
-          chunks++;
-          got += chunk.byteLength;
-          if (got > want) c.error(new Error(`strip ${k}: body longer than its header's ${want} bytes`));
-          else c.enqueue(chunk);
-        },
-        flush(c) {
-          if (got !== want) c.error(new Error(`strip ${k}: body length ${got}, header says ${want}`));
-        },
-      });
-      await b.pipeThrough(check).pipeTo(writable, { preventClose: true });
-    }
-    console.log(JSON.stringify({ role: "parent", chunks }));
+    // Native pipes, body after body: no JS per chunk. Each child checked its body against its header
+    // before answering; the FixedLengthStream checks the total.
+    for (const b of bodies) await b.pipeTo(writable, { preventClose: true });
     w = writable.getWriter();
     await w.write(tail);
     await w.close();
   })().catch((e) => {
-    // A child's body that is not the length its header says ends the stream with an error, after
-    // the 200 went out: logged as `streamError`, which run.mjs counts (`streamErrors`).
+    // A total that is not the PNG's length (a child body cut short in transit) ends the stream with
+    // an error, after the 200 went out: logged as `streamError`, which run.mjs counts (`streamErrors`).
     console.log(JSON.stringify({ role: "parent", streamError: String(e).slice(0, 160) }));
     writable.abort(e).catch(() => {});
     for (const b of bodies) b.cancel().catch(() => {});
@@ -262,7 +273,11 @@ async function strips(url: URL, ctx: Loopback, log: Record<string, unknown>): Pr
 /** Strips rendered once per isolate, for `child=cached`, by rows. */
 const cachedStrips = new Map<string, Uint8Array>();
 
-/** A child: builds the scene (JS, as a fresh request does) and renders rows y0..y1 as a strip. */
+/**
+ * A child: renders rows y0..y1 of the scene as a strip, with the scene built in JS (`render`, as a fresh
+ * request does) or in Rust (`rust`: renderNebulaStrip, one call into the nebula build). It checks its
+ * body against its header's length before it answers (500 otherwise), so the parent need not.
+ */
 export class Strip extends WorkerEntrypoint {
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
@@ -270,16 +285,33 @@ export class Strip extends WorkerEntrypoint {
     seq++;
     const q = url.searchParams;
     const y0 = Number(q.get("y0")), y1 = Number(q.get("y1")), child = q.get("child") ?? "render";
-    console.log(JSON.stringify({ iso, seq, first: seq === 1, build: build_id, role: "child", pid: q.get("pid"), k: Number(q.get("k")), y0, y1, child, inst: !wasmReady }));
+    const rust = child === "rust";
+    console.log(JSON.stringify({ iso, seq, first: seq === 1, build: build_id, role: "child", pid: q.get("pid"), k: Number(q.get("k")), y0, y1, child, inst: rust ? !nebulaReady : !wasmReady, nprep: nebulaPrep }));
     if (!Number.isInteger(y0) || !Number.isInteger(y1) || !(y0 >= 0 && y0 < y1 && y1 <= H)) return new Response("bad rows", { status: 400 });
+    if (!CHILD_KINDS.includes(child)) return new Response("bad child", { status: 400 });
     if (child === "noop") return new Response(null, { status: 200 });
-    const api = await loadPigment({ module: wasmModule });
-    wasmReady = true;
-    const key = `${y0}-${y1}`;
-    let strip = child === "cached" ? cachedStrips.get(key) : undefined;
-    if (!strip) {
-      strip = api.renderPngStrip(build(), "turbo", [], "speed", false, y0, y1);
-      if (child === "cached") { cachedStrips.set(key, strip); console.log(JSON.stringify({ built: true })); }
+    let strip: Uint8Array | undefined;
+    if (rust) {
+      const api = await loadNebula({ module: nebulaModule });
+      nebulaReady = true;
+      strip = await renderNebulaStripWith(api, { preset: "violet", width: W, height: H, quality: "turbo", encode: "speed", rows: [y0, y1] });
+    } else {
+      const api = await loadPigment({ module: wasmModule });
+      wasmReady = true;
+      const key = `${y0}-${y1}`;
+      strip = child === "cached" ? cachedStrips.get(key) : undefined;
+      if (!strip) {
+        strip = api.renderPngStrip(build(), "turbo", [], "speed", false, y0, y1);
+        if (child === "cached") { cachedStrips.set(key, strip); console.log(JSON.stringify({ built: true })); }
+      }
+    }
+    // The child holds the whole strip: its body must be the length its header says, or the parent's
+    // PNG would be corrupt. This catches encoder bugs (header and blocks disagree), checked once here
+    // (two numbers) instead of per chunk in the parent; damage in transit is caught by the parent's
+    // total length check (FixedLengthStream).
+    if (strip.length < 40 || bodyLength(strip.subarray(0, 40)) !== strip.length - 40) {
+      console.log(JSON.stringify({ role: "child", error: `strip ${strip.length} bytes, header says ${strip.length >= 40 ? bodyLength(strip.subarray(0, 40)) + 40 : "none"}` }));
+      return new Response("strip body length differs from its header", { status: 500 });
     }
     return new Response(strip.subarray(40), {
       headers: { "content-type": "application/octet-stream", [STRIP_HEADER_NAME]: hex(strip.subarray(0, 40)) },
@@ -294,7 +326,7 @@ export default {
     seq++;
     // Logged before any work, so a request the platform stops (exceededCpu) still tells the tail
     // which isolate it ran in and whether it was the isolate's first. run.mjs merges the lines.
-    console.log(JSON.stringify({ iso, seq, first: seq === 1, prep: prepState, build: build_id }));
+    console.log(JSON.stringify({ iso, seq, first: seq === 1, prep: prepState, nprep: nebulaPrep, build: build_id }));
     const log: Record<string, unknown> = {};
     const done = (body: BodyInit, headers?: HeadersInit, status = 200) => {
       if (Object.keys(log).length) console.log(JSON.stringify(log));
@@ -303,12 +335,12 @@ export default {
       return new Response(body, { status, headers: h });
     };
     if (url.pathname === "/noop") return done("ok");
-    if (url.pathname === "/warm") return done(JSON.stringify({ iso, seq, first: seq === 1, prep: prepState, wasmReady, build: build_id }), { "content-type": "application/json" });
+    if (url.pathname === "/warm") return done(JSON.stringify({ iso, seq, first: seq === 1, prep: prepState, nprep: nebulaPrep, wasmReady, nebulaReady, build: build_id }), { "content-type": "application/json" });
     // The JS engine's Math against the nebula port's (track X1, packages/render/src/nebula-probe.ts).
     if (url.pathname === "/mathprobe") return done(JSON.stringify(internal.nebulaMathProbe()), { "content-type": "application/json" });
     if (url.pathname === "/calib") return done(await calib(url.searchParams.get("kind") ?? "js"));
     if (url.pathname === "/strips") {
-      console.log(JSON.stringify({ inst: !wasmReady }));
+      console.log(JSON.stringify({ inst: url.searchParams.get("child") === "rust" ? !nebulaReady : !wasmReady }));
       try {
         const r = await strips(url, ctx, log);
         if (Object.keys(log).length) console.log(JSON.stringify(log));

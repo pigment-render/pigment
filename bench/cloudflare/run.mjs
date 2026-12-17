@@ -5,6 +5,7 @@
 //                                 [--sequential] [--label NAME] [--compare LABEL]
 //   node bench/cloudflare/run.mjs --diff LABEL_A LABEL_B     (no requests: diff two saved runs)
 //   node bench/cloudflare/run.mjs --only "strips n=6,strips n=8"   (the strips endpoints: parent and child cpu)
+//   node bench/cloudflare/run.mjs --only "strips n=6 rust,strips n=8 rust,strips n=10 rust,strips n=12 rust"
 //
 // 1. --deploy: deploy.mjs first (builds the WASM, deploys, saves the URL).
 // 2. Starts `wrangler tail pigment-cpu-test --format json`.
@@ -77,7 +78,12 @@ const ALL = [
   { name: "strips n=8", path: "/strips?n=8", k: 1, strips: 8 },
   { name: "strips n=6 cached", path: "/strips?n=6&child=cached", k: 1, strips: 6 },
   { name: "strips n=6 fanout", path: "/strips?n=6&child=noop", k: 1, strips: 6 },
-  { name: "strips n=6 cached nocheck", path: "/strips?n=6&child=cached&check=0", k: 1, strips: 6 },
+  // Round 24 Y2: the children call renderNebulaStrip (the nebula build, prepared at global scope:
+  // the scene built in Rust, no JS scene building). The parent no longer checks each body in JS.
+  { name: "strips n=6 rust", path: "/strips?n=6&child=rust", k: 1, strips: 6 },
+  { name: "strips n=8 rust", path: "/strips?n=8&child=rust", k: 1, strips: 8 },
+  { name: "strips n=10 rust", path: "/strips?n=10&child=rust", k: 1, strips: 10 },
+  { name: "strips n=12 rust", path: "/strips?n=12&child=rust", k: 1, strips: 12 },
 ];
 const ENDPOINTS = ONLY ? ALL.filter((e) => ONLY.includes(e.name)) : ALL;
 
