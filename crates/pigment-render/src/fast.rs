@@ -3087,11 +3087,11 @@ impl GridRows {
 
     /// The column ranges of row `j` to make: none, the segments, or the whole row.
     fn ranges(&self, j: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let (whole, segs): (Option<(usize, usize)>, &[(usize, usize)]) = match self.rows[j] {
-            RowWant::Skip => (None, &[]),
-            RowWant::Cols => (None, &self.segs),
-            RowWant::Full => (Some((0, self.gw)), &[]),
+        let segs: &[(usize, usize)] = match self.rows[j] {
+            RowWant::Cols => &self.segs,
+            _ => &[],
         };
+        let whole = (self.rows[j] == RowWant::Full).then_some((0, self.gw));
         whole.into_iter().chain(segs.iter().copied())
     }
 }
