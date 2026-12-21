@@ -42,6 +42,12 @@ export interface PigmentApi {
    * The image (or strip), or with `scene` true the scene (asked for, or because it has text for the host).
    */
   nebula(params: Uint8Array, preset: Uint8Array, frame: readonly number[], out: 0 | 1 | 2 | 3, quality: QualityArg, encode: "small" | "speed", alpha: boolean, rows?: readonly [number, number]): { scene: boolean; bytes: Uint8Array };
+  /**
+   * Reads SVG text with pigment-svg and renders it (stage 2; the svg build only; packages/render/src/svg.ts wraps it).
+   * `out` 0 the command buffer, 1 PNG, 2 RGBA, 3 the PNG strip of `rows` [y0, y1). Returns the canvas size, the
+   * features pigment-svg skipped (`warnings`) and the payload. Malformed SVG throws.
+   */
+  svg(text: string | Uint8Array, out: 0 | 1 | 2 | 3, quality: QualityArg, encode: "small" | "speed", alpha: boolean, rows?: readonly [number, number]): { width: number; height: number; warnings: string[]; bytes: Uint8Array };
 }
 
 /** Renews (in place) an instance the glue marks `broken` (a call that trapped or was stopped mid-way) before the next call. */

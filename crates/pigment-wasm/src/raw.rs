@@ -3,8 +3,8 @@
 //!
 //! Protocol, per call:
 //! 1. The glue allocates each input with [`pg_alloc`] and writes its bytes there.
-//! 2. It calls an entry point ([`pg_render`], [`pg_render_png`], [`pg_encode_png`], [`pg_nebula`]),
-//!    passing each input as `(ptr, len)`. The entry point returns 0 on success and 1 on error
+//! 2. It calls an entry point ([`pg_render`], [`pg_render_png`], [`pg_encode_png`], [`pg_nebula`],
+//!    `pg_svg`), passing each input as `(ptr, len)`. The entry point returns 0 on success and 1 on error
 //!    ([`pg_nebula`] also 2: see there).
 //! 3. It copies the output out of `pg_out_ptr()..+pg_out_len()`: the result bytes, or the error
 //!    message as UTF-8. Then it calls [`pg_out_free`] and [`pg_free`] for each input.
@@ -306,6 +306,37 @@ pub unsafe extern "C" fn pg_nebula(
     }
 }
 
+/// [`crate::svg_flat`] over glue-owned inputs (stage 2; feature `svg`): the SVG text in, the
+/// size, warnings and payload of mode `mode` out (0 commands, 1 PNG, 2 RGBA, 3 the PNG strip of
+/// rows `y0..y1`; the other modes ignore the rows). Returns 0 or 1 (error message).
+///
+/// # Safety
+/// `(svg, svg_len)` as for [`bytes`].
+#[cfg(feature = "svg")]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pg_svg(
+    svg: *const u8,
+    svg_len: usize,
+    mode: u32,
+    quality: u32,
+    encode: u32,
+    alpha: u32,
+    y0: u32,
+    y1: u32,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    let svg = unsafe { bytes(svg, svg_len) };
+    finish(crate::svg_flat(
+        svg,
+        mode,
+        quality,
+        encode,
+        alpha != 0,
+        (y0, y1),
+    ))
+}
+
 #[cfg(feature = "profile")]
 mod profile {
     use pigment_render::profile;
@@ -433,6 +464,24 @@ mod tests {
             // SAFETY: as above.
             unsafe { pg_free(q, n) };
         }
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn svg_goes_through_linear_memory() {
+        let doc = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="6"><rect width="8" height="6" fill="red"/></svg>"#;
+        let (p, n) = input(doc);
+        // SAFETY: as above.
+        let status = unsafe { pg_svg(p, n, 1, 2, 1, 0, 0, 0) };
+        assert_eq!(status, 0);
+        let out = take_out();
+        assert_eq!(out, crate::svg_flat(doc, 1, 2, 1, false, (0, 0)).unwrap());
+        assert_eq!(&out[13..16], b"PNG");
+        // SAFETY: as above.
+        assert_eq!(unsafe { pg_svg(p, n, 9, 2, 1, 0, 0, 0) }, 1);
+        assert!(String::from_utf8(take_out()).unwrap().contains("mode"));
+        // SAFETY: as above.
+        unsafe { pg_free(p, n) };
     }
 
     #[test]

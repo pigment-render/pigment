@@ -6,6 +6,7 @@ packages/render/wasm/web/
 packages/render/wasm/node/
 packages/render/wasm/profile/
 packages/render/wasm/nebula/
+packages/render/wasm/svg/
 packages/render/dist/
 bench/cloudflare/.local.json
 bench/cloudflare/.wrangler/
