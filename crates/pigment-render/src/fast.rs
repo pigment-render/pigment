@@ -1259,7 +1259,9 @@ fn pass_kernels(sigma: f32, s: usize, turbo: bool) -> Vec<Vec<f32>> {
     let variances: Vec<f32> = if sigma >= blur::BOX_THRESHOLD {
         blur::box_radii(sigma)
             .iter()
-            .map(|&r| (r * (r + 1)) as f32 / 3.0 / s2)
+            // In f64: exact (so the same f32) for any radius a real blur has, and no overflow
+            // for a huge one (a deviation of 1e33 makes radii near `usize::MAX`).
+            .map(|&r| (r as f64 * (r as f64 + 1.0)) as f32 / 3.0 / s2)
             .collect()
     } else {
         vec![sigma * sigma / 5.0 / s2; 5]
