@@ -31,7 +31,10 @@ From JS every rejection is a `PigmentSvgError` with a `code`: "invalid", "unsupp
 `renderSvgStrip` (and `render_rows` under it) renders only the rows a strip asks for, in every
 quality: the canvas is the strip's rows plus 16 guard rows each side, and every layer, noise
 region and grain pass is cut to the rows its parent needs plus the effect's reach (`3 sigma` of
-its blur) and the guard. Fast's coarse-grid blur layers are still made whole.
+its blur) and the guard. A layer blurred on Fast's and Turbo's coarse grid is blurred on every
+cell, but its children are drawn only into the cell rows within the blur's reach and two cells
+more (`fast::strip_cells`), and the full-resolution layer and its exact edge strips only on the
+strip's rows.
 
 A strip draws only the geometry that reaches its rows: a fill's or a hairline's contours whose
 points lie wholly off its rows are not built (`draw::path_near`), a wider stroke's contours whose
@@ -49,7 +52,38 @@ other in the whole frame. Measured on all 37 Seedwall generators at 1920x1080 in
 on 101 pixels and padmanabha within 5 on 17 at 1080p and within 8 on 8 at 1200x630 (dash ends,
 sub-pixel strokes). `tests/strips.rs`
 holds every quality to 12 levels on at most 1% of the bytes (the Seedwall nebula's oled-quote reaches 9 at 4K in Turbo). Whole renders do not change (the byte
-pins hold).
+pins hold). With the grid layers cut to a strip's rows (milestone 3), every generator is still
+within that tolerance at 1200x630 in 16 strips; the most moved are cutting-mat in Turbo (6 levels
+on 1,269 pixels) and sudarshan (2 levels on 284).
+
+## Blurs
+
+Exact blurs (and Fast's and Turbo's where the grid does not apply) run resvg's passes with the
+same bits, but several rows at once: the box blur's row pass runs eight rows interleaved, and the
+IIR blur's (sigma under 2) row pass runs as a column pass on the plane turned on its side, each
+row's steps in the same order as alone. The nebula's share-card strip, two small IIR blurs, falls
+from about 50 to 20 ms in WASM.
+
+Turbo blurs linearRGB groups of more than one colour on the coarse grid too, where Fast blurs
+them at full resolution (resvg rounds each of its passes to 8 bits in linearRGB, which a float
+grid blur does not copy). Against resvg, every generator keeps its bar at 1080p; at 1200x630
+cutting-mat loses its no-text bar (its near-black mat moves a level or two over 14% of its
+pixels; it has text, and does not meet the bar with it), and aurora, which did not meet it,
+moves further from it. The costliest of 16 Turbo strips at 1200x630, native:
+
+| Generator | Before | After |
+|---|---|---|
+| nebula | 51.9 ms | 13.9 ms |
+| jyotirlinga | 40.0 ms | 13.6 ms |
+| cutting-mat | 34.0 ms | 6.4 ms |
+| mesh-gradient | 31.0 ms | 5.5 ms |
+| aurora | 22.4 ms | 11.3 ms |
+| frutiger-aero | 21.2 ms | 6.4 ms |
+| spirograph | 10.0 ms | 4.5 ms |
+
+They are still over the 2.6 ms a strip has locally. What now dominates their strips is grain and
+noise (`feTurbulence`, about 4 ms a strip at 1200x630 whatever its rows: milestone (d)), and
+jyotirlinga's and aurora's remaining full-resolution blurs.
 
 ## The CPU guard
 
@@ -68,36 +102,35 @@ blur's reach, as the windowed renderer cuts them. Fast's coarse-grid layers coun
 
 The weights are fitted by `bench/seedwall-cost.mjs` on 1,813 measured strips (every generator's
 defaults and two presets at 1920x1080, 1200x630 and 1179x2556, in 1, 4 and 16 strips, Fast and
-Turbo, rendered from commands) and written to `packages/render/src/svg-cost-model.ts`. The fit is
-an expectile regression (non-negative, leaning over the measured times at 0.9): its margin, the
-95th percentile of measured over predicted, is 1.86, against 3.5 for a plain least-squares fit,
-and it overstates a typical strip about 2 times instead of 2.6. Held out by generator (fitted
-without it, with the others' margin), 7.5% of a generator's strips run over the prediction, most
-by under 1.5 times; jyotirlinga's by up to 2.9. The read is fitted apart, on the KB of SVG and of
-commands (margin 1.83). The script also writes each generator's own margin (the 95th percentile of
-its measured over predicted, times 1.25: from 0.46 for terminal to 5.6 for jyotirlinga) to
+Turbo, rendered from commands, each the fastest of 3 runs: `STAT=min`, which load on the machine
+cannot inflate) and written to `packages/render/src/svg-cost-model.ts`. The features depend on the
+quality (Turbo blurs on the grid what Fast does not). The fit is an expectile regression
+(non-negative, leaning over the measured times at 0.9): its margin, the 95th percentile of
+measured over predicted, is 2.12 in Turbo and 1.71 in Fast. Held out by generator (fitted without
+it, with the others' margin), 10% of a generator's strips run over the prediction; most by under
+1.5 times, Turbo's grid blurs (jyotirlinga, nebula, frutiger-aero) by up to 3. The read is fitted
+apart, on the KB of SVG and of commands (margin 1.98). The script also writes each generator's own
+margin (the 95th percentile of its measured over predicted, times 1.25) to
 `bench/out/seedwall-margins.json`, for a host that serves known generators to pass as `margin`.
 `bench/seedwall-guard.mjs` lists what the guard admits per generator (`--per-generator` with those
 margins); `--measure` renders the planned strips and reads the SVG and prints their time: every
-admitted plan measured under its budget (the costliest strip 6.0 ms of 7).
+admitted plan measured under its budget (the costliest strip 6.8 ms of 7).
 
 What it admits (Workers Free: 10 ms with 0.7 headroom, so 7 ms of Cloudflare CPU per strip, at
 2.7 times local):
 
-| Margin | Strips allowed | 1200x630 | 1920x1080 |
-|---|---|---|---|
-| the model's (1.86) | 16 | 11 of 37 | 10 of 37 |
-| the model's | 34 (all 32-row bands of 1080p) | 11 of 37 | 11 of 37 |
-| each generator's own | 16 | 14 of 37 | 11 of 37 |
-| each generator's own | 34 | 14 of 37 | 14 of 37 |
+| Margin | Strips allowed | Turbo 1200x630 | Turbo 1080p | Fast 1200x630 | Fast 1080p |
+|---|---|---|---|---|---|
+| the model's | 16 | 11 of 37 | 8 of 37 | 12 of 37 | 11 of 37 |
+| the model's | 34 (all 32-row bands of 1080p) | 11 of 37 | 11 of 37 | 13 of 37 | 12 of 37 |
+| each generator's own | 16 | 14 of 37 | 12 of 37 | 14 of 37 | 12 of 37 |
+| each generator's own | 34 | 14 of 37 | 13 of 37 | 15 of 37 | 13 of 37 |
 
-Measured, more fit than the guard admits: the costliest of 16 strips at 1200x630, rendered from
-commands in WASM, is under the budget (2.6 ms local) for flow-field, seed-head, dhruva and
-sudarshan too (1.1 to 2.1 ms), but the margin puts their predictions at 8 to 10 ms. The rest
-are over the budget even in the most strips, for work that does not divide: the reach of their
-blurs (a blur of 64 px reaches 200 rows each way, and mesh-gradient's 238 px the whole canvas),
-Fast's coarse-grid layers made whole, and stroking long paths. Milestone 3 (blur speed) is what
-moves these.
+The rest are over the budget even in the most strips. Measured from commands in WASM, flow-field,
+seed-head, dhruva and sudarshan fit (1.1 to 2.1 ms local at 1200x630 in 16 strips) but the margin
+puts them at 8 to 13 ms. For the others the work that does not divide is grain and noise
+(`feTurbulence`, about 4 ms a strip whatever its rows), the reach of the largest blurs, and stroking
+long paths.
 
 ## What it reads
 
