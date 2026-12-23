@@ -566,6 +566,8 @@ pub(crate) fn stroke(
         res_scale,
         canvas.width(),
         canvas.height(),
+        // A strip render's canvas: contours off its rows are not stroked.
+        canvas.height() <= TILE && crate::raster::Uncut::get(canvas.height()).is_some(),
     ) else {
         return;
     };

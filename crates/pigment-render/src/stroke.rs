@@ -1036,7 +1036,42 @@ pub(crate) struct Reach {
 }
 
 pub(crate) fn reach(path: Verbs, style: &Style, ts: &geom::Transform, w: u32, h: u32) -> Reach {
+    let mut all = true;
+    let mut top = f64::INFINITY;
+    let judged = contours(path, style, ts, w, h, |_, miss, y0| {
+        all &= miss;
+        top = top.min(y0);
+    });
+    if judged {
+        Reach { outside: all, top }
+    } else {
+        Reach {
+            outside: false,
+            top: f64::NEG_INFINITY,
+        }
+    }
+}
+
+/// Each contour of `path` as [`reach`] judges it: `each(contour, misses, top)` with the
+/// contour's verbs and points (from its move), whether its outline misses the pixmap, and the
+/// lowest device row it can reach. False when the path is not judged (see [`reach`]).
+fn contours(
+    path: Verbs,
+    style: &Style,
+    ts: &geom::Transform,
+    w: u32,
+    h: u32,
+    mut each: impl FnMut(Verbs, bool, f64),
+) -> bool {
     let r = f64::from(style.width) * 0.5;
+    // Where the bound holds (a NaN fails too). A NaN limit would slip past `max` below.
+    let ok = |v: f32| f64::from(v).abs() <= OUTSIDE_MAX;
+    if !(path.points.iter().all(|p| ok(p.x) && ok(p.y))
+        && r <= OUTSIDE_RADIUS
+        && style.miter_limit.is_finite())
+    {
+        return false;
+    }
     let join = r * f64::from(style.miter_limit).max(1.5);
     let m = [ts.sx, ts.ky, ts.kx, ts.sy, ts.tx, ts.ty].map(f64::from);
     let (w, h) = (f64::from(w), f64::from(h));
@@ -1058,9 +1093,6 @@ pub(crate) fn reach(path: Verbs, style: &Style, ts: &geom::Transform, w: u32, h:
             y0 - my,
         )
     };
-    let mut all = true;
-    let mut top = f64::INFINITY;
-    let mut contour: Option<[f64; 4]> = None;
     let grow = |pts: &[Point], reach: f64, contour: &mut Option<[f64; 4]>| {
         let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
         for p in pts {
@@ -1083,17 +1115,27 @@ pub(crate) fn reach(path: Verbs, style: &Style, ts: &geom::Transform, w: u32, h:
             c[3].max(b[3]),
         ];
     };
+    let mut contour: Option<[f64; 4]> = None;
+    // The current contour's first verb and point.
+    let (mut v0, mut i0) = (0, 0);
+    let mut emit = |contour: &mut Option<[f64; 4]>, v1: usize, i1: usize, v0: usize, i0: usize| {
+        if let Some(b) = contour.take() {
+            let (miss, y0) = misses(b);
+            let part = Verbs {
+                verbs: &path.verbs[v0..v1],
+                points: &path.points[i0..i1],
+            };
+            each(part, miss, y0);
+        }
+    };
     let (mut start, mut last) = (Point::zero(), Point::zero());
     let mut i = 0;
-    for &v in path.verbs {
+    for (k, &v) in path.verbs.iter().enumerate() {
         let p = path.points;
         match v {
             Verb::Move => {
-                if let Some(b) = contour.take() {
-                    let (miss, y0) = misses(b);
-                    all &= miss;
-                    top = top.min(y0);
-                }
+                emit(&mut contour, k, i, v0, i0);
+                (v0, i0) = (k, i);
                 start = p[i];
                 last = start;
                 grow(&[start], join, &mut contour);
@@ -1120,31 +1162,51 @@ pub(crate) fn reach(path: Verbs, style: &Style, ts: &geom::Transform, w: u32, h:
             }
         }
     }
-    if let Some(b) = contour {
-        let (miss, y0) = misses(b);
+    emit(&mut contour, path.verbs.len(), i, v0, i0);
+    true
+}
+
+/// The contours of `path` (stroked with `style` under `ts`) whose outline can reach a `w` x `h`
+/// pixmap, into `verbs` and `points`, for a strip render: each contour is stroked on its own
+/// (the stroker starts afresh at each move), and one that misses the pixmap adds no edge on its
+/// rows, so the strip's rows are drawn from the rest. With it, the path's [`Reach`] (one pass
+/// for both). `cut` is false when every contour stays; then `verbs` and `points` are left as they
+/// were. `None` when the path is not judged.
+fn cut_contours(
+    path: Verbs,
+    style: &Style,
+    ts: &geom::Transform,
+    w: u32,
+    h: u32,
+    verbs: &mut Vec<Verb>,
+    points: &mut Vec<Point>,
+) -> Option<(bool, Reach)> {
+    let (mut all, mut top) = (true, f64::INFINITY);
+    let (mut kept, mut cut) = ((Vec::new(), Vec::new()), false);
+    let judged = contours(path, style, ts, w, h, |c, miss, y0| {
         all &= miss;
         top = top.min(y0);
-    }
-    // Where the bound holds (a NaN fails too).
-    let ok = |v: f32| f64::from(v).abs() <= OUTSIDE_MAX;
-    // A NaN limit would slip past `max` above.
-    if path.points.iter().all(|p| ok(p.x) && ok(p.y))
-        && r <= OUTSIDE_RADIUS
-        && style.miter_limit.is_finite()
-    {
-        Reach { outside: all, top }
-    } else {
-        Reach {
-            outside: false,
-            top: f64::NEG_INFINITY,
+        if miss {
+            cut = true;
+        } else {
+            kept.0.extend_from_slice(c.verbs);
+            kept.1.extend_from_slice(c.points);
         }
+    });
+    if !judged {
+        return None;
     }
+    if cut {
+        (*verbs, *points) = kept;
+    }
+    Some((cut, Reach { outside: all, top }))
 }
 
 /// The outline tiny-skia's `stroke_path` fills for `path` stroked with `style` and `dash` at
 /// `res_scale` (`Path::dash`, then `Path::stroke`), or `None` when it fills nothing or the fill
 /// could not change a pixel of a `w` x `h` pixmap under `ts` (see [`Reach`] and
 /// [`Stroker::check`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn outline(
     path: &geom::Path,
     dash: Option<&crate::dash::Dash>,
@@ -1153,20 +1215,33 @@ pub(crate) fn outline(
     res_scale: f32,
     w: u32,
     h: u32,
+    strip: bool,
 ) -> Option<geom::Path> {
     // Fresh, as tiny-skia's `Path::stroke` makes its stroker.
     let (mut stroker, verbs) = (Stroker::default(), &mut Vec::new());
     verbs_of(path, verbs);
-    let reach = reach(
-        Verbs {
-            verbs,
-            points: path.points(),
-        },
-        style,
-        &ts,
-        w,
-        h,
-    );
+    let whole = Verbs {
+        verbs,
+        points: path.points(),
+    };
+    // A strip's rows: only the contours that reach them are stroked (`cut_contours`); for a
+    // dashed path, the dashes' contours.
+    #[cfg(test)]
+    let strip = strip && tests::CULL.get();
+    let (cut_verbs, cut_points) = (&mut Vec::new(), &mut Vec::new());
+    let (reach, cut) = match strip && dash.is_none() {
+        true => cut_contours(whole, style, &ts, w, h, cut_verbs, cut_points).map_or(
+            (
+                Reach {
+                    outside: false,
+                    top: f64::NEG_INFINITY,
+                },
+                false,
+            ),
+            |(cut, r)| (r, cut),
+        ),
+        false => (reach(whole, style, &ts, w, h), false),
+    };
     #[cfg(test)]
     let reach = if tests::CULL.get() {
         reach
@@ -1181,18 +1256,31 @@ pub(crate) fn outline(
         tests::CULLED.with(|c| c.set([c.get()[0] + 1, c.get()[1]]));
         return None;
     }
-    let path = Verbs {
-        verbs,
-        points: path.points(),
-    };
     let dashed;
     let path = match dash {
         Some(d) => {
-            dashed = crate::dash::dash(path, d, res_scale)?;
-            Verbs::from(&dashed)
+            dashed = crate::dash::dash(whole, d, res_scale)?;
+            let path = Verbs::from(&dashed);
+            match strip
+                && cut_contours(path, style, &ts, w, h, cut_verbs, cut_points)
+                    .is_some_and(|(cut, _)| cut)
+            {
+                true => Verbs {
+                    verbs: cut_verbs,
+                    points: cut_points,
+                },
+                false => path,
+            }
         }
-        None => path,
+        None if cut => Verbs {
+            verbs: cut_verbs,
+            points: cut_points,
+        },
+        None => whole,
     };
+    if path.verbs.is_empty() {
+        return None;
+    }
     let watch = Some(Watch::new(ts, h, reach.top));
     #[cfg(test)]
     let watch = watch.filter(|_| tests::CULL.get());
