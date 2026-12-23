@@ -26,20 +26,57 @@ byte and by structure, each converted and rendered in Fast, Exact and Turbo and 
 From JS every rejection is a `PigmentSvgError` with a `code`: "invalid", "unsupported" (strict),
 "budget" (`planSvg`, below) or "internal" (a bug; a WASM trap is caught and the instance renewed).
 
+## Strips
+
+`renderSvgStrip` (and `render_rows` under it) renders only the rows a strip asks for, in every
+quality: the canvas is the strip's rows plus 16 guard rows each side, and every layer, noise
+region and grain pass is cut to the rows its parent needs plus the effect's reach (`3 sigma` of
+its blur) and the guard. Fast's coarse-grid blur layers are still made whole, and every strip
+reads and flattens all the geometry.
+
+Geometry crossing a strip's edge is clipped and walked as in the whole frame (the rasterizer and
+the hairline stroker take the whole frame's box, `raster::Uncut`, and blit only the strip's rows),
+so curves and thin strokes do not change shape at the cut. What remains is `f32` rounding:
+geometry is moved to the strip's rows, so a coordinate can round one way in the strip and the
+other in the whole frame. Measured on all 37 Seedwall generators at 1920x1080 in 16 strips and at
+1200x630 in 8: 35 match the whole render byte for byte or within 1 level, event-horizon within 8
+on 101 pixels and padmanabha within 5 on 17 at 1080p and within 8 on 8 at 1200x630 (dash ends,
+sub-pixel strokes). `tests/strips.rs`
+holds every quality to 12 levels on at most 1% of the bytes (the Seedwall nebula's oled-quote reaches 9 at 4K in Turbo). Whole renders do not change (the byte
+pins hold).
+
 ## The CPU guard
 
-`planSvg(api, svg, { budgetMs = 10 })` predicts a render's CPU time from its commands
-(`pigment_render::cost::features`: counts and bounding-box areas, no rasterising) and picks the
-fewest strips whose costliest one fits the budget on Cloudflare, or rejects with code "budget".
-The model is fitted by `bench/seedwall-cost.mjs` on Seedwall's generators (defaults and two
-presets at 1920x1080, 1200x630 and 1179x2556; 1, 4 and 16 strips) and written to
-`packages/render/src/svg-cost-model.ts`. Two limits, measured:
+`planSvg(api, svg, { budgetMs = 10, maxStrips = 16 })` predicts each strip's CPU time from the
+commands and picks the fewest strips whose costliest one fits the budget on Cloudflare, or rejects
+with code "budget". One WASM call (`svg` mode 5, `pigment_render::cost::strip_features`) reads the
+document once and returns every strip's features for every split up to `maxStrips`: counts that
+every strip repeats (draws, segments, groups), the fill and stroke segments of the draws the strip
+touches, and the areas it makes (canvas, draws, layers, full-resolution and grid blurs, noise,
+grain), each cut to the strip's rows plus the guard rows and, inside a blur or noise layer, the
+blur's reach, as the windowed renderer cuts them. Fast's coarse-grid layers count whole.
 
-- Blur and noise do not follow the features (the same blur features cost 13 ms in nebula and
-  110 ms in spirograph), so the model is fitted without them and a scene with any of them is
-  rejected as not predictable.
-- Strips divide the work only in Fast's and Turbo's coarse frame (a blur of 12 px or more). Any
-  other scene is drawn whole and cut, so each strip costs about what the whole render does.
+The weights are fitted by `bench/seedwall-cost.mjs` (non-negative least squares over 1,813 measured
+strips: every generator's defaults and two presets at 1920x1080, 1200x630 and 1179x2556, in 1, 4
+and 16 strips, Fast and Turbo, blur and noise scenes included) and written to
+`packages/render/src/svg-cost-model.ts` with a margin covering 95% of the measured strips (3.0 in
+both qualities; blur and noise scenes alone have a median ratio of measured to predicted of 1.05).
+`bench/seedwall-guard.mjs` lists what the guard admits per generator; `--measure` renders the
+planned strips and prints their time: every admitted plan measured under its budget.
+
+What it admits (Workers Free: 10 ms with 0.7 headroom, so 7 ms of Cloudflare CPU per strip, at
+2.7 times local):
+
+| Strips allowed | 1200x630 | 1920x1080 |
+|---|---|---|
+| 16 | 9 of 37 | 5 of 37 |
+| 34 (all 32-row bands of 1080p) | 9 of 37 | 9 of 37 |
+
+The rest are over the budget even in the most strips: each strip still pays work that does not
+divide, namely reading the SVG and flattening and stroking every path that touches it, the reach
+of its blurs (a blur of 64 px reaches 200 rows each way, and mesh-gradient's 238 px reaches the
+whole canvas), and Fast's coarse-grid layers, made whole. Milestone 3 (blur speed) and a cheaper
+per-strip setup are what move these.
 
 ## What it reads
 
