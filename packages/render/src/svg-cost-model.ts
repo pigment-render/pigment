@@ -3,13 +3,13 @@
 // local ms of reading the SVG = read.one + read.svg_kb x KB + read.commands_kb x KB of commands + read.draws x draws, x read.margin. Cloudflare ms = local x cfFactor.
 // Fit report:
 //   259 scenes, 105 with blur or noise
-//   turbo: 1813 strips; measured/predicted median 0.97, worst 8.16 -> margin 2.189 (95th percentile)
-//     blur and noise scenes: median 0.95, 95th percentile 2.99, worst 8.16
-//     held out (fit without the generator, its margin): 148 of 1413 strips over the prediction (10.5%); over 1.5x: halftone 1.94, jyotirlinga 4.45, nebula 3.08, frutiger-aero 2.17
-//   fast: 1813 strips; measured/predicted median 0.96, worst 3.18 -> margin 1.766 (95th percentile)
-//     blur and noise scenes: median 0.91, 95th percentile 1.77, worst 2.67
-//     held out (fit without the generator, its margin): 131 of 1413 strips over the prediction (9.3%); over 1.5x: halftone 2.44, code-city 1.52, jyotirlinga 1.71
-//   read: 259 scenes, 26.3 ms the slowest; measured/predicted median 1.16, worst 3.66 -> margin 2.37
+//   turbo: 1813 strips; measured/predicted median 0.96, worst 4.62 -> margin 2.129 (95th percentile)
+//     blur and noise scenes: median 0.90, 95th percentile 2.87, worst 4.62
+//     held out (fit without the generator, its margin): 150 of 1397 strips over the prediction (10.7%); over 1.5x: aurora 2.37, halftone 1.53, jyotirlinga 2.40, nebula 3.48, frutiger-aero 2.36
+//   fast: 1813 strips; measured/predicted median 0.96, worst 2.26 -> margin 1.726 (95th percentile)
+//     blur and noise scenes: median 0.91, 95th percentile 1.74, worst 2.23
+//     held out (fit without the generator, its margin): 141 of 1394 strips over the prediction (10.1%); over 1.5x: halftone 1.83, code-city 1.52
+//   read: 259 scenes, 25.9 ms the slowest; measured/predicted median 1.14, worst 2.86 -> margin 2.305
 export interface CostWeights { weights: Record<string, number>; margin: number }
 export interface ReadWeights { one: number; svg_kb: number; commands_kb: number; draws: number; margin: number }
 export const COST_MODEL: { names: readonly string[]; cfFactor: number; fitted: string; scenes: number; turbo: CostWeights; fast: CostWeights; read: ReadWeights } = {
@@ -35,44 +35,44 @@ export const COST_MODEL: { names: readonly string[]; cfFactor: number; fitted: s
   "scenes": 259,
   "turbo": {
     "weights": {
-      "draws": 0.0008169,
-      "segments": 0.0000225,
-      "groups": 0.04163,
-      "canvas_mp": 0.7694,
-      "drawn_mp": 0.3277,
-      "group_mp": 0.7074,
-      "blur_full_mp": 44.82,
-      "blur_grid_mp": 0.8576,
-      "noise_mp": 33.28,
-      "fill_segments": 0.0001711,
-      "stroke_segments": 0.001105,
-      "hairline_segments": 0.00004196
+      "draws": 0.000712,
+      "segments": 0.00002226,
+      "groups": 0.03919,
+      "canvas_mp": 0.7669,
+      "drawn_mp": 0.2742,
+      "group_mp": 0.7188,
+      "blur_full_mp": 48.23,
+      "blur_grid_mp": 0.8103,
+      "noise_mp": 12.35,
+      "fill_segments": 0.0001609,
+      "stroke_segments": 0.001052,
+      "hairline_segments": 0.00004411
     },
-    "margin": 2.189
+    "margin": 2.129
   },
   "fast": {
     "weights": {
-      "one": 0.002911,
-      "draws": 0.0009756,
-      "segments": 0.00002288,
-      "canvas_mp": 0.7173,
-      "drawn_mp": 0.3205,
-      "group_mp": 0.7391,
-      "blur_full_mp": 43.65,
-      "blur_grid_mp": 0.5176,
-      "noise_mp": 29.81,
-      "grain_mp": 6.105,
-      "fill_segments": 0.0001842,
-      "stroke_segments": 0.001196,
-      "hairline_segments": 0.00004102
+      "one": 0.02384,
+      "draws": 0.0008484,
+      "segments": 0.0000221,
+      "canvas_mp": 0.7242,
+      "drawn_mp": 0.267,
+      "group_mp": 0.7331,
+      "blur_full_mp": 37.94,
+      "blur_grid_mp": 0.4204,
+      "noise_mp": 13.55,
+      "grain_mp": 8.68,
+      "fill_segments": 0.0001735,
+      "stroke_segments": 0.001163,
+      "hairline_segments": 0.00004394
     },
-    "margin": 1.766
+    "margin": 1.726
   },
   "read": {
-    "one": 0.02693,
-    "svg_kb": 0.00325,
-    "commands_kb": 0.003561,
-    "draws": 0.00126,
-    "margin": 2.37
+    "one": 0.0245,
+    "svg_kb": 0.00312,
+    "commands_kb": 0.003581,
+    "draws": 0.001217,
+    "margin": 2.305
   }
 };
