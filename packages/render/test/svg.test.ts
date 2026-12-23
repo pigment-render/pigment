@@ -9,7 +9,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { loadPigment, type PigmentApi } from "../src/load";
 import { stitchStrips } from "../src/strips";
 import { loadSvg, PigmentSvgError, planSvg, renderSvg, renderSvgStrip, renderSvgWith, svgCommands, svgCost } from "../src/svg";
-import { decodePng, fidelity, meetsBar, requireWasm, resvgRgba, showFidelity, svgDoc } from "./helpers";
+import { decodePng, fidelity, meetsBar, requireWasm, resvgRgba, showFidelity, stripDiff, svgDoc } from "./helpers";
 
 const W = 160, H = 90;
 const scene = svgDoc(
@@ -56,10 +56,11 @@ describe("renderSvg", () => {
     expect(Buffer.from(decoded.rgba).equals(Buffer.from(rgba.bytes))).toBe(true);
     const strips = [];
     for (const rows of [[0, 31], [31, 64], [64, 90]] as [number, number][]) strips.push((await renderSvgStrip(scene, { quality: "turbo", encode: "speed", rows })).bytes);
-    // Strips deflate in their own blocks: the stitched PNG has the whole render's pixels.
+    // Strips deflate in their own blocks: the stitched PNG has the whole render's pixels (within a
+    // strip's rounding, `stripDiff`).
     const stitched = decodePng(await stitchStrips(strips));
     expect([stitched.width, stitched.height]).toEqual([W, H]);
-    expect(Buffer.from(stitched.rgba).equals(Buffer.from(rgba.bytes))).toBe(true);
+    expect(stripDiff(stitched.rgba, rgba.bytes)).toBeNull();
     const cmds = svgCommands(api, scene);
     const base = await loadPigment();
     expect(Buffer.from(base.renderPng(cmds.bytes, "turbo", [], "speed", false)).equals(Buffer.from(png.bytes))).toBe(true);
@@ -120,16 +121,21 @@ describe("renderSvg", () => {
     expect(small.strips).toBe(1);
     expect(small.rows).toEqual([[0, H]]);
     expect(small.predictedMs).toBeLessThanOrEqual(7);
-    // Blur and noise are not predictable yet: rejected, with the reason.
-    let err: unknown;
-    try {
-      planSvg(api, scene);
-    } catch (e) {
-      err = e;
-    }
-    expect(err).toBeInstanceOf(PigmentSvgError);
-    expect((err as PigmentSvgError).code).toBe("budget");
-    expect((err as PigmentSvgError).message).toMatch(/not predictable.*blur/);
+    // Blur and noise are predicted too, strip by strip (their reach counted in each strip).
+    const blurred = planSvg(api, scene);
+    expect(blurred.strips).toBeGreaterThanOrEqual(1);
+    expect(blurred.predictedMs).toBeLessThanOrEqual(7);
+    // A blur over a share card: more strips than one, each predicted within the budget.
+    const blurCard = svgDoc(
+      1200,
+      630,
+      `<defs><filter id="b"><feGaussianBlur stdDeviation="3"/></filter></defs><rect width="1200" height="630" fill="#123"/><g filter="url(#b)">${Array.from({ length: 24 }, (_, i) => `<circle cx="${50 * i + 25}" cy="${(i * 197) % 630}" r="40" fill="#ff8a3d"/>`).join("")}</g>`,
+    );
+    const split = planSvg(api, blurCard, { maxStrips: 20 });
+    expect(split.strips).toBeGreaterThan(1);
+    expect(split.predictedMs).toBeLessThanOrEqual(7);
+    expect(split.rows[0]![0]).toBe(0);
+    expect(split.rows.at(-1)![1]).toBe(630);
     // A plain 4K frame in one request is over 10 ms; with room it is planned.
     const big = svgDoc(3840, 2160, `<rect width="3840" height="2160" fill="#123"/><circle cx="1900" cy="1000" r="900" fill="#ff8a3d"/>`);
     expect(() => planSvg(api, big, { maxStrips: 1 })).toThrow(/svg budget: predicted/);

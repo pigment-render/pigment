@@ -45,12 +45,14 @@ export interface PigmentApi {
   /**
    * Reads SVG text with pigment-svg and renders it (stage 2; the svg build only; packages/render/src/svg.ts wraps it).
    * `out` 0 the command buffer, 1 PNG, 2 RGBA, 3 the PNG strip of `rows` [y0, y1), 4 the cost features
-   * (`bytes` is then a Float64Array, in `pigment_render::cost::NAMES` order). Returns the canvas size, every
+   * (`bytes` is then a Float64Array, in `pigment_render::cost::NAMES` order), 5 the cost features of every
+   * strip of `splitRows(height, k, align)` for k from 1 to `most`, `rows` being [most, align] (a Float64Array,
+   * one strip's features after another). Returns the canvas size, every
    * feature pigment-svg skipped or approximated (`warnings`) and the ones that lost content (`unsupported`).
    * `strict` throws when there are unsupported features. Errors start with "svg invalid: ", "svg unsupported: "
    * or "svg internal: ".
    */
-  svg(text: string | Uint8Array, out: 0 | 1 | 2 | 3 | 4, quality: QualityArg, encode: "small" | "speed", alpha: boolean, rows?: readonly [number, number], strict?: boolean): { width: number; height: number; warnings: string[]; unsupported: string[]; bytes: Uint8Array | Float64Array };
+  svg(text: string | Uint8Array, out: 0 | 1 | 2 | 3 | 4 | 5, quality: QualityArg, encode: "small" | "speed", alpha: boolean, rows?: readonly [number, number], strict?: boolean): { width: number; height: number; warnings: string[]; unsupported: string[]; bytes: Uint8Array | Float64Array };
 }
 
 /** Renews (in place) an instance the glue marks `broken` (a call that trapped or was stopped mid-way) before the next call. */

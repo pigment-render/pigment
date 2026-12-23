@@ -1,12 +1,14 @@
 // Fits the CPU guard's cost model (packages/render/src/svg-cost-model.ts) on Seedwall's
 // generators: every generator's defaults and first two presets at 1920x1080 and 1200x630, and its
 // defaults at 1179x2556, rendered through the svg build in 1, 4 and 16 strips (Fast and Turbo).
-// For each render it records the cost features (`pigment_render::cost`) and the time of the
-// first, middle and last strip (all of them, up to three), then fits
-//   mean strip ms = fixed . features + (divided . pixel features) / strips
-// with non-negative least squares, and from the worst strips the unevenness and a margin so the
-// prediction covers every measured strip. The model's own fit is printed (median and worst ratio
-// of measured to predicted), on all scenes and on held-out generators.
+// For each render it times the first, middle and last strip (all of them, up to three) and takes
+// each one's own cost features (`pigment_render::cost::strip_features`: its rows, the guard rows,
+// and the reach of the blurs and noise it makes), then fits
+//   strip ms = weights . strip features
+// with non-negative least squares, on every scene (blur and noise included), and a margin so the
+// prediction covers 95% of the measured strips. The model's own fit is printed (median and worst
+// ratio of measured to predicted), on all scenes, on the blur and noise scenes, and on held-out
+// generators.
 //
 //   node bench/seedwall-cost.mjs            # measures, fits, writes svg-cost-model.ts
 //   node bench/seedwall-cost.mjs --refit    # fits again from bench/out/seedwall-cost.json
@@ -37,6 +39,22 @@ const { splitRows } = await import("../packages/render/dist/strips.js");
 
 const enc = new TextEncoder();
 const featureCount = wasm.svgFlat(enc.encode('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'), 4, "fast", "speed", false).bytes.length;
+const MOST = Math.max(...KS);
+/** The features of the strips measured: `{ "k/i": [...] }` for strip i of k (strip_features). */
+function stripFeatures(bytes, h) {
+  const v = wasm.svgFlat(bytes, 5, "fast", "speed", false, false, MOST, 32).bytes;
+  const out = {};
+  let at = 0;
+  for (let k = 1; k <= MOST; k++) {
+    const n = splitRows(h, k).length;
+    if (KS.includes(k)) for (let i = 0; i < n; i++) out[`${k}/${i}`] = Array.from(v.subarray((at + i) * featureCount, (at + i + 1) * featureCount));
+    at += n;
+  }
+  if (at * featureCount !== v.length) throw new Error("strip features do not match splitRows");
+  return out;
+}
+/** Strip indices measured of a split into k: the first, middle and last. */
+const sampled = (n) => [...new Set([0, n >> 1, n - 1])];
 async function seedwallApi() {
   const seedwall = resolve(process.env.SEEDWALL_DIR ?? here("../../Seedwall"));
   register();
@@ -54,6 +72,7 @@ else if (args.has("--refeature")) {
     const gen = GENERATORS.find((g) => g.id === s.id);
     const bytes = enc.encode(renderWallpaper(gen, resolveParams(gen, s.preset || undefined), { w: s.w, h: s.h }));
     s.features = Array.from(wasm.svgFlat(bytes, 4, "fast", "speed", false).bytes);
+    s.stripFeatures = stripFeatures(bytes, s.h);
   }
   data.featureCount = featureCount;
   writeFileSync(OUT, JSON.stringify(data) + "\n");
@@ -67,11 +86,11 @@ else if (args.has("--refeature")) {
       for (const [w, h] of SIZES.filter(([w]) => preset === undefined || w !== 1179)) {
         const bytes = enc.encode(renderWallpaper(gen, resolveParams(gen, preset), { w, h }));
         const features = Array.from(wasm.svgFlat(bytes, 4, "fast", "speed", false).bytes);
-        const rec = { id: gen.id, preset: preset ?? "", w, h, features, strips: {} };
+        const rec = { id: gen.id, preset: preset ?? "", w, h, features, stripFeatures: stripFeatures(bytes, h), strips: {} };
         for (const q of QUALITIES)
           for (const k of KS) {
             const all = splitRows(h, k);
-            const sample = [...new Set([0, all.length >> 1, all.length - 1])].map((i) => all[i]);
+            const sample = sampled(all.length).map((i) => all[i]);
             const times = sample.map(([y0, y1]) => {
               const t = [];
               for (let i = 0; i <= RUNS; i++) {
@@ -93,15 +112,11 @@ else if (args.has("--refeature")) {
 }
 
 // pigment_render::cost::NAMES, in order (checked against the build's feature count).
-const NAMES = ["one", "draws", "segments", "groups", "canvas_mp", "drawn_mp", "group_mp", "blur_full_mp", "blur_grid_mp", "noise_mp", "noise_grid_mp", "grain_mp"];
+const NAMES = ["one", "draws", "segments", "groups", "canvas_mp", "drawn_mp", "group_mp", "blur_full_mp", "blur_grid_mp", "noise_mp", "noise_grid_mp", "grain_mp", "fill_segments", "stroke_segments"];
 if (data.featureCount !== NAMES.length) throw new Error(`the build has ${data.featureCount} cost features, this script knows ${NAMES.length}`);
-const PIXEL = NAMES.slice(4);
-// Blurs and noise do not fit a linear model yet: the same blur features cost 13 ms in nebula and
-// 110 ms in spirograph (milestone 3 is the blur work). The model is fitted on the scenes without
-// them, and planSvg rejects a scene with any of them (code "budget", "not predictable") rather
-// than guess.
-const UNMODELED = ["blur_full_mp", "blur_grid_mp", "noise_mp", "noise_grid_mp", "grain_mp"];
-const plain = (s) => UNMODELED.every((n) => s.features[NAMES.indexOf(n)] === 0);
+if (!data.scenes.every((s) => s.stripFeatures)) throw new Error("the data has no strip features: run with --refeature");
+const EFFECTS = ["blur_full_mp", "blur_grid_mp", "noise_mp", "noise_grid_mp", "grain_mp"];
+const effects = (s) => EFFECTS.some((n) => s.features[NAMES.indexOf(n)] > 0);
 
 /** Solves the square system A x = b (Gaussian elimination with partial pivoting). */
 function solve(A, b) {
@@ -123,8 +138,7 @@ function solve(A, b) {
 
 /**
  * Non-negative least squares, Lawson and Hanson's active-set method, on the normal equations with
- * columns scaled to unit norm and a tiny ridge (the fixed and divided copies of a pixel feature
- * are nearly collinear).
+ * columns scaled to unit norm and a tiny ridge.
  */
 function nnls(X, y) {
   const n = X[0].length;
@@ -165,88 +179,73 @@ function nnls(X, y) {
   return x.map((v, j) => v / norm[j]);
 }
 
-/** One fit for quality q over `scenes`: weights, unevenness and margin. */
-function fit(scenes, q) {
-  const X = [], y = [];
-  for (const s of scenes)
-    for (const k of KS) {
-      const t = s.strips[`${q}/${k}`];
-      const n = s.counts[k];
-      const mean = t.reduce((a, b) => a + b, 0) / t.length;
-      // Fixed: every feature once per strip. Divided: the pixel features, over the strips.
-      // Rows weighted by 1 / time: the fit minimises relative error, so a 2 ms scene counts as
-      // much as a 200 ms one (the guard cares about both).
-      const wt = 1 / Math.max(mean, 0.5);
-      X.push([...s.features, ...PIXEL.map((p) => s.features[NAMES.indexOf(p)] / n)].map((v) => v * wt));
-      y.push(mean * wt);
-    }
-  const w = nnls(X, y);
-  const fixed = Object.fromEntries(NAMES.map((n, i) => [n, w[i]]).filter(([, v]) => v > 0));
-  const divided = Object.fromEntries(PIXEL.map((n, i) => [n, w[NAMES.length + i]]).filter(([, v]) => v > 0));
-  return { fixed, divided };
-}
-
-const dot = (w, s) => Object.entries(w).reduce((t, [k, v]) => t + v * s.features[NAMES.indexOf(k)], 0);
-/** Measured worst strip over predicted, per scene and strip count (unevenness 1, margin 1). */
-function ratios(model, scenes, q, unevenness = 1) {
+/** Every measured strip of `scenes` in quality q: { s, k, ms, f }. */
+function points(scenes, q) {
   const out = [];
   for (const s of scenes)
     for (const k of KS) {
-      const t = s.strips[`${q}/${k}`];
       const n = s.counts[k];
-      const f = dot(model.fixed, s), d = dot(model.divided, s);
-      const pred = f + (d / n) * (n > 1 ? unevenness : 1);
-      out.push({ r: Math.max(...t) / Math.max(pred, 1e-3), s, k, worst: Math.max(...t), pred });
+      sampled(n).forEach((i, j) => out.push({ s, k, ms: s.strips[`${q}/${k}`][j], f: s.stripFeatures[`${k}/${i}`] }));
     }
   return out;
 }
 
-const scenes = data.scenes.filter(plain);
-const model = { names: NAMES, unmodeled: UNMODELED, cfFactor: CF_FACTOR, fitted: data.date.slice(0, 10), scenes: scenes.length };
-const report = [`${scenes.length} of ${data.scenes.length} scenes without blur or noise`];
+/** The weights for quality q over `scenes`. */
+function fit(scenes, q) {
+  const X = [], y = [];
+  for (const p of points(scenes, q)) {
+    // Rows weighted by 1 / time: the fit minimises relative error, so a 2 ms strip counts as
+    // much as a 200 ms one (the guard cares about both).
+    const wt = 1 / Math.max(p.ms, 1);
+    X.push(p.f.map((v) => v * wt));
+    y.push(p.ms * wt);
+  }
+  const w = nnls(X, y);
+  return Object.fromEntries(NAMES.map((n, i) => [n, w[i]]).filter(([, v]) => v > 0));
+}
+
+const dot = (w, f) => Object.entries(w).reduce((t, [k, v]) => t + v * f[NAMES.indexOf(k)], 0);
+/** Measured over predicted, per measured strip. */
+const ratios = (weights, scenes, q) => points(scenes, q).map((p) => ({ ...p, r: p.ms / Math.max(dot(weights, p.f), 1e-3) }));
+const q95 = (rs) => {
+  const sorted = rs.filter((x) => x.ms >= 1).map((x) => x.r).sort((a, b) => a - b);
+  return sorted[Math.floor(0.95 * (sorted.length - 1))] ?? 1;
+};
+
+const scenes = data.scenes;
+const model = { names: NAMES, cfFactor: CF_FACTOR, fitted: data.date.slice(0, 10), scenes: scenes.length };
+const report = [`${scenes.length} scenes, ${scenes.filter(effects).length} with blur or noise`];
 for (const q of QUALITIES) {
-  const m = fit(scenes, q);
-  // Unevenness: the median, over multi-strip renders, of how much the worst strip's pixel work
-  // exceeds an even share.
-  const uneven = [];
-  for (const s of scenes)
-    for (const k of KS.filter((k) => k > 1)) {
-      const t = s.strips[`${q}/${k}`];
-      const f = dot(m.fixed, s), d = dot(m.divided, s) / s.counts[k];
-      if (d > 0.05) uneven.push(Math.max(1, (Math.max(...t) - f) / d));
-    }
-  m.unevenness = uneven.length ? +median(uneven).toFixed(3) : 1;
-  const rs = ratios(m, scenes, q, m.unevenness);
+  const weights = fit(scenes, q);
+  const rs = ratios(weights, scenes, q);
   // The margin covers 95% of the measured strips slower than 1 ms (below that, timer noise
-  // dominates). Not all: one run per strip on a busy machine, so a single slow run would set it
-  // (minimal-type at 1200x630 once took 12.6 ms, at 1920x1080 1.5). A strip the model still
-  // underestimates runs past the limit, and the host falls back as for any other failure.
-  const sorted = rs.filter((x) => x.worst >= 1).map((x) => x.r).sort((a, b) => a - b);
-  m.margin = +Math.max(1, sorted[Math.floor(0.95 * (sorted.length - 1))] ?? 1).toFixed(3);
+  // dominates). Not all: one run per strip on a busy machine, so a single slow run would set it.
+  // A strip the model still underestimates runs past the limit, and the host falls back as for
+  // any other failure.
+  const margin = +Math.max(1, q95(rs)).toFixed(3);
+  const rr = rs.filter((x) => x.ms >= 1);
+  const fx = rr.filter((x) => effects(x.s));
   // Held out: fit without one generator, predict it; the worst ratio per generator.
   const ids = [...new Set(scenes.map((s) => s.id))];
   const held = ids.map((id) => {
-    const mm = fit(scenes.filter((s) => s.id !== id), q);
-    const r = ratios(mm, scenes.filter((s) => s.id === id), q, m.unevenness).filter((x) => x.worst >= 1);
+    const w = fit(scenes.filter((s) => s.id !== id), q);
+    const r = ratios(w, scenes.filter((s) => s.id === id), q).filter((x) => x.ms >= 1);
     return { id, worst: r.length ? Math.max(...r.map((x) => x.r)) : 1 };
   });
-  const rr = rs.filter((x) => x.worst >= 1).map((x) => x.r);
-  report.push(`${q}: ${rs.length} renders; measured/predicted median ${median(rr).toFixed(2)}, worst ${Math.max(...rr).toFixed(2)} -> margin ${m.margin} (95th percentile), unevenness ${m.unevenness}`);
-  report.push(`  held-out generators, worst ratio over 1.5: ${held.filter((h) => h.worst > 1.5).map((h) => `${h.id} ${h.worst.toFixed(2)}`).join(", ") || "none"}`);
-  model[q] = m;
+  report.push(`${q}: ${rs.length} strips; measured/predicted median ${median(rr.map((x) => x.r)).toFixed(2)}, worst ${Math.max(...rr.map((x) => x.r)).toFixed(2)} -> margin ${margin} (95th percentile)`);
+  report.push(`  blur and noise scenes: median ${median(fx.map((x) => x.r)).toFixed(2)}, 95th percentile ${q95(fx).toFixed(2)}, worst ${Math.max(...fx.map((x) => x.r)).toFixed(2)}`);
+  report.push(`  held-out generators, worst ratio over 2: ${held.filter((h) => h.worst > 2).map((h) => `${h.id} ${h.worst.toFixed(2)}`).join(", ") || "none"}`);
+  model[q] = { weights, margin };
 }
 console.log(report.join("\n"));
 const round = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, +v.toPrecision(4)]));
-for (const q of QUALITIES) {
-  model[q].fixed = round(model[q].fixed);
-  model[q].divided = round(model[q].divided);
-}
+for (const q of QUALITIES) model[q].weights = round(model[q].weights);
 writeFileSync(
   MODEL,
-  `// Generated by bench/seedwall-cost.mjs (${model.fitted}, ${model.scenes} scenes without blur or noise): the CPU guard's model. Do not edit.\n` +
-    `// Local ms of the costliest strip of k = (fixed . features + divided . features / k x unevenness) x margin; Cloudflare ms = local x cfFactor.\n` +
+  `// Generated by bench/seedwall-cost.mjs (${model.fitted}, ${model.scenes} scenes): the CPU guard's model. Do not edit.\n` +
+    `// Local ms of a strip = weights . its features (pigment_render::cost::strip_features) x margin; Cloudflare ms = local x cfFactor.\n` +
     `// Fit report:\n${report.map((l) => `//   ${l}`).join("\n")}\n` +
-    `export interface CostWeights { fixed: Record<string, number>; divided: Record<string, number>; unevenness: number; margin: number }\n` +
-    `export const COST_MODEL: { names: readonly string[]; unmodeled: readonly string[]; cfFactor: number; fitted: string; scenes: number; turbo: CostWeights; fast: CostWeights } = ${JSON.stringify(model, null, 2)};\n`,
+    `export interface CostWeights { weights: Record<string, number>; margin: number }\n` +
+    `export const COST_MODEL: { names: readonly string[]; cfFactor: number; fitted: string; scenes: number; turbo: CostWeights; fast: CostWeights } = ${JSON.stringify(model, null, 2)};\n`,
 );
 console.error(`wrote ${MODEL}`);

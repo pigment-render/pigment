@@ -354,7 +354,10 @@ mod svg {
     /// `pigment_svg::Converted::unsupported`), all lengths `u32` little-endian; then the payload.
     /// `out` picks the payload: 0 the command buffer, 1 a PNG, 2 premultiplied RGBA, 3 the PNG strip
     /// of rows `y0..y1` (`pigment_render::render_png_strip`), 4 the cost features
-    /// (`pigment_render::cost::features`, little-endian `f64`s). Other modes ignore `rows`.
+    /// (`pigment_render::cost::features`, little-endian `f64`s), 5 the cost features of every strip
+    /// of every split into 1 to `y0` strips of whole multiples of `y1` rows
+    /// (`pigment_render::cost::strip_features`, the same `f64`s one strip after another). Other
+    /// modes ignore `rows`.
     ///
     /// Errors start with a code, so a host can tell them apart: `svg invalid: ` (not UTF-8, not
     /// XML, no `svg` root, no valid size, bad mode, quality, encode or rows), `svg unsupported: `
@@ -371,9 +374,14 @@ mod svg {
         (y0, y1): (u32, u32),
     ) -> Result<Vec<u8>, String> {
         let invalid = |m: &str| ["svg invalid: ", m].concat();
-        if out > 4 {
+        if out > 5 {
             return Err(invalid(
-                "mode must be 0 (commands), 1 (PNG), 2 (RGBA), 3 (a PNG strip) or 4 (cost)",
+                "mode must be 0 (commands), 1 (PNG), 2 (RGBA), 3 (a PNG strip), 4 (cost) or 5 (strip costs)",
+            ));
+        }
+        if out == 5 && !((1..=64).contains(&y0) && y1 >= 1) {
+            return Err(invalid(
+                "strip costs take 1 to 64 strips (y0) and a row alignment of at least 1 (y1)",
             ));
         }
         let q = quality(q).map_err(|e| invalid(&e))?;
@@ -400,9 +408,15 @@ mod svg {
             }
             3 => pigment_render::render_png_strip(&c.commands, q, &[], alpha, encode, (y0, y1))
                 .map_err(|e| internal(e.to_string()))?,
-            _ => pigment_render::cost::features(&c.commands)
+            4 => pigment_render::cost::features(&c.commands)
                 .map_err(|e| internal(e.to_string()))?
                 .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            _ => pigment_render::cost::strip_features(&c.commands, y0, y1)
+                .map_err(|e| internal(e.to_string()))?
+                .iter()
+                .flatten()
                 .flat_map(|v| v.to_le_bytes())
                 .collect(),
         };
@@ -632,7 +646,19 @@ mod tests {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         assert_eq!(cost, want);
+        let (.., strips) = split(&run(5, 2, 1, false, (3, 8)).unwrap());
+        let want: Vec<u8> = pigment_render::cost::strip_features(&c.commands, 3, 8)
+            .unwrap()
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(strips, want);
+        // 1 + 2 + 3 strips of 8-row multiples of 30 rows.
+        assert_eq!(strips.len(), 6 * pigment_render::cost::COUNT * 8);
         let err = |r: Result<Vec<u8>, String>| r.err().unwrap();
+        assert!(err(run(5, 2, 1, false, (0, 8))).starts_with("svg invalid: "));
+        assert!(err(run(6, 2, 1, false, (0, 0))).starts_with("svg invalid: "));
         let strict = err(svg_flat(doc, 1, 2, 1, false, true, (0, 0)));
         assert!(
             strict.starts_with("svg unsupported: ") && strict.contains("text"),

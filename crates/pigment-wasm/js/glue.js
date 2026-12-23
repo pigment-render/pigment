@@ -145,7 +145,8 @@ function bind(x, module) {
   // ---------- SVG text to pixels (stage 2; the svg build) ----------
   // svgFlat(svg, out, quality, encode, alpha, strict, y0, y1): `svg` is the document's UTF-8
   // bytes, `out` 0 the command buffer, 1 PNG, 2 RGBA, 3 the PNG strip of rows y0..y1, 4 the cost
-  // features (Float64Array); the other modes ignore the rows. `strict` refuses unsupported
+  // features (Float64Array), 5 the cost features of every strip of the splits into 1 to y0 strips
+  // of y1-row multiples (Float64Array, one strip after another); the other modes ignore the rows. `strict` refuses unsupported
   // features. Returns { width, height, warnings, unsupported, bytes } (crates/pigment-wasm/src/
   // lib.rs `svg_flat`). Errors are thrown with the message's code ("svg invalid: ...").
   api.svgFlat = (svg, outKind, q, encode, alpha, strict = false, y0 = 0, y1 = 0) => {
@@ -169,7 +170,7 @@ function bind(x, module) {
       height: dv.getUint32(4, true),
       warnings: lines(12, n),
       unsupported: lines(16 + n, m),
-      bytes: ok === 4 ? new Float64Array(payload.slice().buffer) : payload,
+      bytes: ok === 4 || ok === 5 ? new Float64Array(payload.slice().buffer) : payload,
     };
   };
   Object.defineProperty(api, "generation", { get: () => generation });

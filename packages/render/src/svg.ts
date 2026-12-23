@@ -252,35 +252,57 @@ export interface SvgPlan {
   unsupported: string[];
 }
 
+/** The cost features of every strip of splitRows(height, k) for k from 1 to `most`, in that order. */
+function stripCosts(api: PigmentApi, svg: string, most: number): { cost: SvgCost; strips: Record<string, number>[] } {
+  return guard(() => {
+    const r = api.svg(textArg(svg), 5, "fast", "speed", false, [most, 32]);
+    const v = r.bytes as Float64Array;
+    const n = COST_MODEL.names.length;
+    if (v.length % n !== 0 || v.length === 0) throw new PigmentSvgError("internal", `svg internal: ${v.length} strip cost values, not a multiple of ${n}`);
+    const strips: Record<string, number>[] = [];
+    for (let i = 0; i < v.length; i += n) {
+      const f: Record<string, number> = {};
+      COST_MODEL.names.forEach((name, j) => (f[name] = v[i + j]!));
+      strips.push(f);
+    }
+    return { cost: { width: r.width, height: r.height, features: strips[0]!, unsupported: r.unsupported }, strips };
+  });
+}
+
+/** Predicted local ms of one strip with features `f` under the model's weights (margin not applied). */
+function predictLocal(weights: Record<string, number>, f: Record<string, number>): number {
+  return Object.entries(weights).reduce((t, [k, v]) => t + v * (f[k] ?? 0), 0);
+}
+
 /**
  * The CPU guard: predicts `svg`'s render time from its commands and picks the fewest strips
- * (whole multiples of 32 rows, as splitRows) whose costliest strip fits the budget. Rejects with
- * code "budget" when even `maxStrips` strips would not, or when the scene has blur or noise
- * (`COST_MODEL.unmodeled`: their cost does not follow the features yet), so the host can fall
- * back instead of being stopped mid-render for CPU. The prediction is a model fitted on local
- * times (bench/seedwall-cost.mjs) with a margin that covers 95% of them, not a promise: the host
- * still falls back when a request is stopped for CPU.
+ * (whole multiples of 32 rows, as splitRows) whose costliest strip fits the budget. Each strip is
+ * predicted from its own features (`pigment_render::cost::strip_features`: its rows, the guard
+ * rows, and the reach of the blurs and noise it makes, as a strip render makes them), weighed by
+ * the model fitted on Seedwall's generators (bench/seedwall-cost.mjs), times a margin that covers
+ * 95% of the measured strips. Rejects with code "budget" when even `maxStrips` strips would not
+ * fit, so the host can fall back instead of being stopped mid-render for CPU. A prediction, not a
+ * promise: the host still falls back when a request is stopped for CPU.
  */
 export function planSvg(api: PigmentApi, svg: string, opts: PlanOptions = {}): SvgPlan {
-  const cost = svgCost(api, svg);
-  // Blurs and noise are not predictable yet (the model is fitted without them): no guess.
-  const unmodeled = COST_MODEL.unmodeled.filter((n) => (cost.features[n] ?? 0) > 0);
-  if (unmodeled.length)
-    throw new PigmentSvgError("budget", `svg budget: not predictable, the scene has ${unmodeled.join(", ")} (the CPU model covers scenes without blur or noise)`);
   const model = COST_MODEL[opts.quality ?? "turbo"];
   const budget = (opts.budgetMs ?? 10) * (opts.headroom ?? 0.7);
   const cf = opts.cfFactor ?? COST_MODEL.cfFactor;
-  const maxStrips = opts.maxStrips ?? 16;
-  const dot = (w: Record<string, number>) => Object.entries(w).reduce((t, [k, v]) => t + v * (cost.features[k] ?? 0), 0);
-  const fixed = dot(model.fixed);
-  const divided = dot(model.divided);
-  // The costliest strip of k: the fixed work, plus its share of the pixels, times the model's
-  // worst-strip factor (work is uneven across rows).
-  const strip = (k: number) => (fixed + (divided / k) * (k > 1 ? model.unevenness : 1)) * model.margin * cf;
+  const maxStrips = Math.max(1, Math.min(64, Math.floor(opts.maxStrips ?? 16)));
+  const { cost, strips } = stripCosts(api, svg, maxStrips);
+  const ms = (f: Record<string, number>) => predictLocal(model.weights, f) * model.margin * cf;
+  let at = 0;
+  let worst = Infinity;
   for (let k = 1; k <= maxStrips; k++) {
     const rows = splitRows(cost.height, k);
+    const mine = strips.slice(at, at + rows.length);
+    at += rows.length;
+    if (mine.length !== rows.length) throw new PigmentSvgError("internal", "svg internal: the strip costs do not match splitRows");
+    worst = Math.max(...mine.map(ms));
+    if (worst <= budget)
+      return { width: cost.width, height: cost.height, strips: rows.length, rows, predictedMs: worst, predictedLocalMs: predictLocal(model.weights, cost.features), unsupported: cost.unsupported };
+    // The height holds no more strips of 32 rows.
     if (rows.length < k) break;
-    if (strip(k) <= budget) return { width: cost.width, height: cost.height, strips: k, rows, predictedMs: strip(k), predictedLocalMs: fixed + divided, unsupported: cost.unsupported };
   }
-  throw new PigmentSvgError("budget", `svg budget: predicted ${strip(maxStrips).toFixed(1)} ms of CPU per strip in ${maxStrips} strips, over ${budget.toFixed(1)} ms`);
+  throw new PigmentSvgError("budget", `svg budget: predicted ${worst.toFixed(1)} ms of CPU in the costliest of ${maxStrips} strips, over ${budget.toFixed(1)} ms`);
 }
