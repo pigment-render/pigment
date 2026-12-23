@@ -122,7 +122,7 @@ pub(crate) fn fill(
         }
         return;
     }
-    let Some(path) = path(shape) else {
+    let Some(path) = path_near(shape, ts, canvas.height(), 2.0) else {
         return;
     };
     // `None` only where tiny-skia's shader draws nothing (or, for one degenerate gradient, where
@@ -535,13 +535,20 @@ pub(crate) fn stroke(
     let Some(stroke) = stroke_style(style) else {
         return;
     };
-    let Some(path) = path(shape) else {
+    let dash = dash(&style.dash, style.dash_offset);
+    // An undashed hairline in a strip: only its contours near the strip's rows (a segment and its
+    // cap reach a pixel or two past its points).
+    let near = dash.is_none() && hairline(stroke.width, ts).is_some();
+    let Some(path) = (if near {
+        path_near(shape, ts, canvas.height(), 4.0)
+    } else {
+        path(shape)
+    }) else {
         return;
     };
     profile::retag(&p, || path_stage(&path, ts));
     // tiny-skia's `stroke_path`: dash, then a hairline, or an outline filled.
     let res_scale = ts.resolution_scale();
-    let dash = dash(&style.dash, style.dash_offset);
     if let Some(coverage) = hairline(stroke.width, ts) {
         hair(
             canvas,
@@ -756,6 +763,79 @@ fn even_odd(shape: &Shape) -> bool {
 }
 
 /// The outline of `shape` in user space, or `None` when it has nothing to draw.
+/// `path(shape)` for a strip render's canvas `h` rows high (`crate::raster::Uncut` set): a path's
+/// contours (each from its move) whose points, mapped by `ts`, lie wholly `reach` rows or more above
+/// or below the canvas are left out, so they are not built, mapped or walked. A fill's or a
+/// hairline's pixels lie within a row or two of its points (a curve within its points' hull), so
+/// such a contour adds nothing on the strip's rows. Anywhere else, the whole path.
+fn path_near(shape: &Shape, ts: geom::Transform, h: u32, reach: f32) -> Option<geom::Path> {
+    let Shape::Path { ref segments, .. } = *shape else {
+        return path(shape);
+    };
+    if h > TILE || crate::raster::Uncut::get(h).is_none() {
+        return path(shape);
+    }
+    let (lo, hi) = (-reach, h as f32 + reach);
+    let row = |x: f32, y: f32| ts.ky * x + ts.sy * y + ts.ty;
+    // Each contour: its first segment and whether it can reach the canvas's rows.
+    let mut keep = Vec::new();
+    let (mut start, mut y0, mut y1) = (0, f32::INFINITY, f32::NEG_INFINITY);
+    let end = |start: usize, y0: f32, y1: f32, keep: &mut Vec<(usize, bool)>| {
+        // Not finite (or NaN): kept, for the path builder to judge.
+        let off = (y1 < lo || y0 > hi) && y0.is_finite() && y1.is_finite();
+        keep.push((start, !off));
+    };
+    for (i, s) in segments.iter().enumerate() {
+        let pts: &[(f32, f32)] = match *s {
+            Segment::MoveTo(x, y) => {
+                if i > 0 {
+                    end(start, y0, y1, &mut keep);
+                }
+                (start, y0, y1) = (i, f32::INFINITY, f32::NEG_INFINITY);
+                &[(x, y)]
+            }
+            Segment::LineTo(x, y) => &[(x, y)],
+            Segment::QuadTo(a, b, x, y) => &[(a, b), (x, y)],
+            Segment::CubicTo(a, b, c, d, x, y) => &[(a, b), (c, d), (x, y)],
+            Segment::Close => &[],
+        };
+        for &(x, y) in pts {
+            let r = row(x, y);
+            y0 = y0.min(r);
+            y1 = y1.max(r);
+            if r.is_nan() {
+                (y0, y1) = (f32::NAN, f32::NAN);
+            }
+        }
+    }
+    end(start, y0, y1, &mut keep);
+    if keep.iter().all(|&(_, k)| k) {
+        return path(shape);
+    }
+    let mut pb = geom::PathBuilder::new();
+    let mut next = keep.iter().skip(1).map(|&(i, _)| i).chain([segments.len()]);
+    for &(from, k) in &keep {
+        let to = next.next().unwrap_or(segments.len());
+        if !k {
+            continue;
+        }
+        push_segments(&mut pb, &segments[from..to]);
+    }
+    pb.finish()
+}
+
+fn push_segments(pb: &mut geom::PathBuilder, segments: &[Segment]) {
+    for s in segments {
+        match *s {
+            Segment::MoveTo(x, y) => pb.move_to(x, y),
+            Segment::LineTo(x, y) => pb.line_to(x, y),
+            Segment::QuadTo(x1, y1, x, y) => pb.quad_to(x1, y1, x, y),
+            Segment::CubicTo(x1, y1, x2, y2, x, y) => pb.cubic_to(x1, y1, x2, y2, x, y),
+            Segment::Close => pb.close(),
+        }
+    }
+}
+
 pub(crate) fn path(shape: &Shape) -> Option<geom::Path> {
     let mut pb = geom::PathBuilder::new();
     match *shape {
@@ -779,17 +859,7 @@ pub(crate) fn path(shape: &Shape) -> Option<geom::Path> {
             }
             ellipse(&mut pb, cx, cy, rx, ry);
         }
-        Shape::Path { ref segments, .. } => {
-            for s in segments {
-                match *s {
-                    Segment::MoveTo(x, y) => pb.move_to(x, y),
-                    Segment::LineTo(x, y) => pb.line_to(x, y),
-                    Segment::QuadTo(x1, y1, x, y) => pb.quad_to(x1, y1, x, y),
-                    Segment::CubicTo(x1, y1, x2, y2, x, y) => pb.cubic_to(x1, y1, x2, y2, x, y),
-                    Segment::Close => pb.close(),
-                }
-            }
-        }
+        Shape::Path { ref segments, .. } => push_segments(&mut pb, segments),
     }
     pb.finish()
 }

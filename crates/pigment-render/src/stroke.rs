@@ -1038,7 +1038,7 @@ pub(crate) struct Reach {
 pub(crate) fn reach(path: Verbs, style: &Style, ts: &geom::Transform, w: u32, h: u32) -> Reach {
     let mut all = true;
     let mut top = f64::INFINITY;
-    let judged = contours(path, style, ts, w, h, |_, miss, y0| {
+    let judged = contours(path, style, ts, w, h, &mut |_, miss, y0| {
         all &= miss;
         top = top.min(y0);
     });
@@ -1061,7 +1061,7 @@ fn contours(
     ts: &geom::Transform,
     w: u32,
     h: u32,
-    mut each: impl FnMut(Verbs, bool, f64),
+    each: &mut dyn FnMut(Verbs, bool, f64),
 ) -> bool {
     let r = f64::from(style.width) * 0.5;
     // Where the bound holds (a NaN fails too). A NaN limit would slip past `max` below.
@@ -1183,7 +1183,7 @@ fn cut_contours(
 ) -> Option<(bool, Reach)> {
     let (mut all, mut top) = (true, f64::INFINITY);
     let (mut kept, mut cut) = ((Vec::new(), Vec::new()), false);
-    let judged = contours(path, style, ts, w, h, |c, miss, y0| {
+    let judged = contours(path, style, ts, w, h, &mut |c, miss, y0| {
         all &= miss;
         top = top.min(y0);
         if miss {
