@@ -146,7 +146,8 @@ function bind(x, module) {
   // svgFlat(svg, out, quality, encode, alpha, strict, y0, y1): `svg` is the document's UTF-8
   // bytes, `out` 0 the command buffer, 1 PNG, 2 RGBA, 3 the PNG strip of rows y0..y1, 4 the cost
   // features (Float64Array), 5 the cost features of every strip of the splits into 1 to y0 strips
-  // of y1-row multiples (Float64Array, one strip after another); the other modes ignore the rows. `strict` refuses unsupported
+  // of y1-row multiples (Float64Array, one strip after another), 6 the command buffer (`bytes`) and
+  // those strip costs (`costs`) from one read; the other modes ignore the rows. `strict` refuses unsupported
   // features. Returns { width, height, warnings, unsupported, bytes } (crates/pigment-wasm/src/
   // lib.rs `svg_flat`). Errors are thrown with the message's code ("svg invalid: ...").
   api.svgFlat = (svg, outKind, q, encode, alpha, strict = false, y0 = 0, y1 = 0) => {
@@ -162,6 +163,11 @@ function bind(x, module) {
       const t = utf8.decode(o.subarray(at, at + n));
       return t ? t.split("\n") : [];
     };
+    // Mode 6: the commands, then the strip costs.
+    const both = (p) => {
+      const c = new DataView(p.buffer, p.byteOffset, p.byteLength).getUint32(0, true);
+      return { bytes: p.subarray(4, 4 + c), costs: new Float64Array(p.slice(4 + c).buffer) };
+    };
     const n = dv.getUint32(8, true);
     const m = dv.getUint32(12 + n, true);
     const payload = o.subarray(16 + n + m);
@@ -170,7 +176,7 @@ function bind(x, module) {
       height: dv.getUint32(4, true),
       warnings: lines(12, n),
       unsupported: lines(16 + n, m),
-      bytes: ok === 4 || ok === 5 ? new Float64Array(payload.slice().buffer) : payload,
+      ...(ok === 6 ? both(payload) : { bytes: ok === 4 || ok === 5 ? new Float64Array(payload.slice().buffer) : payload }),
     };
   };
   Object.defineProperty(api, "generation", { get: () => generation });

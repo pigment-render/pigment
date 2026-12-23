@@ -10,7 +10,7 @@
 use crate::cmd::{self, Matrix, NoiseLayersOpts, Op, Region, Segment, Shape};
 
 /// How many features [`features`] returns.
-pub const COUNT: usize = 14;
+pub const COUNT: usize = 15;
 
 /// The features' names, in [`features`]' order.
 pub const NAMES: [&str; COUNT] = [
@@ -28,10 +28,13 @@ pub const NAMES: [&str; COUNT] = [
     "noise_mp",
     "noise_grid_mp",
     "grain_mp",
-    // Counts of the draws a strip touches (their box, grown as the areas are): the segments of
+    // Counts of the contours a strip touches (their box, grown as the areas are): the segments of
     // the fills and of the strokes it flattens, strokes and rasterises.
     "fill_segments",
     "stroke_segments",
+    // The segments of hairlines (a mapped width of a pixel or less) a strip draws: drawn one by
+    // one, far cheaper than a wider stroke's.
+    "hairline_segments",
 ];
 
 /// The features that are areas (megapixels); the others are counts.
@@ -90,6 +93,17 @@ struct Work {
     height: u32,
     counts: [f64; 4],
     items: Vec<Item>,
+    /// Segment counts: per feature and grow, the segments' top rows and bottom rows, sorted (a
+    /// strip counts those whose rows meet its own, grown).
+    segs: Vec<Segs>,
+}
+
+/// One feature's segments drawn under one grow: their top and bottom rows, each sorted.
+struct Segs {
+    feature: u8,
+    grow: f64,
+    tops: Vec<f64>,
+    bottoms: Vec<f64>,
 }
 
 /// An area feature's box (device pixels, canvas coordinates) and its growth in a strip: a strip
@@ -113,15 +127,21 @@ impl Work {
             view: (scene.view_x as f64, scene.view_y as f64),
             counts: [1.0, 0.0, 0.0, 0.0],
             items: Vec::new(),
+            segs: Vec::new(),
             grow: f64::from(crate::render::STRIP_GUARD),
         };
         w.push(4, Some(w.whole()));
         w.ops(&scene.ops);
+        for s in &mut w.segs {
+            s.tops.sort_by(f64::total_cmp);
+            s.bottoms.sort_by(f64::total_cmp);
+        }
         Ok(Work {
             width: scene.width,
             height: scene.height,
             counts: w.counts,
             items: w.items,
+            segs: w.segs,
         })
     }
 
@@ -147,6 +167,18 @@ impl Work {
                 };
             }
         }
+        for sg in &self.segs {
+            let (lo, hi) = if sg.grow.is_finite() {
+                ((y0 - sg.grow).max(0.0), (y1 + sg.grow).min(h))
+            } else {
+                (0.0, h)
+            };
+            // Those whose rows meet lo..hi: all, less the ones ending at or above lo and the
+            // ones starting at or below hi.
+            let above = sg.bottoms.partition_point(|&b| b <= lo);
+            let below = sg.tops.len() - sg.tops.partition_point(|&t| t < hi);
+            f[usize::from(sg.feature)] += (sg.tops.len() - above - below) as f64;
+        }
         for v in &mut f[AREAS] {
             *v /= 1e6;
         }
@@ -159,6 +191,7 @@ struct Walk {
     view: (f64, f64),
     counts: [f64; 4],
     items: Vec<Item>,
+    segs: Vec<Segs>,
     /// The rows a strip grows what is drawn here by: the guard rows, plus every enclosing
     /// layer's effect reach and guard; infinite inside a layer made whole.
     grow: f64,
@@ -189,6 +222,37 @@ impl Walk {
                 grow: self.grow,
             });
         }
+    }
+
+    /// Counts one segment of `feature` whose box (scene coordinates) is `b`, under this grow.
+    fn push_seg(&mut self, feature: u8, b: Option<Box2>) {
+        let Some((x0, y0, x1, y1)) = b else {
+            return;
+        };
+        let (x0, x1) = (x0 - self.view.0, x1 - self.view.0);
+        let (y0, y1) = (y0 - self.view.1, y1 - self.view.1);
+        if [x0, x1, y0, y1].iter().any(|v| v.is_nan()) || x1 <= 0.0 || x0 >= self.canvas.0 {
+            return;
+        }
+        let grow = self.grow;
+        let at = match self
+            .segs
+            .iter()
+            .position(|s| s.feature == feature && s.grow == grow)
+        {
+            Some(i) => i,
+            None => {
+                self.segs.push(Segs {
+                    feature,
+                    grow,
+                    tops: Vec::new(),
+                    bottoms: Vec::new(),
+                });
+                self.segs.len() - 1
+            }
+        };
+        self.segs[at].tops.push(y0);
+        self.segs[at].bottoms.push(y1);
     }
 
     fn whole(&self) -> Box2 {
@@ -310,46 +374,78 @@ impl Walk {
 
     fn draw(&mut self, shape: &Shape, t: Option<&Matrix>, stroke: f64) {
         self.counts[1] += 1.0;
-        let before = self.counts[2];
-        let pts: Vec<(f64, f64)> = match shape {
+        // Each contour's segments, each a list of its points (from the point before it): a strip
+        // builds the edges of a fill's pieces on its rows (`crate::raster`) and draws a
+        // hairline's segments on them (`crate::hairline`), and strokes a wider stroke's contours
+        // that reach them (`crate::stroke`).
+        let contours: Vec<Vec<Vec<(f64, f64)>>> = match shape {
             Shape::Rect { x, y, w, h, .. } => {
-                self.counts[2] += 4.0;
-                corners((*x as f64, *y as f64, (*x + *w) as f64, (*y + *h) as f64))
+                let c = corners((*x as f64, *y as f64, (*x + *w) as f64, (*y + *h) as f64));
+                vec![(0..4).map(|i| vec![c[i], c[(i + 1) % 4]]).collect()]
             }
             Shape::Ellipse { cx, cy, rx, ry } => {
-                self.counts[2] += 4.0;
                 let (cx, cy, rx, ry) = (*cx as f64, *cy as f64, *rx as f64, *ry as f64);
-                corners((cx - rx, cy - ry, cx + rx, cy + ry))
+                let c = corners((cx - rx, cy - ry, cx + rx, cy + ry));
+                vec![(0..4).map(|i| vec![c[i], c[(i + 1) % 4]]).collect()]
             }
             Shape::Path { segments, .. } => {
-                self.counts[2] += segments.len() as f64;
-                let mut p = Vec::with_capacity(segments.len() * 3);
+                let mut out: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
+                let (mut last, mut start) = ((0.0, 0.0), (0.0, 0.0));
                 for s in segments {
-                    match *s {
-                        Segment::MoveTo(x, y) | Segment::LineTo(x, y) => {
-                            p.push((x as f64, y as f64))
+                    let pt = |x: f32, y: f32| (x as f64, y as f64);
+                    let seg = match *s {
+                        Segment::MoveTo(x, y) => {
+                            (last, start) = (pt(x, y), pt(x, y));
+                            out.push(Vec::new());
+                            continue;
                         }
-                        Segment::QuadTo(a, b, x, y) => {
-                            p.push((a as f64, b as f64));
-                            p.push((x as f64, y as f64));
-                        }
+                        Segment::LineTo(x, y) => vec![last, pt(x, y)],
+                        Segment::QuadTo(a, b, x, y) => vec![last, pt(a, b), pt(x, y)],
                         Segment::CubicTo(a, b, c, d, x, y) => {
-                            p.push((a as f64, b as f64));
-                            p.push((c as f64, d as f64));
-                            p.push((x as f64, y as f64));
+                            vec![last, pt(a, b), pt(c, d), pt(x, y)]
                         }
-                        Segment::Close => {}
+                        Segment::Close => vec![last, start],
+                    };
+                    last = *seg.last().expect("a point");
+                    if out.is_empty() {
+                        out.push(Vec::new());
                     }
+                    out.last_mut().expect("pushed").push(seg);
                 }
-                p
+                out
             }
         };
-        let b = bounds(pts.iter().map(|&p| apply(t, p)));
-        let half = stroke / 2.0 * t.map_or(1.0, scale);
-        let b = b.map(|(x0, y0, x1, y1)| (x0 - half, y0 - half, x1 + half, y1 + half));
+        let sc = t.map_or(1.0, scale);
+        // The reach of a stroke's joins and caps, about as the stroker's cull judges it; a
+        // hairline (a mapped width of a pixel or less) reaches a pixel or two.
+        let hairline = stroke > 0.0 && stroke * sc <= 1.0;
+        let half = if hairline { 2.0 } else { stroke * 0.75 * sc };
+        let grow = |b: Option<Box2>| {
+            b.map(|(x0, y0, x1, y1)| (x0 - half, y0 - half, x1 + half, y1 + half))
+        };
+        let all = contours.iter().flatten().flatten();
+        let b = grow(bounds(all.map(|&q| apply(t, q))));
         self.push(5, b);
-        let segments = self.counts[2] - before;
-        self.push_count(if stroke > 0.0 { 13 } else { 12 }, b, segments);
+        let feature = match (stroke > 0.0, hairline) {
+            (false, _) => 12,
+            (true, false) => 13,
+            (true, true) => 14,
+        };
+        for c in &contours {
+            self.counts[2] += c.len() as f64 + 1.0;
+            if stroke > 0.0 && !hairline {
+                let cb = grow(bounds(c.iter().flatten().map(|&q| apply(t, q))));
+                self.push_count(feature, cb, c.len() as f64);
+            } else {
+                for seg in c {
+                    // A row each way: a flat piece still meets the rows it lies on.
+                    let sb = bounds(seg.iter().map(|&q| apply(t, q))).map(|(x0, y0, x1, y1)| {
+                        (x0 - half, y0 - half - 1.0, x1 + half, y1 + half + 1.0)
+                    });
+                    self.push_seg(feature, sb);
+                }
+            }
+        }
     }
 }
 

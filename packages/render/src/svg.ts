@@ -14,7 +14,8 @@
 //
 // planSvg is the CPU guard for Cloudflare Workers Free (10 ms of CPU per request): it predicts
 // the render's cost from the commands (`pigment_render::cost`, weighed by the model fitted in
-// svg-cost-model.ts) and picks how many strips to split it into (renderSvgStrip, one per request).
+// svg-cost-model.ts) and picks how many strips to split it into (one per request). It reads the
+// SVG once and returns the commands, which each strip renders from (renderSvgCommandsStrip).
 //
 // Its own entry, `@pigment/render/svg`, with its own WASM build: the svg variant of
 // scripts/build-wasm.sh (`wasm/svg/{node,web}/`, the renderer plus pigment-svg), so the root entry
@@ -163,7 +164,7 @@ const textArg = (svg: unknown): string => {
   return svg;
 };
 
-type Raw = { width: number; height: number; warnings: string[]; unsupported: string[]; bytes: Uint8Array | Float64Array };
+type Raw = { width: number; height: number; warnings: string[]; unsupported: string[]; bytes: Uint8Array | Float64Array; costs?: Float64Array };
 const rendered = (r: Raw): SvgRendered => ({ bytes: r.bytes as Uint8Array, width: r.width, height: r.height, warnings: r.warnings, unsupported: r.unsupported });
 
 /** SVG text as a PNG (or RGBA), read and rendered in one WASM call. Rejects on malformed SVG or bad options. */
@@ -204,6 +205,21 @@ export function renderSvgStripWith(api: PigmentApi, svg: string, opts: SvgStripO
   return guard(() => rendered(api.svg(textArg(svg), 3, opts.quality ?? "fast", opts.encode ?? "speed", !!opts.alpha, opts.rows, !!opts.strict)));
 }
 
+/**
+ * Rows `y0..y1` as a strip of the PNG, from the command buffer `planSvg` returned (`commands`), so
+ * the strip does not read the SVG again: the parent request reads it once and plans, and sends each
+ * strip's request the commands. The same bytes as renderSvgStrip of the same rows. Any build renders
+ * commands; `api` is usually the svg build the parent used. Synchronous.
+ */
+export function renderSvgCommandsStrip(api: PigmentApi, commands: Uint8Array, opts: Omit<SvgStripOptions, "strict">): Uint8Array {
+  return guard(() => {
+    if (!(commands instanceof Uint8Array)) throw new PigmentSvgError("invalid", "svg invalid: commands must be a Uint8Array (planSvg's commands)");
+    const rows = opts.rows;
+    if (!Array.isArray(rows) || rows.length !== 2) throw new PigmentSvgError("invalid", "svg invalid: rows must be [y0, y1]");
+    return api.renderPngStrip(commands, opts.quality ?? "fast", [], opts.encode ?? "speed", !!opts.alpha, rows[0], rows[1]);
+  });
+}
+
 // ---------- the CPU guard ----------
 
 /** The cost features of `svg` (`pigment_render::cost`): names in `COST_MODEL.names`, order kept. */
@@ -237,35 +253,46 @@ export interface PlanOptions {
   maxStrips?: number;
   /** "fast" or "turbo" (default): the model the plan uses. */
   quality?: "fast" | "turbo";
+  /**
+   * The margin over the model's prediction (default the model's own, covering 95% of every
+   * generator's measured strips). A host that serves known generators can pass each one's own
+   * (bench/seedwall-cost.mjs writes them: the 95th percentile of that generator's measured over
+   * predicted, times 1.25), which is tighter for most and wider for a few.
+   */
+  margin?: number;
 }
 
 export interface SvgPlan {
   width: number;
   height: number;
-  /** How many strips, and their rows (renderSvgStrip's `rows`). 1 means one request renders it all. */
+  /** How many strips, and their rows (renderSvgCommandsStrip's `rows`). 1 means one request renders it all. */
   strips: number;
   rows: [number, number][];
-  /** Predicted CPU of the costliest strip on Cloudflare, ms (local ms times cfFactor). */
+  /** The document's command buffer, read once: each strip renders from it (renderSvgCommandsStrip). */
+  commands: Uint8Array;
+  /** Predicted CPU of the costliest strip on Cloudflare, ms (local ms times cfFactor), from the commands. */
   predictedMs: number;
+  /** Predicted CPU on Cloudflare of reading the SVG into commands, the parent's share, ms. */
+  predictedReadMs: number;
   /** Predicted local time of the whole render in one call, ms. */
   predictedLocalMs: number;
   unsupported: string[];
 }
 
-/** The cost features of every strip of splitRows(height, k) for k from 1 to `most`, in that order. */
-function stripCosts(api: PigmentApi, svg: string, most: number): { cost: SvgCost; strips: Record<string, number>[] } {
+/** The command buffer of `svg`, with the cost features of every strip of splitRows(height, k) for k from 1 to `most`, in that order: one read. */
+function stripCosts(api: PigmentApi, svg: string, most: number): { cost: SvgCost; strips: Record<string, number>[]; commands: Uint8Array } {
   return guard(() => {
-    const r = api.svg(textArg(svg), 5, "fast", "speed", false, [most, 32]);
-    const v = r.bytes as Float64Array;
+    const r = api.svg(textArg(svg), 6, "fast", "speed", false, [most, 32]);
+    const v = r.costs;
     const n = COST_MODEL.names.length;
-    if (v.length % n !== 0 || v.length === 0) throw new PigmentSvgError("internal", `svg internal: ${v.length} strip cost values, not a multiple of ${n}`);
+    if (!v || v.length % n !== 0 || v.length === 0) throw new PigmentSvgError("internal", `svg internal: ${v?.length ?? 0} strip cost values, not a multiple of ${n}`);
     const strips: Record<string, number>[] = [];
     for (let i = 0; i < v.length; i += n) {
       const f: Record<string, number> = {};
       COST_MODEL.names.forEach((name, j) => (f[name] = v[i + j]!));
       strips.push(f);
     }
-    return { cost: { width: r.width, height: r.height, features: strips[0]!, unsupported: r.unsupported }, strips };
+    return { cost: { width: r.width, height: r.height, features: strips[0]!, unsupported: r.unsupported }, strips, commands: r.bytes as Uint8Array };
   });
 }
 
@@ -274,23 +301,36 @@ function predictLocal(weights: Record<string, number>, f: Record<string, number>
   return Object.entries(weights).reduce((t, [k, v]) => t + v * (f[k] ?? 0), 0);
 }
 
+/** Predicted local ms of reading `svgBytes` of SVG into `commandBytes` of commands (margin not applied). */
+function predictRead(svgBytes: number, commandBytes: number): number {
+  const r = COST_MODEL.read;
+  return r.one + (r.svg_kb * svgBytes) / 1024 + (r.commands_kb * commandBytes) / 1024;
+}
+
 /**
- * The CPU guard: predicts `svg`'s render time from its commands and picks the fewest strips
- * (whole multiples of 32 rows, as splitRows) whose costliest strip fits the budget. Each strip is
- * predicted from its own features (`pigment_render::cost::strip_features`: its rows, the guard
- * rows, and the reach of the blurs and noise it makes, as a strip render makes them), weighed by
- * the model fitted on Seedwall's generators (bench/seedwall-cost.mjs), times a margin that covers
- * 95% of the measured strips. Rejects with code "budget" when even `maxStrips` strips would not
- * fit, so the host can fall back instead of being stopped mid-render for CPU. A prediction, not a
- * promise: the host still falls back when a request is stopped for CPU.
+ * The CPU guard: reads `svg` once into commands, predicts the render's cost from them and picks the
+ * fewest strips (whole multiples of 32 rows, as splitRows) whose costliest strip fits the budget.
+ * Each strip renders from the returned `commands` (renderSvgCommandsStrip), so none reads the SVG
+ * again; the read is the parent's (`predictedReadMs`). Each strip is predicted from its own
+ * features (`pigment_render::cost::strip_features`: its rows, the guard rows, the contours that reach
+ * them, and the reach of the blurs and noise it makes, as a strip render makes them), weighed by the
+ * model fitted on Seedwall's generators (bench/seedwall-cost.mjs), times a margin that covers 95%
+ * of the measured strips. Rejects with code "budget" when even `maxStrips` strips would not fit, or
+ * reading the SVG alone would not, so the host can fall back instead of being stopped mid-render for
+ * CPU. A prediction, not a promise: the host still falls back when a request is stopped for CPU.
  */
 export function planSvg(api: PigmentApi, svg: string, opts: PlanOptions = {}): SvgPlan {
   const model = COST_MODEL[opts.quality ?? "turbo"];
   const budget = (opts.budgetMs ?? 10) * (opts.headroom ?? 0.7);
   const cf = opts.cfFactor ?? COST_MODEL.cfFactor;
   const maxStrips = Math.max(1, Math.min(64, Math.floor(opts.maxStrips ?? 16)));
-  const { cost, strips } = stripCosts(api, svg, maxStrips);
-  const ms = (f: Record<string, number>) => predictLocal(model.weights, f) * model.margin * cf;
+  const text = textArg(svg);
+  const { cost, strips, commands } = stripCosts(api, text, maxStrips);
+  const read = predictRead(new TextEncoder().encode(text).length, commands.length) * COST_MODEL.read.margin * cf;
+  if (read > budget) throw new PigmentSvgError("budget", `svg budget: predicted ${read.toFixed(1)} ms of CPU to read the SVG, over ${budget.toFixed(1)} ms`);
+  const margin = opts.margin ?? model.margin;
+  if (!(margin > 0 && Number.isFinite(margin))) throw new PigmentSvgError("invalid", `svg invalid: margin must be a positive number, got ${String(opts.margin)}`);
+  const ms = (f: Record<string, number>) => predictLocal(model.weights, f) * margin * cf;
   let at = 0;
   let worst = Infinity;
   for (let k = 1; k <= maxStrips; k++) {
@@ -300,7 +340,7 @@ export function planSvg(api: PigmentApi, svg: string, opts: PlanOptions = {}): S
     if (mine.length !== rows.length) throw new PigmentSvgError("internal", "svg internal: the strip costs do not match splitRows");
     worst = Math.max(...mine.map(ms));
     if (worst <= budget)
-      return { width: cost.width, height: cost.height, strips: rows.length, rows, predictedMs: worst, predictedLocalMs: predictLocal(model.weights, cost.features), unsupported: cost.unsupported };
+      return { width: cost.width, height: cost.height, strips: rows.length, rows, commands, predictedMs: worst, predictedReadMs: read, predictedLocalMs: predictLocal(model.weights, cost.features), unsupported: cost.unsupported };
     // The height holds no more strips of 32 rows.
     if (rows.length < k) break;
   }

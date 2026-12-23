@@ -1,14 +1,15 @@
 // Fits the CPU guard's cost model (packages/render/src/svg-cost-model.ts) on Seedwall's
 // generators: every generator's defaults and first two presets at 1920x1080 and 1200x630, and its
-// defaults at 1179x2556, rendered through the svg build in 1, 4 and 16 strips (Fast and Turbo).
-// For each render it times the first, middle and last strip (all of them, up to three) and takes
+// defaults at 1179x2556, read once into commands by the svg build and rendered from them in 1, 4
+// and 16 strips (Fast and Turbo), as planSvg's strips are. It times the read, and for each render
+// the first, middle and last strip (all of them, up to three), and takes
 // each one's own cost features (`pigment_render::cost::strip_features`: its rows, the guard rows,
 // and the reach of the blurs and noise it makes), then fits
 //   strip ms = weights . strip features
-// with non-negative least squares, on every scene (blur and noise included), and a margin so the
+// as an expectile regression (non-negative, leaning over the times), on every scene (blur and noise included), and a margin so the
 // prediction covers 95% of the measured strips. The model's own fit is printed (median and worst
 // ratio of measured to predicted), on all scenes, on the blur and noise scenes, and on held-out
-// generators.
+// generators. The read is fitted apart: ms = one + svg_kb x KB of SVG + commands_kb x KB of commands.
 //
 //   node bench/seedwall-cost.mjs            # measures, fits, writes svg-cost-model.ts
 //   node bench/seedwall-cost.mjs --refit    # fits again from bench/out/seedwall-cost.json
@@ -35,6 +36,8 @@ const CF_FACTOR = 2.7;
 
 const require = createRequire(import.meta.url);
 const wasm = require(here("../packages/render/wasm/svg/node/pigment_wasm.js"));
+const { bindApi } = await import("../packages/render/wasm/api.mjs");
+const api = bindApi(wasm);
 const { splitRows } = await import("../packages/render/dist/strips.js");
 
 const enc = new TextEncoder();
@@ -72,6 +75,8 @@ else if (args.has("--refeature")) {
     const gen = GENERATORS.find((g) => g.id === s.id);
     const bytes = enc.encode(renderWallpaper(gen, resolveParams(gen, s.preset || undefined), { w: s.w, h: s.h }));
     s.features = Array.from(wasm.svgFlat(bytes, 4, "fast", "speed", false).bytes);
+    s.svgBytes = bytes.length;
+    s.commandBytes = wasm.svgFlat(bytes, 0, "fast", "speed", false).bytes.length;
     s.stripFeatures = stripFeatures(bytes, s.h);
   }
   data.featureCount = featureCount;
@@ -86,7 +91,18 @@ else if (args.has("--refeature")) {
       for (const [w, h] of SIZES.filter(([w]) => preset === undefined || w !== 1179)) {
         const bytes = enc.encode(renderWallpaper(gen, resolveParams(gen, preset), { w, h }));
         const features = Array.from(wasm.svgFlat(bytes, 4, "fast", "speed", false).bytes);
-        const rec = { id: gen.id, preset: preset ?? "", w, h, features, stripFeatures: stripFeatures(bytes, h), strips: {} };
+        const cmds = wasm.svgFlat(bytes, 0, "fast", "speed", false).bytes;
+        const timed = (f) => {
+          const t = [];
+          for (let i = 0; i <= Math.max(RUNS, 2); i++) {
+            const s = performance.now();
+            f();
+            if (i > 0) t.push(performance.now() - s);
+          }
+          return +median(t).toFixed(3);
+        };
+        const read = timed(() => wasm.svgFlat(bytes, 0, "fast", "speed", false));
+        const rec = { id: gen.id, preset: preset ?? "", w, h, features, stripFeatures: stripFeatures(bytes, h), svgBytes: bytes.length, commandBytes: cmds.length, read, strips: {} };
         for (const q of QUALITIES)
           for (const k of KS) {
             const all = splitRows(h, k);
@@ -95,7 +111,7 @@ else if (args.has("--refeature")) {
               const t = [];
               for (let i = 0; i <= RUNS; i++) {
                 const s = performance.now();
-                wasm.svgFlat(bytes, 3, q, "speed", false, false, y0, y1);
+                api.renderPngStrip(cmds, q, [], "speed", false, y0, y1);
                 if (i > 0) t.push(performance.now() - s);
               }
               return +median(t).toFixed(3);
@@ -104,7 +120,7 @@ else if (args.has("--refeature")) {
             rec.counts = { ...rec.counts, [k]: all.length };
           }
         scenes.push(rec);
-        console.error(`${gen.id} ${preset ?? "(defaults)"} ${w}x${h}: turbo 1 strip ${rec.strips["turbo/1"][0]} ms, 16 strips worst ${Math.max(...rec.strips["turbo/16"])} ms`);
+        console.error(`${gen.id} ${preset ?? "(defaults)"} ${w}x${h}: read ${read} ms, turbo 1 strip ${rec.strips["turbo/1"][0]} ms, 16 strips worst ${Math.max(...rec.strips["turbo/16"])} ms`);
       }
   data = { date: new Date().toISOString(), runs: RUNS, featureCount, scenes };
   mkdirSync(here("./out"), { recursive: true });
@@ -112,7 +128,7 @@ else if (args.has("--refeature")) {
 }
 
 // pigment_render::cost::NAMES, in order (checked against the build's feature count).
-const NAMES = ["one", "draws", "segments", "groups", "canvas_mp", "drawn_mp", "group_mp", "blur_full_mp", "blur_grid_mp", "noise_mp", "noise_grid_mp", "grain_mp", "fill_segments", "stroke_segments"];
+const NAMES = ["one", "draws", "segments", "groups", "canvas_mp", "drawn_mp", "group_mp", "blur_full_mp", "blur_grid_mp", "noise_mp", "noise_grid_mp", "grain_mp", "fill_segments", "stroke_segments", "hairline_segments"];
 if (data.featureCount !== NAMES.length) throw new Error(`the build has ${data.featureCount} cost features, this script knows ${NAMES.length}`);
 if (!data.scenes.every((s) => s.stripFeatures)) throw new Error("the data has no strip features: run with --refeature");
 const EFFECTS = ["blur_full_mp", "blur_grid_mp", "noise_mp", "noise_grid_mp", "grain_mp"];
@@ -190,17 +206,33 @@ function points(scenes, q) {
   return out;
 }
 
-/** The weights for quality q over `scenes`. */
+/** How far the fit leans over the measured times: an expectile (see `fit`). */
+const TAU = 0.9;
+
+/**
+ * The weights for quality q over `scenes`: an expectile regression, solved by reweighted
+ * non-negative least squares. Each strip weighs 1 / its time (relative error, so a 2 ms strip
+ * counts as much as a 200 ms one), times sqrt(TAU) where the fit is under its time and
+ * sqrt(1 - TAU) where it is over: the fit leans over the times, so the margin that covers 95% of
+ * the strips is smaller, and the guard admits strips nearer the budget (a plain least-squares fit
+ * needed 3.5 and overstated a typical strip 2.6 times; this one about 2 and 2).
+ */
 function fit(scenes, q) {
-  const X = [], y = [];
-  for (const p of points(scenes, q)) {
-    // Rows weighted by 1 / time: the fit minimises relative error, so a 2 ms strip counts as
-    // much as a 200 ms one (the guard cares about both).
-    const wt = 1 / Math.max(p.ms, 1);
-    X.push(p.f.map((v) => v * wt));
-    y.push(p.ms * wt);
+  const P = points(scenes, q);
+  const solveWith = (lean) => {
+    const X = [], y = [];
+    for (const p of P) {
+      const wt = lean(p) / Math.max(p.ms, 1);
+      X.push(p.f.map((v) => v * wt));
+      y.push(p.ms * wt);
+    }
+    return nnls(X, y);
+  };
+  let w = solveWith(() => 1);
+  for (let i = 0; i < 30; i++) {
+    const prev = w;
+    w = solveWith((p) => Math.sqrt(p.ms > p.f.reduce((t, v, j) => t + v * prev[j], 0) ? TAU : 1 - TAU));
   }
-  const w = nnls(X, y);
   return Object.fromEntries(NAMES.map((n, i) => [n, w[i]]).filter(([, v]) => v > 0));
 }
 
@@ -228,24 +260,60 @@ for (const q of QUALITIES) {
   // Held out: fit without one generator, predict it; the worst ratio per generator.
   const ids = [...new Set(scenes.map((s) => s.id))];
   const held = ids.map((id) => {
-    const w = fit(scenes.filter((s) => s.id !== id), q);
+    const train = scenes.filter((s) => s.id !== id);
+    const w = fit(train, q);
+    const m = Math.max(1, q95(ratios(w, train, q)));
     const r = ratios(w, scenes.filter((s) => s.id === id), q).filter((x) => x.ms >= 1);
-    return { id, worst: r.length ? Math.max(...r.map((x) => x.r)) : 1 };
+    return { id, worst: r.length ? Math.max(...r.map((x) => x.r / m)) : 0, n: r.length, over: r.filter((x) => x.r > m).length };
   });
   report.push(`${q}: ${rs.length} strips; measured/predicted median ${median(rr.map((x) => x.r)).toFixed(2)}, worst ${Math.max(...rr.map((x) => x.r)).toFixed(2)} -> margin ${margin} (95th percentile)`);
   report.push(`  blur and noise scenes: median ${median(fx.map((x) => x.r)).toFixed(2)}, 95th percentile ${q95(fx).toFixed(2)}, worst ${Math.max(...fx.map((x) => x.r)).toFixed(2)}`);
-  report.push(`  held-out generators, worst ratio over 2: ${held.filter((h) => h.worst > 2).map((h) => `${h.id} ${h.worst.toFixed(2)}`).join(", ") || "none"}`);
+  const n = held.reduce((t, h) => t + h.n, 0), over = held.reduce((t, h) => t + h.over, 0);
+  report.push(`  held out (fit without the generator, its margin): ${over} of ${n} strips over the prediction (${((100 * over) / n).toFixed(1)}%); over 1.5x: ${held.filter((h) => h.worst > 1.5).map((h) => `${h.id} ${h.worst.toFixed(2)}`).join(", ") || "none"}`);
   model[q] = { weights, margin };
 }
+{
+  // The read: non-negative least squares on [1, KB of SVG, KB of commands], relative error.
+  const X = [], y = [];
+  const row = (s) => [1, s.svgBytes / 1024, s.commandBytes / 1024];
+  for (const s of scenes) {
+    const wt = 1 / Math.max(s.read, 0.1);
+    X.push(row(s).map((v) => v * wt));
+    y.push(s.read * wt);
+  }
+  const [one, svg_kb, commands_kb] = nnls(X, y);
+  const pr = (s) => one + svg_kb * row(s)[1] + commands_kb * row(s)[2];
+  const rs = scenes.filter((s) => s.read >= 0.3).map((s) => s.read / pr(s)).sort((a, b) => a - b);
+  const margin = +Math.max(1, rs[Math.floor(0.95 * (rs.length - 1))] ?? 1).toFixed(3);
+  report.push(`read: ${scenes.length} scenes, ${Math.max(...scenes.map((s) => s.read)).toFixed(1)} ms the slowest; measured/predicted median ${median(rs).toFixed(2)}, worst ${Math.max(...rs).toFixed(2)} -> margin ${margin}`);
+  model.read = { one: +one.toPrecision(4), svg_kb: +svg_kb.toPrecision(4), commands_kb: +commands_kb.toPrecision(4), margin };
+}
+// Each generator's own margin over the model: the 95th percentile of its strips' measured over
+// predicted (its presets and sizes, strips of 1 ms or more, else all), times 1.25 for what the
+// measured scenes do not cover (other seeds and params). For a host that serves known generators
+// (planSvg's `margin`).
+const perGenerator = {};
+for (const q of QUALITIES) {
+  perGenerator[q] = {};
+  for (const id of [...new Set(scenes.map((s) => s.id))]) {
+    const rs = ratios(model[q].weights, scenes.filter((s) => s.id === id), q);
+    const big = rs.filter((x) => x.ms >= 1);
+    const r = (big.length ? big : rs).map((x) => x.r).sort((a, b) => a - b);
+    perGenerator[q][id] = +(1.25 * r[Math.floor(0.95 * (r.length - 1))]).toFixed(3);
+  }
+}
+writeFileSync(here("./out/seedwall-margins.json"), JSON.stringify({ fitted: model.fitted, ...perGenerator }, null, 1) + "\n");
 console.log(report.join("\n"));
 const round = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, +v.toPrecision(4)]));
 for (const q of QUALITIES) model[q].weights = round(model[q].weights);
 writeFileSync(
   MODEL,
   `// Generated by bench/seedwall-cost.mjs (${model.fitted}, ${model.scenes} scenes): the CPU guard's model. Do not edit.\n` +
-    `// Local ms of a strip = weights . its features (pigment_render::cost::strip_features) x margin; Cloudflare ms = local x cfFactor.\n` +
+    `// Local ms of a strip rendered from commands = weights . its features (pigment_render::cost::strip_features) x margin;\n` +
+    `// local ms of reading the SVG = read.one + read.svg_kb x KB + read.commands_kb x KB of commands, x read.margin. Cloudflare ms = local x cfFactor.\n` +
     `// Fit report:\n${report.map((l) => `//   ${l}`).join("\n")}\n` +
     `export interface CostWeights { weights: Record<string, number>; margin: number }\n` +
-    `export const COST_MODEL: { names: readonly string[]; cfFactor: number; fitted: string; scenes: number; turbo: CostWeights; fast: CostWeights } = ${JSON.stringify(model, null, 2)};\n`,
+    `export interface ReadWeights { one: number; svg_kb: number; commands_kb: number; margin: number }\n` +
+    `export const COST_MODEL: { names: readonly string[]; cfFactor: number; fitted: string; scenes: number; turbo: CostWeights; fast: CostWeights; read: ReadWeights } = ${JSON.stringify(model, null, 2)};\n`,
 );
 console.error(`wrote ${MODEL}`);
