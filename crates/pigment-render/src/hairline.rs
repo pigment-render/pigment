@@ -145,6 +145,14 @@ fn stroke_path(path: &geom::Path, verbs: &[Verb], cap: LineCap, clip: IntRect, b
         };
         culls = Some((inset.to_rect(), outset.to_rect()));
     }
+    // A strip's pixmap (`Blit::rows` set): a segment whose points (capped) lie wholly two rows
+    // or more above or below its rows paints none of them (an anti-aliased hairline reaches a
+    // pixel past its segment), so it is not drawn.
+    let rows =
+        (b.rows != u32::MAX).then(|| (b.shift as f32 - 2.0, (b.shift + b.rows) as f32 + 2.0));
+    let off = |q: &[Point]| {
+        rows.is_some_and(|(lo, hi)| q.iter().all(|p| p.y < lo) || q.iter().all(|p| p.y > hi))
+    };
     let pts = path.points();
     let (mut i, mut prev_verb) = (0, Verb::Move);
     let (mut first_pt, mut last_pt) = (Point::zero(), Point::zero());
@@ -163,7 +171,9 @@ fn stroke_path(path: &geom::Path, verbs: &[Verb], cap: LineCap, clip: IntRect, b
                 if !butt {
                     extend_pts(cap, prev_verb, next_verb, &mut points);
                 }
-                anti_hair_line_rgn(&points, Some(clip), b);
+                if !off(&points) {
+                    anti_hair_line_rgn(&points, Some(clip), b);
+                }
                 last_pt = pts[i];
                 last_pt2 = points[0];
                 i += 1;
@@ -173,7 +183,9 @@ fn stroke_path(path: &geom::Path, verbs: &[Verb], cap: LineCap, clip: IntRect, b
                 if !butt {
                     extend_pts(cap, prev_verb, next_verb, &mut points);
                 }
-                hair_quad(&points, clip, culls, quad_level(&points), b);
+                if !off(&points) {
+                    hair_quad(&points, clip, culls, quad_level(&points), b);
+                }
                 last_pt = pts[i + 1];
                 last_pt2 = points[0];
                 i += 2;
@@ -183,7 +195,9 @@ fn stroke_path(path: &geom::Path, verbs: &[Verb], cap: LineCap, clip: IntRect, b
                 if !butt {
                     extend_pts(cap, prev_verb, next_verb, &mut points);
                 }
-                hair_cubic(&points, clip, culls, b);
+                if !off(&points) {
+                    hair_cubic(&points, clip, culls, b);
+                }
                 last_pt = pts[i + 2];
                 last_pt2 = points[0];
                 i += 3;
@@ -194,7 +208,9 @@ fn stroke_path(path: &geom::Path, verbs: &[Verb], cap: LineCap, clip: IntRect, b
                     // A moveTo and close capped, as SVG expects of a degenerate segment.
                     extend_pts(cap, prev_verb, next_verb, &mut points);
                 }
-                anti_hair_line_rgn(&points, Some(clip), b);
+                if !off(&points) {
+                    anti_hair_line_rgn(&points, Some(clip), b);
+                }
                 last_pt2 = points[0];
             }
         }
