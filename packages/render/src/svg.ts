@@ -327,10 +327,10 @@ function predictLocal(weights: Record<string, number>, f: Record<string, number>
   return Object.entries(weights).reduce((t, [k, v]) => t + v * (f[k] ?? 0), 0);
 }
 
-/** Predicted local ms of reading `svgBytes` of SVG into `commandBytes` of commands (margin not applied). */
-function predictRead(svgBytes: number, commandBytes: number): number {
+/** Predicted local ms of reading `svgBytes` of SVG into `commandBytes` of commands and `draws` draws (margin not applied). */
+function predictRead(svgBytes: number, commandBytes: number, draws: number): number {
   const r = COST_MODEL.read;
-  return r.one + (r.svg_kb * svgBytes) / 1024 + (r.commands_kb * commandBytes) / 1024;
+  return r.one + (r.svg_kb * svgBytes) / 1024 + (r.commands_kb * commandBytes) / 1024 + r.draws * draws;
 }
 
 /**
@@ -353,7 +353,7 @@ export function planSvg(api: PigmentApi, svg: string, opts: PlanOptions = {}): S
   const maxStrips = Math.max(1, Math.min(64, Math.floor(opts.maxStrips ?? 16)));
   const text = textArg(svg);
   const { cost, strips, commands } = stripCosts(api, text, maxStrips, quality);
-  const read = predictRead(new TextEncoder().encode(text).length, commands.length) * COST_MODEL.read.margin * cf;
+  const read = predictRead(new TextEncoder().encode(text).length, commands.length, cost.features.draws ?? 0) * COST_MODEL.read.margin * cf;
   if (read > budget) throw new PigmentSvgError("budget", `svg budget: predicted ${read.toFixed(1)} ms of CPU to read the SVG, over ${budget.toFixed(1)} ms`);
   const margin = opts.margin ?? model.margin;
   if (!(margin > 0 && Number.isFinite(margin))) throw new PigmentSvgError("invalid", `svg invalid: margin must be a positive number, got ${String(opts.margin)}`);
