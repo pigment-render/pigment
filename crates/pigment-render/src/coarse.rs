@@ -292,8 +292,8 @@ pub(crate) fn frame(
                 Some(l) => bands(up, &l, &ctx, &mut pool, sink)?,
                 None => {
                     let rest = &scene.ops[p.prefix..];
-                    let rgba = whole(up, rest, user, &ctx, &mut pool)?;
-                    sink.image(cut(rgba, size.0, (y0, y1)));
+                    // The window's rows (`whole` draws only those).
+                    sink.image(whole(up, rest, user, &ctx, &mut pool)?);
                 }
             }
             return Ok(size);
@@ -303,20 +303,10 @@ pub(crate) fn frame(
     }
     sink.begin(size.0, y1 - y0)?;
     let mut pool = Pool::default();
+    // `draw_full` draws a strip's window only (its rows, at `oy = y0`).
     let rgba = draw_full(&scene.ops, user, &ctx, &mut pool)?;
-    sink.image(cut(rgba, size.0, (y0, y1)));
+    sink.image(rgba);
     Ok(size)
-}
-
-/// Rows `y0..y1` of a whole frame's premultiplied RGBA (`width` pixels a row).
-fn cut(mut rgba: Vec<u8>, width: u32, (y0, y1): (u32, u32)) -> Vec<u8> {
-    let stride = width as usize * 4;
-    let (a, b) = (y0 as usize * stride, y1 as usize * stride);
-    if a == 0 {
-        rgba.truncate(b);
-        return rgba;
-    }
-    rgba[a..b].to_vec()
 }
 
 /// Device rows past a strip's own that the final pass reads cells for. Output row `y` reads cell
@@ -387,6 +377,7 @@ fn prefix(
             scale: STEP,
             float: Some(&mut float),
             rows: window_cells(cells, ctx.window),
+            uncut: None,
         };
         draw_ops(ops, &mut t, user, ctx, pool)?;
         t.flush();
@@ -406,36 +397,47 @@ fn whole(
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<Vec<u8>, Error> {
-    let (w, h) = (ctx.width as usize, ctx.height as usize);
-    let mut pixmap = geom::Pixmap::new(ctx.width, ctx.height).ok_or(Error::Size)?;
+    let w = ctx.width as usize;
+    // A strip: the canvas is the window's rows and the guard rows around them, and the suffix's
+    // layers are cut to the rows they feed, as in `draw_full` (`crate::render::window_cut`).
+    let (w0, w1) = ctx.window.unwrap_or((0, ctx.height));
+    ctx.cut.set(ctx.window.is_some());
+    let guard = crate::render::STRIP_GUARD;
+    let (y0, y1) = if ctx.window.is_some() {
+        (w0.saturating_sub(guard), (w1 + guard).min(ctx.height))
+    } else {
+        (w0, w1)
+    };
+    let mut pixmap = geom::Pixmap::new(ctx.width, y1 - y0).ok_or(Error::Size)?;
     {
         let _p = profile::span(Stage::Upsample);
-        // A strip's rows only (the cells hold nothing right elsewhere); the rest stays clear.
-        let (w0, w1) = ctx.window.map_or((0, h), |(a, b)| (a as usize, b as usize));
+        // The window's rows only (the cells hold nothing right elsewhere); the rest stays clear.
         for (y, row) in pixmap
             .data_mut()
             .chunks_exact_mut(w * 4)
-            .take(h)
             .enumerate()
-            .take(w1)
-            .skip(w0)
+            .take((w1 - y0) as usize)
+            .skip((w0 - y0) as usize)
         {
-            up.row(y, row);
+            up.row(y + y0 as usize, row);
         }
     }
     let mut t = Target {
         pm: pixmap.as_mut(),
         ox: 0,
-        oy: 0,
+        oy: y0 as i32,
         scale: 1,
         float: None,
-        rows: None,
+        rows: ctx.window.map(|_| (w0 - y0, w1 - y0)),
+        uncut: ctx.window.map(|_| (0, i64::from(ctx.height))),
     };
     match ctx.window {
         None => draw_ops(rest, &mut t, user, ctx, pool)?,
         Some(win) => window_ops(rest, &mut t, user, ctx, pool, win)?,
     }
-    Ok(pixmap.take())
+    let rgba = pixmap.take();
+    let stride = w * 4;
+    Ok(rgba[(w0 - y0) as usize * stride..(w1 - y0) as usize * stride].to_vec())
 }
 
 /// A strip's suffix on the whole canvas (`whole`): the ops as `draw_ops` draws them, less the
@@ -653,6 +655,7 @@ fn bands(
             scale: 1,
             float: None,
             rows: None,
+            uncut: None,
         };
         for &i in list {
             match &leaves[i] {

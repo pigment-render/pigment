@@ -394,7 +394,8 @@ pub(crate) fn fill(pm: &mut geom::PixmapMut, o: &Outline, paint: &Paint) {
         // The edge iterator closes the contour with a line back to the start.
         push_line(edges, last, o.start);
         let right_clip = pm.width() << SHIFT;
-        fill_edges(pm, s, o.ir, 0, right_clip, false, paint);
+        let top = (o.ir.1 << SHIFT) as i32;
+        fill_edges(pm, s, o.ir, 0, right_clip, false, paint, top, 0);
     });
 }
 
@@ -439,6 +440,39 @@ pub(crate) fn outline_lines(o: &Outline, mut f: impl FnMut(i32, i32, i32, i32, i
             }
         }
     });
+}
+
+thread_local! {
+    /// See [`Uncut`]: the pixmap-row extent of the box a strip's pixmap stands for.
+    static UNCUT: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// For its lifetime, [`fill_path`] treats the pixmap as rows of a taller box, rows `v0..v1` in
+/// the pixmap's own rows (`v0 <= 0`, `v1 >=` its height): a strip render's canvas or cut layer
+/// (`crate::render::Target::uncut`). Paths are clipped against that box and walked from its
+/// top, as the whole frame does, and blitted on the pixmap's rows only, so those rows get the
+/// whole frame's bytes (up to the rounding of the move by whole rows).
+pub(crate) struct Uncut(Option<(i32, i32)>);
+
+impl Uncut {
+    pub(crate) fn set(rows: Option<(i32, i32)>) -> Uncut {
+        Uncut(UNCUT.replace(rows))
+    }
+
+    /// The rows set for an untiled pixmap `th` rows tall, when they stand for a taller box: the
+    /// rows the box reaches above the pixmap and the box's height.
+    pub(crate) fn get(th: u32) -> Option<(u32, u32)> {
+        UNCUT
+            .get()
+            .filter(|&(v0, v1)| v0 <= 0 && v1 >= th as i32 && (v0, v1) != (0, th as i32))
+            .map(|(v0, v1)| (v0.unsigned_abs(), (v1 - v0) as u32))
+    }
+}
+
+impl Drop for Uncut {
+    fn drop(&mut self) {
+        UNCUT.set(self.0);
+    }
 }
 
 /// tiny-skia's `is_too_big_for_math`: a path reaching past a quarter of `f32::MAX` either way
@@ -520,6 +554,29 @@ fn fill_tile(
     paint: &Paint,
 ) {
     let (tx, ty, tw, th) = tile;
+    // A strip's pixmap (`Uncut`, untiled): it holds rows of a taller box, rows `v0..v1` in its
+    // own rows. The path is moved down by `-v0` whole rows into that box's own coordinates (as
+    // the whole frame has it: fixed point truncates negative coordinates the other way), clipped
+    // and walked there from its top, and only the rows on the pixmap are blitted.
+    let uncut = UNCUT
+        .get()
+        .filter(|&(v0, v1)| (tx, ty) == (0, 0) && v0 <= 0 && v1 >= th as i32 && v0 < v1);
+    let (v0, v1) = uncut.unwrap_or((0, th as i32));
+    let shift = -v0;
+    let moved;
+    let path = if shift > 0 {
+        let Some(p) = path
+            .clone()
+            .transform(geom::Transform::from_translate(0.0, shift as f32))
+        else {
+            return;
+        };
+        moved = p;
+        &moved
+    } else {
+        path
+    };
+    let box_h = (v1 - v0) as u32;
     // path_aa's `ir`, as tiny-skia makes it in `i32`: rounded out (saturating), at least one
     // pixel a side, then its part on the tile. A box it cannot make draws nothing.
     let b = path.bounds();
@@ -532,7 +589,7 @@ fn fill_tile(
     .and_then(|r| r.round_out()) else {
         return;
     };
-    let Some(clip) = geom::IntRect::from_xywh(0, 0, tw, th) else {
+    let Some(clip) = geom::IntRect::from_xywh(0, 0, tw, box_h) else {
         return;
     };
     let Some(on) = ir.intersect(&clip) else {
@@ -547,12 +604,22 @@ fn fill_tile(
         && ir
             .bottom()
             .wrapping_shl(SHIFT as u32)
-            .min((th << SHIFT) as i32)
+            .min((box_h << SHIFT) as i32)
             < 0
     {
         return;
     }
-    let sect = (on.x() as u32, on.y() as u32, on.width(), on.height());
+    // Walked from the box's top; blitted on the pixmap's rows (`shift..shift + th` here).
+    let walk_top = on.y() << SHIFT;
+    let Some(on) = geom::IntRect::from_xywh(0, shift, tw, th).and_then(|p| on.intersect(&p)) else {
+        return;
+    };
+    let sect = (
+        on.x() as u32,
+        (on.y() - shift) as u32,
+        on.width(),
+        on.height(),
+    );
     let origin = (ty as usize * pm.width() as usize + tx as usize) * 4;
     SCRATCH.with_borrow_mut(|s| {
         let edges = &mut s.edges;
@@ -567,7 +634,7 @@ fn fill_tile(
             left: 0.0,
             top: 0.0,
             right: tw as f32,
-            bottom: th as f32,
+            bottom: box_h as f32,
         });
         let mut finite = true;
         path_edges(path, |e| match (&clip, e) {
@@ -581,7 +648,17 @@ fn fill_tile(
             }
         });
         if finite {
-            fill_edges(pm, s, sect, origin, tw << SHIFT, even_odd, paint);
+            fill_edges(
+                pm,
+                s,
+                sect,
+                origin,
+                tw << SHIFT,
+                even_odd,
+                paint,
+                walk_top,
+                shift << SHIFT,
+            );
         }
         s.trim();
     });
@@ -647,6 +724,7 @@ fn path_edges(path: &geom::Path, mut f: impl FnMut(Piece)) {
 /// `ir` (`left`, `top`, `width`, `height`, on the tile whose top left pixel starts at byte
 /// `origin` of `pm`), blending `paint`. `right_clip` is the tile's width in quarter pixels.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn fill_edges(
     pm: &mut geom::PixmapMut,
     s: &mut Scratch,
@@ -655,13 +733,39 @@ fn fill_edges(
     right_clip: u32,
     even_odd: bool,
     paint: &Paint,
+    walk_top: i32,
+    shift: i32,
 ) {
     let edges = &mut s.edges;
-    let n = edges.len();
     // `build_edges` gives up with fewer than two.
-    if n - 1 < 2 {
+    if edges.len() - 1 < 2 {
         return;
     }
+    // A strip (see `fill_tile`): the edges as the walk leaves them on the first row blitted,
+    // without walking the rows above. Each edge's walk is its own (its x steps by `dx` per
+    // sub-scanline, a curve steps to its next line at the line's last one), so it is the
+    // whole walk's state there; only the order of edges at equal x can differ, which changes
+    // no span.
+    let blit_y = ((ir.1 << SHIFT) as i32) + shift;
+    let walk_top = if walk_top < blit_y {
+        // One pass, keeping the survivors in order (the sort below is stable).
+        let mut kept = 1;
+        for k in 1..edges.len() {
+            if advance(&mut edges[k], blit_y) {
+                edges.swap(kept, k);
+                kept += 1;
+            }
+        }
+        edges.truncate(kept);
+        if edges.len() - 1 < 2 {
+            // Too few edges left to make a span on the rows blitted.
+            return;
+        }
+        blit_y
+    } else {
+        walk_top
+    };
+    let n = edges.len();
     // tiny-skia's stable `sort_by` on (first_y, x). The walk follows the links only, so the
     // edges stay where they are and are linked in that order: `order[1..n]` sorts their
     // indices, between the head (0) and the tail (`n`). A short list (an ellipse's, at most
@@ -723,10 +827,13 @@ fn fill_edges(
         Paint::Gradient(g) => Src::Gradient(g),
     };
     let mut blitter = SuperBlitter::new(pm, src, ir, origin, runs, &mut s.rows);
+    // `ir`'s rows are the pixmap's; the edges are `shift` sub-scanlines lower (see `fill_tile`).
     walk_edges(
         if even_odd { 1 } else { -1 },
-        top << SHIFT,
-        (top + height) << SHIFT,
+        walk_top.min(blit_y),
+        blit_y,
+        ((top + height) << SHIFT) as i32 + shift,
+        shift,
         right_clip,
         edges,
         &mut blitter,
@@ -1523,31 +1630,64 @@ pub(crate) fn chop_cubic_at2(src: &[Point; 4], t: f32, dst: &mut [Point]) {
 // ---- the walk (tiny-skia `scan/path.rs`) ----
 
 /// `walk_edges`: `winding_mask` is 1 for even-odd, -1 for non-zero.
+/// Steps `e` as the walk would to sub-scanline `to`: `false` when it ends before it.
+fn advance(e: &mut Edge, to: i32) -> bool {
+    while e.first_y < to {
+        if e.last_y < to {
+            // The walk reaches the line's last sub-scanline first: the curve's next line, or the
+            // edge's end.
+            let more = match e.curve {
+                Some(Curve {
+                    quad: true,
+                    curve_count,
+                    ..
+                }) => curve_count > 0 && quad_update(e),
+                Some(Curve { curve_count, .. }) => curve_count < 0 && cubic_update(e),
+                None => false,
+            };
+            if !more {
+                return false;
+            }
+        } else {
+            e.x = e.x.wrapping_add(e.dx.wrapping_mul(to - e.first_y));
+            e.first_y = to;
+        }
+    }
+    true
+}
+
+/// Walks the edges over sub-scanlines `start_y..stop_y`, blitting from `blit_y` on (the rows
+/// before it, above a strip's pixmap, are walked as the whole frame walks them, unblitted), at
+/// `shift` sub-scanlines up.
+#[allow(clippy::too_many_arguments)]
 fn walk_edges(
     winding_mask: i32,
-    start_y: u32,
-    stop_y: u32,
+    start_y: i32,
+    blit_y: i32,
+    stop_y: i32,
+    shift: i32,
     right_clip: u32,
     edges: &mut [Edge],
     blitter: &mut SuperBlitter,
 ) {
     let mut curr_y = start_y;
     loop {
+        let blit = curr_y >= blit_y;
         let mut w = 0i32;
         let mut left = 0u32;
         let mut prev_x = edges[0].x;
         let mut curr_idx = edges[0].next.unwrap_or(0) as usize;
-        while edges[curr_idx].first_y <= curr_y as i32 {
+        while edges[curr_idx].first_y <= curr_y {
             let x = fdot16_round_to_i32(edges[curr_idx].x) as u32;
             if w & winding_mask == 0 {
                 left = x;
             }
             w += i32::from(edges[curr_idx].winding);
-            if w & winding_mask == 0 && x > left {
-                blitter.blit_h(left, curr_y, x - left);
+            if blit && w & winding_mask == 0 && x > left {
+                blitter.blit_h(left, (curr_y - shift) as u32, x - left);
             }
             let next_idx = edges[curr_idx].next.unwrap_or(0);
-            if edges[curr_idx].last_y == curr_y as i32 {
+            if edges[curr_idx].last_y == curr_y {
                 let more = match edges[curr_idx].curve {
                     Some(Curve {
                         quad: true,
@@ -1580,14 +1720,14 @@ fn walk_edges(
             }
             curr_idx = next_idx as usize;
         }
-        if w & winding_mask != 0 && right_clip > left {
-            blitter.blit_h(left, curr_y, right_clip - left);
+        if blit && w & winding_mask != 0 && right_clip > left {
+            blitter.blit_h(left, (curr_y - shift) as u32, right_clip - left);
         }
         curr_y += 1;
         if curr_y >= stop_y {
             break;
         }
-        insert_new_edges(curr_idx, curr_y as i32, edges);
+        insert_new_edges(curr_idx, curr_y, edges);
     }
 }
 

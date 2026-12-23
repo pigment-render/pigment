@@ -405,6 +405,7 @@ fn grid_planes(
                 scale: 1,
                 float: None,
                 rows: None,
+                uncut: None,
             };
             draw_ops(ops, &mut tgt, t, ctx, pool)?;
         }
@@ -448,6 +449,7 @@ fn grid_planes(
             scale: 1,
             float: None,
             rows: None,
+            uncut: None,
         };
         draw_ops(ops, &mut tgt, user, ctx, pool)?;
         if linear {
@@ -1446,6 +1448,7 @@ pub(crate) fn group_layer(
             scale: tgt.scale,
             float: None,
             rows: None,
+            uncut: None,
         };
         // Into a transparent layer, so the merge's source-over is a plain write; flat layers keep
         // their colour through the colour space round trip, so only general ones convert.
@@ -1564,6 +1567,7 @@ fn exact_strip(
             scale: 1,
             float: None,
             rows: None,
+            uncut: None,
         };
         draw_ops(children, &mut et, user, ctx, pool)?;
     }
@@ -3038,7 +3042,7 @@ const TURBO_CYCLES: f32 = 0.25;
 const TURBO_STEP4_SIGMA: f32 = 2.65;
 
 /// The grid step of a noise layer blurred by `blur` (1 when it is not blurred).
-fn layer_step(blur: f32) -> usize {
+pub(crate) fn layer_step(blur: f32) -> usize {
     if blur >= blur::MIN_SIGMA {
         step(blur)
     } else {
@@ -3265,6 +3269,7 @@ pub(crate) fn noise_layers(
     opts: &NoiseLayersOpts,
     shape: &[Op],
     b: Bounds,
+    cut: Bounds,
     opacity: f32,
     tgt: &mut Target,
     user: geom::Transform,
@@ -3295,39 +3300,50 @@ pub(crate) fn noise_layers(
     }
     let mut exact: Vec<(usize, Grid, Vec<Vec<f32>>)> = Vec::new();
     if !exact_idx.is_empty() {
-        let g1 = Grid::covering(b, 1, ctx.anchor);
+        // In a strip render, over the rows the target needs only (`cut`, see `exact_layers`).
+        let g1 = Grid::covering(cut, 1, ctx.anchor);
         let (dx, dy) = (
-            (b.x0 as f64 - g1.x0).round() as usize,
-            (b.y0 as f64 - g1.y0).round() as usize,
+            (cut.x0 as f64 - g1.x0).round() as usize,
+            (cut.y0 as f64 - g1.y0).round() as usize,
         );
-        let (bw, bh) = (b.width() as usize, b.height() as usize);
+        let (bw, bh) = (cut.width() as usize, cut.height() as usize);
         let mut failed = None;
-        crate::effects::exact_layers(opts, &exact_idx, shape, b, user, ctx, pool, |i, lay| {
-            let mut planes = Vec::with_capacity(4);
-            for _ in 0..4 {
-                match zeros::<f32>(g1.len()) {
-                    Ok(p) => planes.push(p),
-                    Err(e) => {
-                        failed = Some(e);
-                        return;
+        crate::effects::exact_layers(
+            opts,
+            &exact_idx,
+            shape,
+            b,
+            cut,
+            user,
+            ctx,
+            pool,
+            |i, lay| {
+                let mut planes = Vec::with_capacity(4);
+                for _ in 0..4 {
+                    match zeros::<f32>(g1.len()) {
+                        Ok(p) => planes.push(p),
+                        Err(e) => {
+                            failed = Some(e);
+                            return;
+                        }
                     }
                 }
-            }
-            let data = lay.data();
-            for y in 0..bh.min(g1.gh.saturating_sub(dy)) {
-                let row = &data[y * bw * 4..(y + 1) * bw * 4];
-                let base = (y + dy) * g1.gw + dx;
-                for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
-                    if px[3] == 0 || x + dx >= g1.gw {
-                        continue;
-                    }
-                    for (p, &c) in planes.iter_mut().zip(px) {
-                        p[base + x] = f32::from(c) / 255.0;
+                let data = lay.data();
+                for y in 0..bh.min(g1.gh.saturating_sub(dy)) {
+                    let row = &data[y * bw * 4..(y + 1) * bw * 4];
+                    let base = (y + dy) * g1.gw + dx;
+                    for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                        if px[3] == 0 || x + dx >= g1.gw {
+                            continue;
+                        }
+                        for (p, &c) in planes.iter_mut().zip(px) {
+                            p[base + x] = f32::from(c) / 255.0;
+                        }
                     }
                 }
-            }
-            exact.push((i, g1, planes));
-        })?;
+                exact.push((i, g1, planes));
+            },
+        )?;
         if let Some(e) = failed {
             return Err(e);
         }
@@ -3802,6 +3818,7 @@ mod tests {
                     scale: 1,
                     float: None,
                     rows: None,
+                    uncut: None,
                 };
                 draw_ops(ops, &mut tgt, t.own(), ctx, pool)?;
             }
@@ -3841,6 +3858,7 @@ mod tests {
                 scale: 1,
                 float: None,
                 rows: None,
+                uncut: None,
             };
             draw_ops(ops, &mut tgt, user.own(), ctx, pool)?;
             if linear {

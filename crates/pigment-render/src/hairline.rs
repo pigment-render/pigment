@@ -84,7 +84,27 @@ pub(crate) fn stroke(
     shade: &Shade,
 ) {
     let (tx, ty, tw, th) = tile;
-    let Some(clip) = IntRect::from_xywh(0, 0, tw, th) else {
+    // A strip's pixmap (`crate::raster::Uncut`, untiled): the path is moved down into the rows
+    // of the taller box the pixmap stands for and clipped and drawn there, as in the whole
+    // frame, and only the pixmap's rows are written.
+    let uncut = ((tx, ty) == (0, 0))
+        .then(|| crate::raster::Uncut::get(th))
+        .flatten();
+    let (shift, box_h) = uncut.unwrap_or((0, th));
+    let moved;
+    let path = if shift > 0 {
+        let Some(p) = path
+            .clone()
+            .transform(geom::Transform::from_translate(0.0, shift as f32))
+        else {
+            return;
+        };
+        moved = p;
+        &moved
+    } else {
+        path
+    };
+    let Some(clip) = IntRect::from_xywh(0, 0, tw, box_h) else {
         return;
     };
     let mut b = Blit {
@@ -93,6 +113,8 @@ pub(crate) fn stroke(
         origin: u64::from(ty) * u64::from(stride) + u64::from(tx),
         shade,
         clip: None,
+        shift,
+        rows: if uncut.is_some() { th } else { u32::MAX },
     };
     let mut verbs = Vec::new();
     verbs_of(path, &mut verbs);
@@ -877,6 +899,10 @@ struct Blit<'a, 'p> {
     shade: &'a Shade<'a>,
     /// `RectClipBlitter`'s rect (left, top, right, bottom), when the line crosses it.
     clip: Option<(u32, u32, u32, u32)>,
+    /// A strip's rows (see `stroke`): row `y` drawn is the pixmap's row `y - shift`, written
+    /// when that is one of its `rows`.
+    shift: u32,
+    rows: u32,
 }
 
 impl Blit<'_, '_> {
@@ -892,6 +918,10 @@ impl Blit<'_, '_> {
         if a == 0 {
             return;
         }
+        let y = y.wrapping_sub(self.shift);
+        if y >= self.rows {
+            return;
+        }
         let shade = self.shade;
         let Some(p) = self.at(x, y) else {
             return;
@@ -904,6 +934,10 @@ impl Blit<'_, '_> {
 
     /// `blit_mask` of one pixel: `scale_u8` coverage.
     fn mask(&mut self, x: u32, y: u32, a: u8) {
+        let y = y.wrapping_sub(self.shift);
+        if y >= self.rows {
+            return;
+        }
         let shade = self.shade;
         let Some(p) = self.at(x, y) else {
             return;
