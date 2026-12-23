@@ -24,31 +24,31 @@
     },
     "topographic": {
       "fast": {
-        "full": false,
+        "full": true,
         "noText": true
       },
       "turbo": {
-        "full": false,
+        "full": true,
         "noText": true
       }
     },
     "blueprint": {
       "fast": {
-        "full": false,
+        "full": true,
         "noText": true
       },
       "turbo": {
-        "full": false,
+        "full": true,
         "noText": true
       }
     },
     "terminal": {
       "fast": {
-        "full": false,
+        "full": true,
         "noText": true
       },
       "turbo": {
-        "full": false,
+        "full": true,
         "noText": true
       }
     },
@@ -84,11 +84,11 @@
     },
     "minimal-type": {
       "fast": {
-        "full": false,
+        "full": true,
         "noText": true
       },
       "turbo": {
-        "full": false,
+        "full": true,
         "noText": true
       }
     },
@@ -134,31 +134,31 @@
     },
     "git-graph": {
       "fast": {
-        "full": false,
+        "full": true,
         "noText": true
       },
       "turbo": {
-        "full": false,
+        "full": true,
         "noText": true
       }
     },
     "contributions": {
       "fast": {
-        "full": false,
+        "full": true,
         "noText": true
       },
       "turbo": {
-        "full": false,
+        "full": true,
         "noText": true
       }
     },
     "circuit": {
       "fast": {
-        "full": false,
+        "full": true,
         "noText": true
       },
       "turbo": {
-        "full": false,
+        "full": true,
         "noText": true
       }
     },
@@ -184,11 +184,11 @@
     },
     "code-city": {
       "fast": {
-        "full": false,
+        "full": true,
         "noText": true
       },
       "turbo": {
-        "full": false,
+        "full": true,
         "noText": true
       }
     },
@@ -324,11 +324,11 @@
     },
     "ascent": {
       "fast": {
-        "full": false,
+        "full": true,
         "noText": true
       },
       "turbo": {
-        "full": false,
+        "full": true,
         "noText": true
       }
     },
@@ -344,11 +344,11 @@
     },
     "impasto": {
       "fast": {
-        "full": false,
+        "full": true,
         "noText": true
       },
       "turbo": {
-        "full": false,
+        "full": true,
         "noText": true
       }
     },

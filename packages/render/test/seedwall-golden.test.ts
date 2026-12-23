@@ -1,8 +1,9 @@
 // The golden test (stage 2): every Seedwall generator's default SVG at 1920x1080, rendered by
 // `@pigment/render/svg` in Fast and Turbo, against resvg as Seedwall's server ran it (resvg-js
-// with Seedwall's fonts: src/lib/server/rasterize.ts), and against resvg with no fonts (text drawn
-// by neither side, so what remains is the reader and the renderer). Each comparison is held to the
-// stage 1 bar.
+// with Seedwall's fonts: src/lib/server/rasterize.ts; Pigment with the same fonts given to
+// `registerFont`, in the same order), and against resvg with no fonts (Pigment with none either:
+// text drawn by neither side, so what remains is the reader and the renderer). Each comparison is
+// held to the stage 1 bar.
 //
 // It is a ratchet over seedwall-golden.json, which records which generator meets the bar in each
 // comparison: a generator that met it and no longer does fails the test (a regression), and one
@@ -20,7 +21,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Resvg } from "@resvg/resvg-js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { PigmentApi } from "../src/load";
-import { loadSvg, renderSvgWith } from "../src/svg";
+import { loadSvg, registerFontWith, renderSvgWith } from "../src/svg";
 import { fidelity, meetsBar, requireWasm, showFidelity } from "./helpers";
 
 type Verdict = { full: boolean; noText: boolean };
@@ -71,20 +72,24 @@ describe.skipIf(!has)("Seedwall golden images, 1920x1080", () => {
   });
 
   it("renders every generator and compares it with resvg", () => {
-    for (const g of gens) {
-      const svg = svgOf(g);
-      const full = resvg(svg, true);
-      const plain = resvg(svg, false);
-      const v = {} as { fast: Verdict; turbo: Verdict };
-      for (const quality of ["fast", "turbo"] as const) {
-        const r = renderSvgWith(api, svg, { quality, output: "rgba" });
-        expect([r.width, r.height], g.id).toEqual([W, H]);
-        const ff = fidelity(r.bytes, full, W), fp = fidelity(r.bytes, plain, W);
-        v[quality] = { full: meetsBar(ff), noText: meetsBar(fp) };
-        if (!v[quality].noText) notes.push(`${g.id} ${quality} (no text): ${showFidelity(fp)}`);
+    // With the fonts, then without (the instance keeps fonts until fontsClear).
+    for (const withFonts of [true, false]) {
+      api.fontsClear();
+      if (withFonts) for (const f of fontFiles) registerFontWith(api, readFileSync(f));
+      for (const g of gens) {
+        const svg = svgOf(g);
+        const want = resvg(svg, withFonts);
+        const v = (got[g.id] ??= { fast: { full: false, noText: false }, turbo: { full: false, noText: false } });
+        for (const quality of ["fast", "turbo"] as const) {
+          const r = renderSvgWith(api, svg, { quality, output: "rgba" });
+          expect([r.width, r.height], g.id).toEqual([W, H]);
+          const f = fidelity(r.bytes, want, W);
+          v[quality][withFonts ? "full" : "noText"] = meetsBar(f);
+          if (!meetsBar(f)) notes.push(`${g.id} ${quality} (${withFonts ? "with" : "no"} text): ${showFidelity(f)}`);
+        }
       }
-      got[g.id] = v;
     }
+    api.fontsClear();
   }, 600_000);
 
   it("matches seedwall-golden.json (no regressions, improvements recorded)", () => {
@@ -98,6 +103,7 @@ describe.skipIf(!has)("Seedwall golden images, 1920x1080", () => {
     const now: Golden = { seedwall: sha, size: `${W}x${H}`, generators: got };
     if (update) {
       writeFileSync(GOLDEN, JSON.stringify(now, null, 2) + "\n");
+      if (process.env.GOLDEN_NOTES) console.log(notes.join("\n"));
       return;
     }
     const want = JSON.parse(readFileSync(GOLDEN, "utf8")) as Golden;
