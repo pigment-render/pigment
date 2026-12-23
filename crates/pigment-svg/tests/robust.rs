@@ -35,8 +35,6 @@ fn malformed_documents_are_errors() {
 fn unsupported_features_are_warned_and_skipped() {
     let w = warnings(&format!(
         r##"<svg {NS} width="50" height="50"><text x="1" y="9">hi</text><image href="a.png"/>
-        <pattern id="p" width="4" height="4"><rect width="2" height="2"/></pattern>
-        <rect width="10" height="10" fill="url(#p)"/>
         <filter id="f"><feOffset dx="2"/></filter><rect width="10" height="10" filter="url(#f)"/>
         <path d="M0 0L9 9" stroke="red" marker-end="url(#m)"/>
         <rect width="10" height="10" style="mix-blend-mode: multiply"/>
@@ -46,7 +44,6 @@ fn unsupported_features_are_warned_and_skipped() {
     for needle in [
         "matches no font passed in",
         "<image>",
-        "paint server <pattern>",
         "feOffset",
         "markers",
         "mix-blend-mode",
@@ -257,4 +254,24 @@ fn doctype_subset_text_with_multibyte_characters() {
         ))
         .is_ok()
     );
+}
+
+#[test]
+fn patterns_that_paint_with_each_other_or_tile_too_finely_terminate() {
+    // A paints with B, B with A: each paints the other once, then stops.
+    let svg = format!(
+        r##"<svg {NS} width="200" height="200">
+        <pattern id="a" patternUnits="userSpaceOnUse" width="10" height="10"><rect width="5" height="5" fill="url(#b)"/></pattern>
+        <pattern id="b" patternUnits="userSpaceOnUse" width="10" height="10"><rect width="5" height="5" fill="url(#a)"/></pattern>
+        <rect width="200" height="200" fill="url(#a)"/></svg>"##
+    );
+    convert(&svg).unwrap();
+    // A one-pixel tile over a 2000 px square is four million tiles: listed and skipped. (A tile
+    // under half a pixel rounds to an empty pixmap in resvg and paints nothing, here too.)
+    let w = warnings(&format!(
+        r##"<svg {NS} width="2000" height="2000">
+        <pattern id="p" patternUnits="userSpaceOnUse" width="0.6" height="0.6"><rect width="0.3" height="0.3"/></pattern>
+        <rect width="2000" height="2000" fill="url(#p)"/></svg>"##
+    ));
+    assert!(w.iter().any(|x| x.contains("tiles")), "{w:?}");
 }

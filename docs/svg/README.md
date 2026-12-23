@@ -19,7 +19,7 @@ converts. What the reader does not support is skipped and listed in `Converted::
 lossy list (`strict: true` in `@pigment/render/svg` rejects on it, code "unsupported", so a host
 can fall back). `Converted::warnings` holds those and also notes that lose nothing a browser
 would draw: invalid values skipped as the spec skips them, unknown elements, missing `use`
-targets and reference cycles, a filter region under rotation taken as its bounding box. It does
+targets and reference cycles, an anisotropic blur averaged. It does
 not panic, on any resvg test, any truncation of a document (`tests/robust.rs`), or the mutation
 fuzzer's documents (`tests/fuzz.rs`: the fixtures and a Seedwall-like document, mutated byte by
 byte and by structure, each converted and rendered in Fast, Exact and Turbo and as a strip;
@@ -265,10 +265,16 @@ What it admits (Workers Free: 10 ms with 0.7 headroom, so 7 ms of Cloudflare CPU
 
 | Margin | Strips allowed | Turbo 1200x630 | Turbo 1080p | Fast 1200x630 | Fast 1080p |
 |---|---|---|---|---|---|
-| the model's | 16 | 10 of 37 | 4 of 37 | 11 of 37 | 10 of 37 |
-| the model's | 34 (all 32-row bands of 1080p) | 10 of 37 | 9 of 37 | 12 of 37 | 10 of 37 |
-| each generator's own | 16 | 13 of 37 | 11 of 37 | 14 of 37 | 11 of 37 |
-| each generator's own | 34 | 14 of 37 | 12 of 37 | 14 of 37 | 12 of 37 |
+| the model's | 16 | 9 of 37 | 3 of 37 | 10 of 37 | 9 of 37 |
+| the model's | 34 (all 32-row bands of 1080p) | 9 of 37 | 8 of 37 | 11 of 37 | 9 of 37 |
+| each generator's own | 16 | 12 of 37 | 10 of 37 | 13 of 37 | 10 of 37 |
+| each generator's own | 34 | 13 of 37 | 11 of 37 | 13 of 37 | 11 of 37 |
+
+That is one fewer everywhere than before general patterns: pixel-dither was admitted while its
+pattern was skipped. Drawn, it meets the bar, but its tiles are about 40,000 draws, whose read
+takes 20 to 36 ms in WASM, so the guard rejects it. The model is not refitted for it: it
+predicts pixel-dither's strips at about three times their time or more, and a refit loosened
+every generator's margin.
 
 The rest are over the budget even in the most strips. Measured from commands in WASM, flow-field,
 seed-head, dhruva and sudarshan fit (1.1 to 2.1 ms local at 1200x630 in 16 strips) but the margin
@@ -294,16 +300,19 @@ once, would cut terminal's read (shaping is about a quarter of it, outlines a se
 | Gradients | `linearGradient`, `radialGradient` (fx, fy), `gradientUnits`, `gradientTransform`, `spreadMethod`, stops (offset, colour, opacity), `href` inheritance with cycle checks |
 | Clipping and masks | `clipPath` (both units, `clip-rule`, transforms, nested `clip-path`), `mask` (both units, `maskContentUnits`, luminance) |
 | Filters | `feGaussianBlur`; `feTurbulence`; `feColorMatrix` before a blur; the turbulence graph Seedwall's nebula uses; filter units, regions and `primitiveUnits` |
-| Patterns | one case: a user-space tile holding a rect filtered by `feTurbulence` (and an optional `feColorMatrix`), which is film grain |
+| Patterns | `pattern` fills and strokes: `patternUnits`, `patternContentUnits`, `viewBox` and `preserveAspectRatio`, `patternTransform`, `overflow`, `href` inheritance, patterns inside patterns (see Patterns); film grain (a tile holding a turbulence-filtered rect) as Pigment's `Grain` op |
 | Text | Latin `text`, `tspan` and `a` with the fonts passed in (see Text) |
 
 Not supported, each listed in `unsupported`: text without a font passed in (and what Text, above,
-lists), `image`, `marker` and the `marker-*` properties, `pattern`
-in general, `foreignObject`, filter primitives other than the ones above, filter functions such
+lists), `image`, `marker` and the `marker-*` properties, a pattern of over 20,000 tiles for
+one shape, `foreignObject`, filter primitives other than the ones above, filter functions such
 as `blur(2)`, filter primitive subregions, `fr` on radial gradients, `context-fill`/`context-stroke`, `paint-order`,
 `mix-blend-mode` and `isolation`, `mask-type: alpha`, and `stroke-miterlimit` other than 4.
 Approximated, each a note in `warnings` only: `shape-rendering` (always antialiased), anisotropic
-or one-axis blur (averaged), and filter and mask regions under rotation (their bounding box).
+or one-axis blur (averaged), and mask regions under rotation (their bounding box). A filter region
+under rotation or skew is its device bounding box, as in resvg 0.41, which filters in device space
+too: an isotropic blur in a rotated group matches resvg byte for byte in Exact
+(`svg-filter-transform.test.ts`).
 
 ## How SVG maps onto Pigment
 
@@ -324,6 +333,19 @@ or one-axis blur (averaged), and filter and mask regions under rotation (their b
   filtered content. A lone `feTurbulence` is the one-layer case.
 - **Film grain**: a `pattern` fill whose tile is a turbulence-filtered rect becomes Pigment's
   `Grain` op over the filled shape.
+- **Patterns** (any other): Pigment has no image paint, so the tile's content is drawn again at
+  every tile position the painted shape reaches on the canvas, as geometry, inside a group masked by
+  the shape (fill or stroke). The tile's period is resvg's: resvg renders the tile into a pixmap of
+  `round(width x sx)` by `round(height x sy)` pixels (sx and sy: tiny-skia's scale of the shape's
+  transform times `patternTransform`) and repeats it, so the period in pattern space is
+  `round(width x sx) / sx`, and the content is clipped to it (each tile gets a clip only when its
+  content reaches past the tile). A tile under half a pixel paints nothing, as in resvg. Over 20,000
+  tiles for one shape is listed as unsupported. Where the tile's device transform is a translation,
+  resvg samples its pixmap at nearest and the two agree exactly (pixel-dither: 65 to 68 dB). Under
+  rotation or a non-integer offset resvg samples bicubically, which softens every tile edge (a
+  rotated checker: 42 dB); and where content crosses the tile's border at an angle, tiny-skia
+  anti-aliases the few rows its pixmap clips differently. `svg-pattern.test.ts` holds 14 cases
+  to resvg-js.
 - **Gradients** are resolved through `href` chains to Pigment linear or radial paints with the
   gradient transform folded in. A gradient that cannot be drawn (no stops, an empty bounding box)
   uses the paint's fallback, as resvg does.

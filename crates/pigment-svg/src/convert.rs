@@ -33,6 +33,7 @@ use pigment_render::cmd::{
 
 use crate::css::{self, Rule};
 
+mod pattern;
 mod text;
 use crate::values::{self, Length, Rgba, Tf, Unit};
 use crate::xml::{Document, NodeId};
@@ -271,6 +272,8 @@ pub struct Converter<'d, 'a> {
     /// The fonts text is laid out with, and the faces each font request resolved to.
     fonts: &'d [pigment_font::Face],
     font_cache: HashMap<text::FontKey, Option<usize>>,
+    /// The patterns being painted, innermost last (a pattern cannot paint with itself).
+    patterns: Vec<NodeId>,
     ids: HashMap<&'d str, NodeId>,
     rules: Vec<Rule>,
     warnings: BTreeSet<String>,
@@ -318,6 +321,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             doc,
             fonts,
             font_cache: HashMap::new(),
+            patterns: Vec::new(),
             ids,
             rules,
             warnings,
@@ -900,9 +904,9 @@ impl<'d, 'a> Converter<'d, 'a> {
             "g" | "a" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline"
             | "polygon" | "use" | "svg" | "switch" | "text" => {}
             // Not rendered directly, or nothing to draw.
-            "defs" | "linearGradient" | "radialGradient" | "clipPath" | "mask" | "filter"
-            | "symbol" | "style" | "title" | "desc" | "metadata" | "stop" => return,
-            "image" | "pattern" | "marker" | "foreignObject" => {
+            "defs" | "linearGradient" | "radialGradient" | "pattern" | "clipPath" | "mask"
+            | "filter" | "symbol" | "style" | "title" | "desc" | "metadata" | "stop" => return,
+            "image" | "marker" | "foreignObject" => {
                 self.warn(format!("unsupported element <{name}>"));
                 return;
             }
@@ -1432,6 +1436,15 @@ impl<'d, 'a> Converter<'d, 'a> {
             if let Some(g) = self.grain_fill(&style.fill) {
                 let opacity = (style.fill_opacity * fold) as f32;
                 self.grain(b, g, opacity, &shape, ctm);
+            } else if let Some(pid) = self.pattern_of(&style.fill) {
+                if let Some(area) = shape_bounds(&shape, &Tf::IDENTITY)
+                    && finite_draw(&shape, &Paint::Solid([1.0; 4]), &opts, None)
+                {
+                    let m = shape.clone();
+                    let mask =
+                        move |b: &mut SceneBuilder| b.fill(m.clone(), Paint::Solid([1.0; 4]), opts);
+                    self.pattern(b, pid, style.fill_opacity * fold, bbox, area, ctm, &mask);
+                }
             } else if let Some(p) = self.paint(&style.fill, style.fill_opacity, style, bbox) {
                 if finite_draw(&shape, &p, &opts, None) {
                     b.fill(shape.clone(), p, opts);
@@ -1462,7 +1475,25 @@ impl<'d, 'a> Converter<'d, 'a> {
                 cap: style.linecap,
                 join: style.linejoin,
             };
-            if let Some(p) = self.paint(&style.stroke, style.stroke_opacity, style, bbox) {
+            if let Some(pid) = self.pattern_of(&style.stroke) {
+                if let Some(area) = shape_bounds(&shape, &Tf::IDENTITY)
+                    && finite_draw(&shape, &Paint::Solid([1.0; 4]), &opts, Some(&stroke_style))
+                {
+                    // Joins and caps reach at most the miter limit (4) times half the width.
+                    let g = width * 2.0;
+                    let area = Rect::new(
+                        area.x0 - g,
+                        area.y0 - g,
+                        area.w() + 2.0 * g,
+                        area.h() + 2.0 * g,
+                    );
+                    let (m, ss, o) = (shape.clone(), stroke_style.clone(), opts);
+                    let mask = move |b: &mut SceneBuilder| {
+                        b.stroke(m.clone(), Paint::Solid([1.0; 4]), ss.clone(), o)
+                    };
+                    self.pattern(b, pid, style.stroke_opacity * fold, bbox, area, ctm, &mask);
+                }
+            } else if let Some(p) = self.paint(&style.stroke, style.stroke_opacity, style, bbox) {
                 if finite_draw(&shape, &p, &opts, Some(&stroke_style)) {
                     b.stroke(shape, p, stroke_style, opts);
                 } else {
@@ -1627,6 +1658,15 @@ impl<'d, 'a> Converter<'d, 'a> {
         }
         let mask = |b: &mut SceneBuilder| b.fill(shape.clone(), Paint::Solid([1.0; 4]), opts);
         b.group(GroupOpts::default(), Some(&mask), draw);
+    }
+
+    /// The pattern `spec` names, if it names one.
+    fn pattern_of(&self, spec: &PaintSpec) -> Option<NodeId> {
+        let PaintSpec::Url(id, _) = spec else {
+            return None;
+        };
+        let t = *self.ids.get(id.as_str())?;
+        (self.doc.name(t) == "pattern").then_some(t)
     }
 
     /// Resolve a paint for a shape with bounding box `bbox`. `None` draws nothing.
@@ -2028,17 +2068,16 @@ impl<'d, 'a> Converter<'d, 'a> {
                         } else {
                             (sx, sy)
                         };
-                        let (kx, ky) = ctm.scales();
+                        // resvg scales each deviation by tiny-skia's Transform::get_scale and
+                        // blurs along the device axes, over the device box of the filter region
+                        // (rotated or not), as this does.
+                        let [ta, tb, tc, td, _, _] = ctm.0;
+                        let (kx, ky) = (ta.hypot(tc), tb.hypot(td));
                         let (dx, dy) = (sx * prim_scale.0 * kx, sy * prim_scale.1 * ky);
                         if (dx - dy).abs() > 1e-3 * dx.max(dy) {
                             self.note("unsupported anisotropic blur (averaged)");
                         }
                         blur = (dx * dy).sqrt();
-                        if !ctm.is_axis_aligned() {
-                            self.note(
-                                "filter region under rotation is approximated by its bounding box",
-                            );
-                        }
                     }
                     _ => {
                         self.warn("unsupported filter chain");
