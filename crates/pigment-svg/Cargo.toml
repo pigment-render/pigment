@@ -7,6 +7,7 @@ description = "Pigment's SVG reader (proof of concept): SVG text to a Pigment co
 
 [dependencies]
 pigment-render = { path = "../pigment-render" }
+pigment-font = { path = "../pigment-font" }
 
 [dev-dependencies]
 # Test oracle only: the fidelity tests and the suite runner compare against resvg.
