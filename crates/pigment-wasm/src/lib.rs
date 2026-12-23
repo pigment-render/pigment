@@ -410,13 +410,13 @@ mod svg {
             }
             3 => pigment_render::render_png_strip(&c.commands, q, &[], alpha, encode, (y0, y1))
                 .map_err(|e| internal(e.to_string()))?,
-            4 => pigment_render::cost::features(&c.commands)
+            4 => pigment_render::cost::features(&c.commands, q)
                 .map_err(|e| internal(e.to_string()))?
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect(),
             _ => {
-                let costs = pigment_render::cost::strip_features(&c.commands, y0, y1)
+                let costs = pigment_render::cost::strip_features(&c.commands, y0, y1, q)
                     .map_err(|e| internal(e.to_string()))?;
                 let costs = costs.iter().flatten().flat_map(|v| v.to_le_bytes());
                 if out == 5 {
@@ -649,14 +649,14 @@ mod tests {
             render_png_strip_flat(&c.commands, 2, &[], &[], 1, false, (10, 30)).unwrap()
         );
         let (.., cost) = split(&run(4, 2, 1, false, (0, 0)).unwrap());
-        let want: Vec<u8> = pigment_render::cost::features(&c.commands)
+        let want: Vec<u8> = pigment_render::cost::features(&c.commands, Quality::Turbo)
             .unwrap()
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
         assert_eq!(cost, want);
         let (.., strips) = split(&run(5, 2, 1, false, (3, 8)).unwrap());
-        let want: Vec<u8> = pigment_render::cost::strip_features(&c.commands, 3, 8)
+        let want: Vec<u8> = pigment_render::cost::strip_features(&c.commands, 3, 8, Quality::Turbo)
             .unwrap()
             .iter()
             .flatten()

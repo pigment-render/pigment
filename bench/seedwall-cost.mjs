@@ -14,7 +14,10 @@
 //   node bench/seedwall-cost.mjs            # measures, fits, writes svg-cost-model.ts
 //   node bench/seedwall-cost.mjs --refit    # fits again from bench/out/seedwall-cost.json
 //   node bench/seedwall-cost.mjs --refeature  # recomputes the features with this build, keeps the times
-// Env: SEEDWALL_DIR, GENERATORS (comma list), RUNS (default 1 timed run after 1 warm-up; the median when more).
+//   GENERATORS=a,b RUNS=5 STAT=min node bench/seedwall-cost.mjs --merge
+//                                           # measures only those generators, keeps the rest's times
+// Env: SEEDWALL_DIR, GENERATORS (comma list), RUNS (default 1 timed run after 1 warm-up; the median when
+// more), STAT (median, or min: the fastest run, which load on a busy machine cannot inflate).
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
@@ -27,6 +30,7 @@ const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 const OUT = here("./out/seedwall-cost.json");
 const MODEL = here("../packages/render/src/svg-cost-model.ts");
 const RUNS = Number(process.env.RUNS ?? 1);
+const stat = process.env.STAT === "min" ? (t) => Math.min(...t) : median;
 const SIZES = [[1920, 1080], [1200, 630], [1179, 2556]];
 const KS = [1, 4, 16];
 const QUALITIES = ["turbo", "fast"];
@@ -44,8 +48,8 @@ const enc = new TextEncoder();
 const featureCount = wasm.svgFlat(enc.encode('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'), 4, "fast", "speed", false).bytes.length;
 const MOST = Math.max(...KS);
 /** The features of the strips measured: `{ "k/i": [...] }` for strip i of k (strip_features). */
-function stripFeatures(bytes, h) {
-  const v = wasm.svgFlat(bytes, 5, "fast", "speed", false, false, MOST, 32).bytes;
+function stripFeatures(bytes, h, q) {
+  const v = wasm.svgFlat(bytes, 5, q, "speed", false, false, MOST, 32).bytes;
   const out = {};
   let at = 0;
   for (let k = 1; k <= MOST; k++) {
@@ -77,7 +81,7 @@ else if (args.has("--refeature")) {
     s.features = Array.from(wasm.svgFlat(bytes, 4, "fast", "speed", false).bytes);
     s.svgBytes = bytes.length;
     s.commandBytes = wasm.svgFlat(bytes, 0, "fast", "speed", false).bytes.length;
-    s.stripFeatures = stripFeatures(bytes, s.h);
+    s.stripFeatures = Object.fromEntries(QUALITIES.map((q) => [q, stripFeatures(bytes, s.h, q)]));
   }
   data.featureCount = featureCount;
   writeFileSync(OUT, JSON.stringify(data) + "\n");
@@ -99,10 +103,10 @@ else if (args.has("--refeature")) {
             f();
             if (i > 0) t.push(performance.now() - s);
           }
-          return +median(t).toFixed(3);
+          return +stat(t).toFixed(3);
         };
         const read = timed(() => wasm.svgFlat(bytes, 0, "fast", "speed", false));
-        const rec = { id: gen.id, preset: preset ?? "", w, h, features, stripFeatures: stripFeatures(bytes, h), svgBytes: bytes.length, commandBytes: cmds.length, read, strips: {} };
+        const rec = { id: gen.id, preset: preset ?? "", w, h, features, stripFeatures: Object.fromEntries(QUALITIES.map((q) => [q, stripFeatures(bytes, h, q)])), svgBytes: bytes.length, commandBytes: cmds.length, read, strips: {} };
         for (const q of QUALITIES)
           for (const k of KS) {
             const all = splitRows(h, k);
@@ -114,7 +118,7 @@ else if (args.has("--refeature")) {
                 api.renderPngStrip(cmds, q, [], "speed", false, y0, y1);
                 if (i > 0) t.push(performance.now() - s);
               }
-              return +median(t).toFixed(3);
+              return +stat(t).toFixed(3);
             });
             rec.strips[`${q}/${k}`] = times;
             rec.counts = { ...rec.counts, [k]: all.length };
@@ -122,6 +126,19 @@ else if (args.has("--refeature")) {
         scenes.push(rec);
         console.error(`${gen.id} ${preset ?? "(defaults)"} ${w}x${h}: read ${read} ms, turbo 1 strip ${rec.strips["turbo/1"][0]} ms, 16 strips worst ${Math.max(...rec.strips["turbo/16"])} ms`);
       }
+  if (args.has("--merge")) {
+    // Only the generators measured now are replaced; the rest keep their times (their features
+    // recomputed with this build).
+    const old = JSON.parse(readFileSync(OUT, "utf8"));
+    const now = new Set(scenes.map((s) => s.id));
+    for (const s of old.scenes.filter((s) => !now.has(s.id))) {
+      const gen = GENERATORS.find((g) => g.id === s.id);
+      const bytes = enc.encode(renderWallpaper(gen, resolveParams(gen, s.preset || undefined), { w: s.w, h: s.h }));
+      s.features = Array.from(wasm.svgFlat(bytes, 4, "fast", "speed", false).bytes);
+      s.stripFeatures = Object.fromEntries(QUALITIES.map((q) => [q, stripFeatures(bytes, s.h, q)]));
+      scenes.push(s);
+    }
+  }
   data = { date: new Date().toISOString(), runs: RUNS, featureCount, scenes };
   mkdirSync(here("./out"), { recursive: true });
   writeFileSync(OUT, JSON.stringify(data) + "\n");
@@ -130,7 +147,7 @@ else if (args.has("--refeature")) {
 // pigment_render::cost::NAMES, in order (checked against the build's feature count).
 const NAMES = ["one", "draws", "segments", "groups", "canvas_mp", "drawn_mp", "group_mp", "blur_full_mp", "blur_grid_mp", "noise_mp", "noise_grid_mp", "grain_mp", "fill_segments", "stroke_segments", "hairline_segments"];
 if (data.featureCount !== NAMES.length) throw new Error(`the build has ${data.featureCount} cost features, this script knows ${NAMES.length}`);
-if (!data.scenes.every((s) => s.stripFeatures)) throw new Error("the data has no strip features: run with --refeature");
+if (!data.scenes.every((s) => s.stripFeatures?.turbo)) throw new Error("the data has no strip features per quality: run with --refeature");
 const EFFECTS = ["blur_full_mp", "blur_grid_mp", "noise_mp", "noise_grid_mp", "grain_mp"];
 const effects = (s) => EFFECTS.some((n) => s.features[NAMES.indexOf(n)] > 0);
 
@@ -201,7 +218,7 @@ function points(scenes, q) {
   for (const s of scenes)
     for (const k of KS) {
       const n = s.counts[k];
-      sampled(n).forEach((i, j) => out.push({ s, k, ms: s.strips[`${q}/${k}`][j], f: s.stripFeatures[`${k}/${i}`] }));
+      sampled(n).forEach((i, j) => out.push({ s, k, ms: s.strips[`${q}/${k}`][j], f: s.stripFeatures[q][`${k}/${i}`] }));
     }
   return out;
 }

@@ -1043,7 +1043,7 @@ pub(crate) fn smooth(op: &Op, user: geom::Transform, ctx: &Ctx) -> bool {
                 // On Fast's own grid; the children are drawn there, whatever they are.
                 return mask_ok
                     && admits(opts.blur)
-                    && fast::coarse(opts, children)
+                    && fast::coarse(opts, children, false)
                     && group_uncut(opts, children, user, ctx);
             }
             let holds = opts.region.is_none_or(|r| {

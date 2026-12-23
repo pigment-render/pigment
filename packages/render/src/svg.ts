@@ -231,9 +231,9 @@ export interface SvgCost {
 }
 
 /** Reads `svg` and measures its work, without rendering. */
-export function svgCost(api: PigmentApi, svg: string): SvgCost {
+export function svgCost(api: PigmentApi, svg: string, quality: "fast" | "turbo" = "fast"): SvgCost {
   return guard(() => {
-    const r = api.svg(textArg(svg), 4, "fast", "speed", false);
+    const r = api.svg(textArg(svg), 4, quality, "speed", false);
     const v = r.bytes as Float64Array;
     if (v.length !== COST_MODEL.names.length) throw new PigmentSvgError("internal", `svg internal: ${v.length} cost features, the model has ${COST_MODEL.names.length}`);
     const features: Record<string, number> = {};
@@ -280,9 +280,9 @@ export interface SvgPlan {
 }
 
 /** The command buffer of `svg`, with the cost features of every strip of splitRows(height, k) for k from 1 to `most`, in that order: one read. */
-function stripCosts(api: PigmentApi, svg: string, most: number): { cost: SvgCost; strips: Record<string, number>[]; commands: Uint8Array } {
+function stripCosts(api: PigmentApi, svg: string, most: number, quality: "fast" | "turbo"): { cost: SvgCost; strips: Record<string, number>[]; commands: Uint8Array } {
   return guard(() => {
-    const r = api.svg(textArg(svg), 6, "fast", "speed", false, [most, 32]);
+    const r = api.svg(textArg(svg), 6, quality, "speed", false, [most, 32]);
     const v = r.costs;
     const n = COST_MODEL.names.length;
     if (!v || v.length % n !== 0 || v.length === 0) throw new PigmentSvgError("internal", `svg internal: ${v?.length ?? 0} strip cost values, not a multiple of ${n}`);
@@ -320,12 +320,13 @@ function predictRead(svgBytes: number, commandBytes: number): number {
  * CPU. A prediction, not a promise: the host still falls back when a request is stopped for CPU.
  */
 export function planSvg(api: PigmentApi, svg: string, opts: PlanOptions = {}): SvgPlan {
-  const model = COST_MODEL[opts.quality ?? "turbo"];
+  const quality = opts.quality ?? "turbo";
+  const model = COST_MODEL[quality];
   const budget = (opts.budgetMs ?? 10) * (opts.headroom ?? 0.7);
   const cf = opts.cfFactor ?? COST_MODEL.cfFactor;
   const maxStrips = Math.max(1, Math.min(64, Math.floor(opts.maxStrips ?? 16)));
   const text = textArg(svg);
-  const { cost, strips, commands } = stripCosts(api, text, maxStrips);
+  const { cost, strips, commands } = stripCosts(api, text, maxStrips, quality);
   const read = predictRead(new TextEncoder().encode(text).length, commands.length) * COST_MODEL.read.margin * cf;
   if (read > budget) throw new PigmentSvgError("budget", `svg budget: predicted ${read.toFixed(1)} ms of CPU to read the SVG, over ${budget.toFixed(1)} ms`);
   const margin = opts.margin ?? model.margin;

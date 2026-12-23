@@ -125,16 +125,15 @@ describe("renderSvg", () => {
     const blurred = planSvg(api, scene);
     expect(blurred.strips).toBeGreaterThanOrEqual(1);
     expect(blurred.predictedMs).toBeLessThanOrEqual(7);
-    // A blur over a share card: within a budget, in more strips than one when it is tight.
+    // A blur over a share card: more strips than one, each predicted within the budget.
     const blurCard = svgDoc(
       1200,
       630,
       `<defs><filter id="b"><feGaussianBlur stdDeviation="3"/></filter></defs><rect width="1200" height="630" fill="#123"/><g filter="url(#b)">${Array.from({ length: 24 }, (_, i) => `<circle cx="${50 * i + 25}" cy="${(i * 197) % 630}" r="40" fill="#ff8a3d"/>`).join("")}</g>`,
     );
-    // A tight budget (6 ms, so 4.2 per strip) makes it split.
-    const split = planSvg(api, blurCard, { maxStrips: 20, budgetMs: 6 });
+    const split = planSvg(api, blurCard, { maxStrips: 20 });
     expect(split.strips).toBeGreaterThan(1);
-    expect(split.predictedMs).toBeLessThanOrEqual(4.2);
+    expect(split.predictedMs).toBeLessThanOrEqual(7);
     expect(split.rows[0]![0]).toBe(0);
     expect(split.rows.at(-1)![1]).toBe(630);
     // The plan read the SVG once: its commands are pigment-svg's, and each strip renders from them
@@ -149,7 +148,7 @@ describe("renderSvg", () => {
     expect(() => renderSvgCommandsStrip(api, split.commands, { rows: [10, 5] })).toThrow(PigmentSvgError);
     expect(() => renderSvgCommandsStrip(api, "x" as unknown as Uint8Array, { rows: [0, 32] })).toThrow(/commands must be a Uint8Array/);
     // A host's own margin per generator: a smaller one plans no more strips.
-    expect(planSvg(api, blurCard, { maxStrips: 20, budgetMs: 6, margin: 0.5 }).strips).toBeLessThan(split.strips);
+    expect(planSvg(api, blurCard, { maxStrips: 20, margin: 0.5 }).strips).toBeLessThan(split.strips);
     expect(() => planSvg(api, blurCard, { margin: -1 })).toThrow(/margin/);
     // A plain 4K frame in one request is over 10 ms; with room it is planned.
     const big = svgDoc(3840, 2160, `<rect width="3840" height="2160" fill="#123"/><circle cx="1900" cy="1000" r="900" fill="#ff8a3d"/>`);

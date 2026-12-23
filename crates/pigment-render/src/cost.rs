@@ -46,8 +46,8 @@ const AREAS: std::ops::Range<usize> = 4..12;
 /// area once per octave, and `noise_grid_mp` the same for sources whose every layer is blurred,
 /// which Fast and Turbo sample on a cell grid (nebula's clouds: far cheaper per pixel than
 /// unblurred noise such as film grain on a full-frame rect); `grain_mp` is the canvas area a tiled grain op covers.
-pub fn features(cmds: &[u8]) -> Result<[f64; COUNT], cmd::DecodeError> {
-    let work = Work::of(cmds)?;
+pub fn features(cmds: &[u8], quality: crate::Quality) -> Result<[f64; COUNT], cmd::DecodeError> {
+    let work = Work::of(cmds, quality)?;
     Ok(work.strip((0, work.height)))
 }
 
@@ -56,13 +56,16 @@ pub fn features(cmds: &[u8]) -> Result<[f64; COUNT], cmd::DecodeError> {
 /// strips of 1, then of 2, and so on, in row order (`k` strips each, fewer when the height has
 /// fewer than `k` multiples of `align`). A strip's areas are the parts of each layer and draw a
 /// strip render makes in Fast and Turbo: its rows and the guard rows around them, and in a layer
-/// with effects the effect's reach around those (layers on Fast's coarse grid are made whole).
+/// with effects the effect's reach around those (on Fast's and Turbo's coarse grid, the blur's
+/// cells are made whole and the full-resolution layer only on those rows). The features differ by
+/// `quality` where Turbo puts a layer on the grid that Fast does not ([`crate::fast::coarse`]).
 pub fn strip_features(
     cmds: &[u8],
     max_k: u32,
     align: u32,
+    quality: crate::Quality,
 ) -> Result<Vec<[f64; COUNT]>, cmd::DecodeError> {
-    let work = Work::of(cmds)?;
+    let work = Work::of(cmds, quality)?;
     let mut out = Vec::new();
     for k in 1..=max_k {
         for rows in split_rows(work.height, k, align) {
@@ -120,9 +123,10 @@ struct Item {
 }
 
 impl Work {
-    fn of(cmds: &[u8]) -> Result<Work, cmd::DecodeError> {
+    fn of(cmds: &[u8], quality: crate::Quality) -> Result<Work, cmd::DecodeError> {
         let scene = cmd::decode(cmds)?;
         let mut w = Walk {
+            turbo: quality == crate::Quality::Turbo,
             canvas: (scene.width as f64, scene.height as f64),
             view: (scene.view_x as f64, scene.view_y as f64),
             counts: [1.0, 0.0, 0.0, 0.0],
@@ -187,6 +191,8 @@ impl Work {
 }
 
 struct Walk {
+    /// Turbo's coarse grid ([`crate::fast::coarse`]).
+    turbo: bool,
     canvas: (f64, f64),
     view: (f64, f64),
     counts: [f64; 4],
@@ -297,28 +303,34 @@ impl Walk {
                 } => {
                     self.counts[3] += 1.0;
                     // A layer in a strip: its rows the parent needs, grown by the effect's reach
-                    // and the guard (`crate::render::window_cut`); Fast's coarse-grid layers whole.
-                    // Fast's coarse grid (`crate::fast::coarse`): the blur on cells, the layer
-                    // whole; otherwise the blur at full resolution.
-                    let coarse = crate::fast::coarse(opts, children);
-                    let by = if coarse {
-                        f64::INFINITY
+                    // and the guard (`crate::render::window_cut`). On the coarse grid
+                    // (`crate::fast::coarse`) the blur runs on every cell, the children are drawn
+                    // into the cells within the blur's reach and two cells more
+                    // (`crate::fast::strip_cells`), and the full-resolution layer (and its mask)
+                    // only on the rows the parent needs; otherwise the blur at full resolution.
+                    let coarse = crate::fast::coarse(opts, children, self.turbo);
+                    let guard = f64::from(crate::render::STRIP_GUARD);
+                    let margin = f64::from(crate::layer::effect_margin(opts)) + guard;
+                    // The rows each part is grown by: the layer, the blur, the children.
+                    let (layer, blur, drawn) = if coarse {
+                        let cells = (2 + crate::fast::PASS_CELLS) as f64
+                            * crate::fast::step(opts.blur) as f64;
+                        (guard, f64::INFINITY, margin + cells)
                     } else {
-                        f64::from(crate::layer::effect_margin(opts))
-                            + f64::from(crate::render::STRIP_GUARD)
+                        (margin, margin, margin)
                     };
                     let region = Some(self.region(&opts.region));
-                    self.grown(by, |w| {
+                    self.grown(layer, |w| {
                         w.push(6, region);
-                        if opts.blur > 0.0 {
-                            w.push(if coarse { 8 } else { 7 }, region);
-                        }
                         if let Some(m) = mask {
                             w.push(6, region);
                             w.ops(m);
                         }
-                        w.ops(children);
                     });
+                    if opts.blur > 0.0 {
+                        self.grown(blur, |w| w.push(if coarse { 8 } else { 7 }, region));
+                    }
+                    self.grown(drawn, |w| w.ops(children));
                 }
                 Op::NoiseLayers { opts, shape } => {
                     let max_blur = opts.layers.iter().map(|l| l.blur).fold(0.0f32, f32::max);
@@ -495,21 +507,21 @@ mod tests {
     #[test]
     fn counts_and_areas() {
         let s = crate::scenes::nebula_violet(200, 100);
-        let f = features(&s.cmds).unwrap();
+        let f = features(&s.cmds, crate::Quality::Fast).unwrap();
         assert_eq!(f[0], 1.0);
         assert!((f[4] - 0.02).abs() < 1e-12, "canvas 200 x 100 is 0.02 MP");
         assert!(f[1] > 0.0 && f[2] > 0.0 && f[9] + f[10] > 0.0, "{f:?}");
         for (v, n) in f.iter().zip(NAMES) {
             assert!(v.is_finite() && *v >= 0.0, "{n} = {v}");
         }
-        assert!(features(&s.cmds[..s.cmds.len() - 1]).is_err());
+        assert!(features(&s.cmds[..s.cmds.len() - 1], crate::Quality::Fast).is_err());
     }
 
     #[test]
     fn strips_add_up_to_at_least_the_whole() {
         let s = crate::scenes::nebula_violet(300, 200);
-        let whole = features(&s.cmds).unwrap();
-        let all = strip_features(&s.cmds, 4, 32).unwrap();
+        let whole = features(&s.cmds, crate::Quality::Fast).unwrap();
+        let all = strip_features(&s.cmds, 4, 32, crate::Quality::Fast).unwrap();
         // 1 + 2 + 3 + 4 strips (200 rows hold 7 bands of 32).
         assert_eq!(all.len(), 10);
         assert_eq!(all[0], whole);

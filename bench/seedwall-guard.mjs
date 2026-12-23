@@ -10,7 +10,7 @@
 // generators would.
 //
 //   npm run build -w @pigment/render && node bench/seedwall-guard.mjs [--measure]
-// Env: SEEDWALL_DIR, MAX_STRIPS, RUNS (default 3).
+// Env: SEEDWALL_DIR, MAX_STRIPS, RUNS (default 3), STAT (median, or min: the fastest run).
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { register } from "tsx/esm/api";
@@ -21,6 +21,8 @@ const measure = process.argv.includes("--measure");
 const perGenerator = process.argv.includes("--per-generator");
 const MAX = Number(process.env.MAX_STRIPS ?? 16);
 const RUNS = Number(process.env.RUNS ?? 3);
+// STAT=min: the fastest run instead of the median, which load on a busy machine cannot inflate.
+const stat = process.env.STAT === "min" ? (t) => Math.min(...t) : median;
 const SIZES = [[1200, 630], [1920, 1080]];
 const QUALITIES = ["turbo", "fast"];
 
@@ -54,7 +56,7 @@ for (const gen of GENERATORS) {
               renderSvgCommandsStrip(api, p.commands, { quality: q, rows });
               if (i > 0) t.push(performance.now() - s);
             }
-            worst = Math.max(worst, median(t));
+            worst = Math.max(worst, stat(t));
           }
           const t = [];
           for (let i = 0; i <= RUNS; i++) {
@@ -62,7 +64,7 @@ for (const gen of GENERATORS) {
             svgCommands(api, svg);
             if (i > 0) t.push(performance.now() - s);
           }
-          cell += ` (${(worst * COST_MODEL.cfFactor).toFixed(1)} r${(median(t) * COST_MODEL.cfFactor).toFixed(1)})`;
+          cell += ` (${(worst * COST_MODEL.cfFactor).toFixed(1)} r${(stat(t) * COST_MODEL.cfFactor).toFixed(1)})`;
         }
       } catch (e) {
         if (e?.code !== "budget") throw e;

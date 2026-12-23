@@ -227,7 +227,7 @@ fn exercise(text: &str, stats: &mut Stats) {
         return;
     };
     stats.converted += 1;
-    let _ = pigment_render::cost::features(&c.commands);
+    let _ = pigment_render::cost::features(&c.commands, pigment_render::Quality::Turbo);
     // Keep the render small: a big canvas is tested for conversion and cost only.
     if (c.width as u64) * (c.height as u64) > 256 * 256 {
         return;
