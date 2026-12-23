@@ -9,12 +9,37 @@ default or nebula builds.
 ```rust
 let c = pigment_svg::convert(&svg_text)?;          // Result<Converted, pigment_svg::Error>
 let png = pigment_render::render(&c.commands, Quality::Fast, &[])?;
-for w in &c.warnings { eprintln!("skipped: {w}"); }  // unsupported features, each once
+for w in &c.unsupported { eprintln!("not drawn: {w}"); }  // lost content, each once
 ```
 
 Malformed XML, a root that is not `svg`, and a size of 0 or over 8192 px are errors. Anything else
-converts: what the reader does not support is skipped and listed in `Converted::warnings`. It does
-not panic, on any resvg test or any truncation of a document (see `tests/robust.rs`).
+converts. What the reader does not support is skipped and listed in `Converted::unsupported`, the
+lossy list (`strict: true` in `@pigment/render/svg` rejects on it, code "unsupported", so a host
+can fall back). `Converted::warnings` holds those and also notes that lose nothing a browser
+would draw: invalid values skipped as the spec skips them, unknown elements, missing `use`
+targets and reference cycles, a filter region under rotation taken as its bounding box. It does
+not panic, on any resvg test, any truncation of a document (`tests/robust.rs`), or the mutation
+fuzzer's documents (`tests/fuzz.rs`: the fixtures and a Seedwall-like document, mutated byte by
+byte and by structure, each converted and rendered in Fast, Exact and Turbo and as a strip;
+`PIGMENT_FUZZ_ITERS` and `PIGMENT_FUZZ_SEED` set the run, CI runs 50,000 mutants on two seeds).
+
+From JS every rejection is a `PigmentSvgError` with a `code`: "invalid", "unsupported" (strict),
+"budget" (`planSvg`, below) or "internal" (a bug; a WASM trap is caught and the instance renewed).
+
+## The CPU guard
+
+`planSvg(api, svg, { budgetMs = 10 })` predicts a render's CPU time from its commands
+(`pigment_render::cost::features`: counts and bounding-box areas, no rasterising) and picks the
+fewest strips whose costliest one fits the budget on Cloudflare, or rejects with code "budget".
+The model is fitted by `bench/seedwall-cost.mjs` on Seedwall's generators (defaults and two
+presets at 1920x1080, 1200x630 and 1179x2556; 1, 4 and 16 strips) and written to
+`packages/render/src/svg-cost-model.ts`. Two limits, measured:
+
+- Blur and noise do not follow the features (the same blur features cost 13 ms in nebula and
+  110 ms in spirograph), so the model is fitted without them and a scene with any of them is
+  rejected as not predictable.
+- Strips divide the work only in Fast's and Turbo's coarse frame (a blur of 12 px or more). Any
+  other scene is drawn whole and cut, so each strip costs about what the whole render does.
 
 ## What it reads
 
@@ -30,11 +55,12 @@ not panic, on any resvg test or any truncation of a document (see `tests/robust.
 | Filters | `feGaussianBlur`; `feTurbulence`; `feColorMatrix` before a blur; the turbulence graph Seedwall's nebula uses; filter units, regions and `primitiveUnits` |
 | Patterns | one case: a user-space tile holding a rect filtered by `feTurbulence` (and an optional `feColorMatrix`), which is film grain |
 
-Not supported, each a warning: `text`, `image`, `marker` and the `marker-*` properties, `pattern`
+Not supported, each listed in `unsupported`: `text`, `image`, `marker` and the `marker-*` properties, `pattern`
 in general, `foreignObject`, filter primitives other than the ones above, filter functions such
 as `blur(2)`, filter primitive subregions, `fr` on radial gradients, `context-fill`/`context-stroke`, `paint-order`,
-`mix-blend-mode` and `isolation`, `mask-type: alpha`, `stroke-miterlimit` other than 4,
-`shape-rendering` (always antialiased), and anisotropic or one-axis blur (averaged).
+`mix-blend-mode` and `isolation`, `mask-type: alpha`, and `stroke-miterlimit` other than 4.
+Approximated, each a note in `warnings` only: `shape-rendering` (always antialiased), anisotropic
+or one-axis blur (averaged), and filter and mask regions under rotation (their bounding box).
 
 ## How SVG maps onto Pigment
 
