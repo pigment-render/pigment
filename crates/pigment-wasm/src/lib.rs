@@ -348,51 +348,73 @@ pub use svg::svg_flat;
 mod svg {
     use super::{mode, quality};
 
-    /// Converts SVG text with pigment-svg and returns, in one buffer: the canvas width and height
-    /// and the warnings' byte length (`u32` little-endian each), the warnings (UTF-8, one per line,
-    /// in pigment-svg's order), then the payload. `out` picks the payload: 0 the command buffer,
-    /// 1 a PNG, 2 premultiplied RGBA, 3 the PNG strip of rows `y0..y1`
-    /// (`pigment_render::render_png_strip`). Other modes ignore `rows`. Malformed SVG (not XML, no
-    /// `svg` root, no valid size) is an error; unsupported features are only warnings.
+    /// Converts SVG text with pigment-svg and returns, in one buffer: the canvas width and height,
+    /// the warnings' byte length, the warnings (UTF-8, one per line, sorted), the unsupported
+    /// warnings' byte length and those warnings (the ones that lost content:
+    /// `pigment_svg::Converted::unsupported`), all lengths `u32` little-endian; then the payload.
+    /// `out` picks the payload: 0 the command buffer, 1 a PNG, 2 premultiplied RGBA, 3 the PNG strip
+    /// of rows `y0..y1` (`pigment_render::render_png_strip`), 4 the cost features
+    /// (`pigment_render::cost::features`, little-endian `f64`s). Other modes ignore `rows`.
+    ///
+    /// Errors start with a code, so a host can tell them apart: `svg invalid: ` (not UTF-8, not
+    /// XML, no `svg` root, no valid size, bad mode, quality, encode or rows), `svg unsupported: `
+    /// (with `strict`, the document has unsupported features, listed after the colon and
+    /// separated by `; `), `svg internal: ` (the renderer refused what the reader wrote: a bug).
+    #[allow(clippy::too_many_arguments)]
     pub fn svg_flat(
         svg: &[u8],
         out: u32,
         q: u32,
         encode: u32,
         alpha: bool,
+        strict: bool,
         (y0, y1): (u32, u32),
     ) -> Result<Vec<u8>, String> {
-        if out > 3 {
-            return Err(
-                "svg: mode must be 0 (commands), 1 (PNG), 2 (RGBA) or 3 (a PNG strip)".into(),
-            );
+        let invalid = |m: &str| ["svg invalid: ", m].concat();
+        if out > 4 {
+            return Err(invalid(
+                "mode must be 0 (commands), 1 (PNG), 2 (RGBA), 3 (a PNG strip) or 4 (cost)",
+            ));
         }
-        let q = quality(q)?;
-        let encode = mode(encode)?;
-        let text =
-            std::str::from_utf8(svg).map_err(|_| "svg: the text is not UTF-8".to_string())?;
-        let c = pigment_svg::convert(text).map_err(|e| ["svg: ", &e.to_string()].concat())?;
+        let q = quality(q).map_err(|e| invalid(&e))?;
+        let encode = mode(encode).map_err(|e| invalid(&e))?;
+        let text = std::str::from_utf8(svg).map_err(|_| invalid("the text is not UTF-8"))?;
+        let c = pigment_svg::convert(text).map_err(|e| invalid(&e.to_string()))?;
+        if strict && !c.unsupported.is_empty() {
+            return Err(["svg unsupported: ", &c.unsupported.join("; ")].concat());
+        }
         if out == 3 && !(y0 < y1 && y1 <= c.height) {
-            return Err("svg: rows must be whole numbers with 0 <= y0 < y1 <= the height".into());
+            return Err(invalid(
+                "rows must be whole numbers with 0 <= y0 < y1 <= the height",
+            ));
         }
+        let internal = |e: String| ["svg internal: ", &e].concat();
         let payload = match out {
             0 => c.commands,
             1 => pigment_render::render_png(&c.commands, q, &[], alpha, encode)
-                .map_err(|e| e.to_string())?,
+                .map_err(|e| internal(e.to_string()))?,
             2 => {
                 pigment_render::render(&c.commands, q, &[])
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| internal(e.to_string()))?
                     .rgba
             }
-            _ => pigment_render::render_png_strip(&c.commands, q, &[], alpha, encode, (y0, y1))
-                .map_err(|e| e.to_string())?,
+            3 => pigment_render::render_png_strip(&c.commands, q, &[], alpha, encode, (y0, y1))
+                .map_err(|e| internal(e.to_string()))?,
+            _ => pigment_render::cost::features(&c.commands)
+                .map_err(|e| internal(e.to_string()))?
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
         };
         let warnings = c.warnings.join("\n");
-        let mut buf = Vec::with_capacity(12 + warnings.len() + payload.len());
+        let unsupported = c.unsupported.join("\n");
+        let mut buf = Vec::with_capacity(16 + warnings.len() + unsupported.len() + payload.len());
         for v in [c.width, c.height, warnings.len() as u32] {
             buf.extend_from_slice(&v.to_le_bytes());
         }
         buf.extend_from_slice(warnings.as_bytes());
+        buf.extend_from_slice(&(unsupported.len() as u32).to_le_bytes());
+        buf.extend_from_slice(unsupported.as_bytes());
         buf.extend_from_slice(&payload);
         Ok(buf)
     }
@@ -564,46 +586,74 @@ mod tests {
         assert!(bad.err().unwrap().contains("encode"));
     }
 
-    /// The svg export's header (size, warnings) and each payload: the commands pigment-svg
-    /// writes, and the PNG, RGBA and strip Pigment renders from them; bad input is an error.
+    /// The svg export's header (size, warnings, unsupported) and each payload: the commands
+    /// pigment-svg writes, and the PNG, RGBA, strip and cost Pigment computes from them; strict
+    /// refuses unsupported features; errors carry their code.
     #[cfg(feature = "svg")]
     #[test]
     fn svg_converts_and_renders_with_warnings() {
-        let doc = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="40" height="30" fill="#336"/><circle cx="20" cy="15" r="9" fill="#f80"/><text x="2" y="20">hi</text></svg>"##;
+        let doc = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="40" height="30" fill="#336"/><circle cx="20" cy="15" r="9" fill="#f80"/><text x="2" y="20">hi</text><path d="M0 0L5 5" transform="bogus"/></svg>"##;
         let c = pigment_svg::convert(std::str::from_utf8(doc).unwrap()).unwrap();
-        assert!(!c.warnings.is_empty(), "text is a warning");
+        assert!(c.unsupported.iter().any(|w| w.contains("text")));
+        assert!(
+            c.warnings.len() > c.unsupported.len(),
+            "the bad transform is a note"
+        );
         let split = |b: &[u8]| {
             let u = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
             let n = u(8) as usize;
             let warnings = String::from_utf8(b[12..12 + n].to_vec()).unwrap();
-            (u(0), u(4), warnings, b[12 + n..].to_vec())
+            let m = u(12 + n) as usize;
+            let unsupported = String::from_utf8(b[16 + n..16 + n + m].to_vec()).unwrap();
+            (u(0), u(4), warnings, unsupported, b[16 + n + m..].to_vec())
         };
-        let (w, h, warn, cmds) = split(&svg_flat(doc, 0, 2, 1, false, (0, 0)).unwrap());
+        let run = |out, q, e, a, rows| svg_flat(doc, out, q, e, a, false, rows);
+        let (w, h, warn, unsup, cmds) = split(&run(0, 2, 1, false, (0, 0)).unwrap());
         assert_eq!((w, h), (40, 30));
         assert_eq!(warn, c.warnings.join("\n"));
+        assert_eq!(unsup, c.unsupported.join("\n"));
         assert_eq!(cmds, c.commands);
-        let (_, _, _, png) = split(&svg_flat(doc, 1, 0, 0, true, (0, 0)).unwrap());
+        let (.., png) = split(&run(1, 0, 0, true, (0, 0)).unwrap());
         assert_eq!(
             png,
             render_png_flat(&c.commands, 0, &[], &[], 0, true).unwrap()
         );
-        let (_, _, _, rgba) = split(&svg_flat(doc, 2, 1, 0, false, (0, 0)).unwrap());
+        let (.., rgba) = split(&run(2, 1, 0, false, (0, 0)).unwrap());
         assert_eq!(rgba, render_flat(&c.commands, 1, &[], &[]).unwrap());
-        let (_, _, _, strip) = split(&svg_flat(doc, 3, 2, 1, false, (10, 30)).unwrap());
+        let (.., strip) = split(&run(3, 2, 1, false, (10, 30)).unwrap());
         assert_eq!(
             strip,
             render_png_strip_flat(&c.commands, 2, &[], &[], 1, false, (10, 30)).unwrap()
         );
+        let (.., cost) = split(&run(4, 2, 1, false, (0, 0)).unwrap());
+        let want: Vec<u8> = pigment_render::cost::features(&c.commands)
+            .unwrap()
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(cost, want);
         let err = |r: Result<Vec<u8>, String>| r.err().unwrap();
-        assert!(err(svg_flat(doc, 4, 2, 1, false, (0, 0))).contains("mode"));
-        assert!(err(svg_flat(doc, 1, 9, 1, false, (0, 0))).contains("quality"));
-        assert!(err(svg_flat(doc, 1, 2, 7, false, (0, 0))).contains("encode"));
-        assert!(err(svg_flat(&[0xff], 1, 2, 1, false, (0, 0))).contains("UTF-8"));
-        assert!(err(svg_flat(b"<svg", 1, 2, 1, false, (0, 0))).starts_with("svg: "));
-        assert!(err(svg_flat(b"<g/>", 1, 2, 1, false, (0, 0))).contains("<svg>"));
+        let strict = err(svg_flat(doc, 1, 2, 1, false, true, (0, 0)));
+        assert!(
+            strict.starts_with("svg unsupported: ") && strict.contains("text"),
+            "{strict}"
+        );
+        let clean = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>"#;
+        assert!(svg_flat(clean, 1, 2, 1, false, true, (0, 0)).is_ok());
+        for e in [
+            err(run(5, 2, 1, false, (0, 0))),
+            err(run(1, 9, 1, false, (0, 0))),
+            err(run(1, 2, 7, false, (0, 0))),
+            err(svg_flat(&[0xff], 1, 2, 1, false, false, (0, 0))),
+            err(svg_flat(b"<svg", 1, 2, 1, false, false, (0, 0))),
+            err(svg_flat(b"<g/>", 1, 2, 1, false, false, (0, 0))),
+        ] {
+            assert!(e.starts_with("svg invalid: "), "{e}");
+        }
         for rows in [(0, 0), (5, 2), (0, 31)] {
+            let e = err(run(3, 2, 1, false, rows));
             assert!(
-                err(svg_flat(doc, 3, 2, 1, false, rows)).contains("rows"),
+                e.starts_with("svg invalid: ") && e.contains("rows"),
                 "{rows:?}"
             );
         }

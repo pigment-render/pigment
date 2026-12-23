@@ -4,8 +4,17 @@
 //
 // pigment-svg converts the text to a Pigment command buffer and the renderer draws it, in one WASM
 // call. What the reader does not support (today: `text`, general `pattern`, filter primitives
-// beyond the nebula graph; docs/svg/README.md) is skipped and listed in `warnings`, never an error;
-// malformed SVG (not XML, no `<svg>` root, no valid size) rejects.
+// beyond the nebula graph; docs/svg/README.md) is skipped and listed in `unsupported` (and in
+// `warnings`, which also lists notes such as invalid values skipped as the spec skips them). With
+// `strict: true` a document with anything unsupported rejects instead, so a host can fall back.
+// Every rejection is a `PigmentSvgError` with a `code`: "invalid" (not XML, no `<svg>` root, no
+// valid size, bad options), "unsupported" (strict), "budget" (planSvg: over the CPU budget even
+// in the most strips) or "internal" (a bug: the reader wrote something the renderer refused, or
+// the WASM trapped; the instance is replaced before the next call).
+//
+// planSvg is the CPU guard for Cloudflare Workers Free (10 ms of CPU per request): it predicts
+// the render's cost from the commands (`pigment_render::cost`, weighed by the model fitted in
+// svg-cost-model.ts) and picks how many strips to split it into (renderSvgStrip, one per request).
 //
 // Its own entry, `@pigment/render/svg`, with its own WASM build: the svg variant of
 // scripts/build-wasm.sh (`wasm/svg/{node,web}/`, the renderer plus pigment-svg), so the root entry
@@ -14,6 +23,42 @@
 // next to its glue. Loaded once and cached; separate from the default and nebula instances.
 
 import { bindApi, type PigmentApi } from "../wasm/api.mjs";
+import { COST_MODEL } from "./svg-cost-model.js";
+import { splitRows } from "./strips.js";
+
+/** Why a call rejected: see the module comment. */
+export type PigmentSvgErrorCode = "invalid" | "unsupported" | "budget" | "internal";
+
+export class PigmentSvgError extends Error {
+  readonly code: PigmentSvgErrorCode;
+  /** With code "unsupported": the features that would be lost. */
+  readonly features: string[];
+  constructor(code: PigmentSvgErrorCode, message: string, features: string[] = [], options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "PigmentSvgError";
+    this.code = code;
+    this.features = features;
+  }
+}
+
+const CODED = /^svg (invalid|unsupported|internal): ([\s\S]*)$/;
+
+/** Runs `f`, turning every failure into a PigmentSvgError. */
+function guard<T>(f: () => T): T {
+  try {
+    return f();
+  } catch (e) {
+    if (e instanceof PigmentSvgError) throw e;
+    // A trap (WebAssembly.RuntimeError: a panic or out of memory) leaves the instance broken; the
+    // next call renews it (api.mjs).
+    if (e instanceof WebAssembly.RuntimeError) throw new PigmentSvgError("internal", `svg internal: the WASM stopped: ${e.message}`, [], { cause: e });
+    const message = e instanceof Error ? e.message : String(e);
+    const m = CODED.exec(message);
+    if (!m) throw new PigmentSvgError("invalid", `svg invalid: ${message}`, [], { cause: e });
+    const code = m[1] as "invalid" | "unsupported" | "internal";
+    throw new PigmentSvgError(code, message, code === "unsupported" ? m[2]!.split("; ") : [], { cause: e });
+  }
+}
 
 export interface SvgRenderOptions {
   /** Default "fast". "turbo" is opt in, as in renderToPng. */
@@ -24,6 +69,8 @@ export interface SvgRenderOptions {
   alpha?: boolean;
   /** "png" (default) or "rgba" (premultiplied RGBA8, width x height x 4 bytes). */
   output?: "png" | "rgba";
+  /** Reject (code "unsupported") instead of drawing without what pigment-svg cannot draw. Default false. */
+  strict?: boolean;
   /**
    * The svg web build (`wasm/svg/web/pigment_wasm_bg.wasm`) as a compiled `WebAssembly.Module` or
    * bytes, for the first call. Cloudflare Workers: pass the Module your `.wasm` import gives.
@@ -38,8 +85,10 @@ export interface SvgRendered {
   /** The canvas size in pixels (the document's size, rounded up). */
   width: number;
   height: number;
-  /** Features pigment-svg skipped, each once, sorted. Empty when the whole document was drawn. */
+  /** Everything pigment-svg skipped or approximated, each once, sorted. */
   warnings: string[];
+  /** The warnings that lost content (the features `strict` refuses). Empty when everything was drawn. */
+  unsupported: string[];
 }
 
 export interface SvgLoadOptions {
@@ -105,14 +154,17 @@ async function loadWeb(module?: WebAssembly.Module | BufferSource): Promise<Pigm
 
 const outCode = (o: SvgRenderOptions): 1 | 2 => {
   const out = o.output ?? "png";
-  if (out !== "png" && out !== "rgba") throw new Error(`svg: output must be "png" or "rgba", got "${String(out)}"`);
+  if (out !== "png" && out !== "rgba") throw new PigmentSvgError("invalid", `svg invalid: output must be "png" or "rgba", got "${String(out)}"`);
   return out === "png" ? 1 : 2;
 };
 
 const textArg = (svg: unknown): string => {
-  if (typeof svg !== "string") throw new Error(`svg: the document must be a string, got ${svg === null ? "null" : typeof svg}`);
+  if (typeof svg !== "string") throw new PigmentSvgError("invalid", `svg invalid: the document must be a string, got ${svg === null ? "null" : typeof svg}`);
   return svg;
 };
+
+type Raw = { width: number; height: number; warnings: string[]; unsupported: string[]; bytes: Uint8Array | Float64Array };
+const rendered = (r: Raw): SvgRendered => ({ bytes: r.bytes as Uint8Array, width: r.width, height: r.height, warnings: r.warnings, unsupported: r.unsupported });
 
 /** SVG text as a PNG (or RGBA), read and rendered in one WASM call. Rejects on malformed SVG or bad options. */
 export async function renderSvg(svg: string, opts: SvgRenderOptions = {}): Promise<SvgRendered> {
@@ -121,8 +173,7 @@ export async function renderSvg(svg: string, opts: SvgRenderOptions = {}): Promi
 
 /** renderSvg with a given API: the svg build, as `loadSvg` loaded it. Synchronous. */
 export function renderSvgWith(api: PigmentApi, svg: string, opts: SvgRenderOptions = {}): SvgRendered {
-  const r = api.svg(textArg(svg), outCode(opts), opts.quality ?? "fast", opts.encode ?? "speed", !!opts.alpha);
-  return { bytes: r.bytes, width: r.width, height: r.height, warnings: r.warnings };
+  return guard(() => rendered(api.svg(textArg(svg), outCode(opts), opts.quality ?? "fast", opts.encode ?? "speed", !!opts.alpha, undefined, !!opts.strict)));
 }
 
 /**
@@ -130,8 +181,7 @@ export function renderSvgWith(api: PigmentApi, svg: string, opts: SvgRenderOptio
  * renders with any build's `render`).
  */
 export function svgCommands(api: PigmentApi, svg: string): SvgRendered {
-  const r = api.svg(textArg(svg), 0, "fast", "speed", false);
-  return { bytes: r.bytes, width: r.width, height: r.height, warnings: r.warnings };
+  return guard(() => rendered(api.svg(textArg(svg), 0, "fast", "speed", false)));
 }
 
 export interface SvgStripOptions extends Omit<SvgRenderOptions, "output"> {
@@ -151,6 +201,86 @@ export async function renderSvgStrip(svg: string, opts: SvgStripOptions): Promis
 
 /** renderSvgStrip with a given API: the svg build, as `loadSvg` loaded it. Synchronous. */
 export function renderSvgStripWith(api: PigmentApi, svg: string, opts: SvgStripOptions): SvgRendered {
-  const r = api.svg(textArg(svg), 3, opts.quality ?? "fast", opts.encode ?? "speed", !!opts.alpha, opts.rows);
-  return { bytes: r.bytes, width: r.width, height: r.height, warnings: r.warnings };
+  return guard(() => rendered(api.svg(textArg(svg), 3, opts.quality ?? "fast", opts.encode ?? "speed", !!opts.alpha, opts.rows, !!opts.strict)));
+}
+
+// ---------- the CPU guard ----------
+
+/** The cost features of `svg` (`pigment_render::cost`): names in `COST_MODEL.names`, order kept. */
+export interface SvgCost {
+  width: number;
+  height: number;
+  features: Record<string, number>;
+  unsupported: string[];
+}
+
+/** Reads `svg` and measures its work, without rendering. */
+export function svgCost(api: PigmentApi, svg: string): SvgCost {
+  return guard(() => {
+    const r = api.svg(textArg(svg), 4, "fast", "speed", false);
+    const v = r.bytes as Float64Array;
+    if (v.length !== COST_MODEL.names.length) throw new PigmentSvgError("internal", `svg internal: ${v.length} cost features, the model has ${COST_MODEL.names.length}`);
+    const features: Record<string, number> = {};
+    COST_MODEL.names.forEach((n, i) => (features[n] = v[i]!));
+    return { width: r.width, height: r.height, features, unsupported: r.unsupported };
+  });
+}
+
+export interface PlanOptions {
+  /** The CPU limit per request, ms. Default 10 (Workers Free). */
+  budgetMs?: number;
+  /** The share of the budget a strip may use; the rest is headroom for the request itself and noise. Default 0.7. */
+  headroom?: number;
+  /** Cloudflare CPU per local ms (the model is fitted on local times). Default COST_MODEL.cfFactor. */
+  cfFactor?: number;
+  /** The most strips allowed (each is a request; Workers Free allows 50 subrequests). Default 16. */
+  maxStrips?: number;
+  /** "fast" or "turbo" (default): the model the plan uses. */
+  quality?: "fast" | "turbo";
+}
+
+export interface SvgPlan {
+  width: number;
+  height: number;
+  /** How many strips, and their rows (renderSvgStrip's `rows`). 1 means one request renders it all. */
+  strips: number;
+  rows: [number, number][];
+  /** Predicted CPU of the costliest strip on Cloudflare, ms (local ms times cfFactor). */
+  predictedMs: number;
+  /** Predicted local time of the whole render in one call, ms. */
+  predictedLocalMs: number;
+  unsupported: string[];
+}
+
+/**
+ * The CPU guard: predicts `svg`'s render time from its commands and picks the fewest strips
+ * (whole multiples of 32 rows, as splitRows) whose costliest strip fits the budget. Rejects with
+ * code "budget" when even `maxStrips` strips would not, or when the scene has blur or noise
+ * (`COST_MODEL.unmodeled`: their cost does not follow the features yet), so the host can fall
+ * back instead of being stopped mid-render for CPU. The prediction is a model fitted on local
+ * times (bench/seedwall-cost.mjs) with a margin that covers 95% of them, not a promise: the host
+ * still falls back when a request is stopped for CPU.
+ */
+export function planSvg(api: PigmentApi, svg: string, opts: PlanOptions = {}): SvgPlan {
+  const cost = svgCost(api, svg);
+  // Blurs and noise are not predictable yet (the model is fitted without them): no guess.
+  const unmodeled = COST_MODEL.unmodeled.filter((n) => (cost.features[n] ?? 0) > 0);
+  if (unmodeled.length)
+    throw new PigmentSvgError("budget", `svg budget: not predictable, the scene has ${unmodeled.join(", ")} (the CPU model covers scenes without blur or noise)`);
+  const model = COST_MODEL[opts.quality ?? "turbo"];
+  const budget = (opts.budgetMs ?? 10) * (opts.headroom ?? 0.7);
+  const cf = opts.cfFactor ?? COST_MODEL.cfFactor;
+  const maxStrips = opts.maxStrips ?? 16;
+  const dot = (w: Record<string, number>) => Object.entries(w).reduce((t, [k, v]) => t + v * (cost.features[k] ?? 0), 0);
+  const fixed = dot(model.fixed);
+  const divided = dot(model.divided);
+  // The costliest strip of k: the fixed work, plus its share of the pixels, times the model's
+  // worst-strip factor (work is uneven across rows).
+  const strip = (k: number) => (fixed + (divided / k) * (k > 1 ? model.unevenness : 1)) * model.margin * cf;
+  for (let k = 1; k <= maxStrips; k++) {
+    const rows = splitRows(cost.height, k);
+    if (rows.length < k) break;
+    if (strip(k) <= budget) return { width: cost.width, height: cost.height, strips: k, rows, predictedMs: strip(k), predictedLocalMs: fixed + divided, unsupported: cost.unsupported };
+  }
+  throw new PigmentSvgError("budget", `svg budget: predicted ${strip(maxStrips).toFixed(1)} ms of CPU per strip in ${maxStrips} strips, over ${budget.toFixed(1)} ms`);
 }

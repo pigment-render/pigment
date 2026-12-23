@@ -72,14 +72,14 @@ export function bindApi(wasm) {
       return live().nebulaFlat(params, preset, frame, out, qualityName(quality), encode, alpha, y0, y1);
     },
     // SVG text to pixels with pigment-svg (stage 2): see PigmentApi.svg.
-    svg(text, out, quality, encode, alpha, rows) {
+    svg(text, out, quality, encode, alpha, rows, strict = false) {
       if (out === 3) {
-        if (!Array.isArray(rows) || rows.length !== 2) throw new Error("rows must be [y0, y1]");
+        if (!Array.isArray(rows) || rows.length !== 2) throw new Error("svg invalid: rows must be [y0, y1]");
         rowsArg(rows[0], rows[1]);
       }
       const [y0, y1] = out === 3 ? rows : [0, 0];
       const bytes = typeof text === "string" ? new TextEncoder().encode(text) : text;
-      return live().svgFlat(bytes, out, qualityName(quality), encode, alpha, y0, y1);
+      return live().svgFlat(bytes, out, qualityName(quality), encode, alpha, strict, y0, y1);
     },
   };
 }
