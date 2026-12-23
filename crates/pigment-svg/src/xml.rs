@@ -315,7 +315,9 @@ impl<'a> Parser<'a> {
                     j += 1;
                     break;
                 }
-                let rest = &text[j..];
+                // `j` can stop inside a multi-byte character (the text skipped below goes byte
+                // by byte): then nothing here matches and the skip goes on.
+                let rest = text.get(j..).unwrap_or("");
                 if rest.starts_with("<!--") {
                     let end = rest.find("-->").ok_or(XmlError {
                         offset: base + j,
