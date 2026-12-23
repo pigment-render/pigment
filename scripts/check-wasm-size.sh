@@ -1,8 +1,10 @@
 #!/bin/sh
 # Fails unless the built WASMs (default, nebula and svg) exist and each one's gzip -9 size is within
-# its limit: 256000 bytes for the default and nebula builds, 320000 for the svg build (stage 2
-# milestone 1 measured 305230: pigment-svg adds about 90 KB gzip, not yet broken down by function;
-# docs/plans/stage-2.md has the work to bring it down).
+# its limit: 256000 bytes for the default and nebula builds, 340000 for the svg build. The svg
+# limit was 320000 until stage 2 milestone 5 (Latin text): the text shaper (pigment-font) and the
+# text layout add about 20 KB gzip, and the renderer cannot shrink without slowing every render
+# (compiled for size it ran about 1.5x slower), so the owner raised it to 340000. Fonts are not in
+# any build: the caller passes them in (`registerFont`).
 # Build it first with scripts/build-wasm.sh.
 # Also fails if any crate has a runtime dependency outside the workspace (scripts/check-deps.sh).
 set -e
@@ -16,7 +18,7 @@ if grep -rnE --include='*.rs' 'i32x4_dot_i16x8[[:space:]]*\(' crates >&2; then
 fi
 # Every build: the default one, the nebula variant (`@pigment/render/nebula`) and the svg variant
 # (`@pigment/render/svg`), each against the limit.
-for ENTRY in packages/render/wasm/web/pigment_wasm_bg.wasm:256000 packages/render/wasm/nebula/web/pigment_wasm_bg.wasm:256000 packages/render/wasm/svg/web/pigment_wasm_bg.wasm:320000; do
+for ENTRY in packages/render/wasm/web/pigment_wasm_bg.wasm:256000 packages/render/wasm/nebula/web/pigment_wasm_bg.wasm:256000 packages/render/wasm/svg/web/pigment_wasm_bg.wasm:340000; do
   WASM=${ENTRY%:*}
   LIMIT=${ENTRY##*:}
   if [ ! -f "$WASM" ]; then

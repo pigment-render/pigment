@@ -83,6 +83,13 @@ export function bindApi(wasm) {
       const bytes = typeof text === "string" ? new TextEncoder().encode(text) : text;
       return live().svgFlat(bytes, out, qualityName(quality), encode, alpha, strict, y0, y1);
     },
+    // A font for SVG text (the svg build): see PigmentApi.fontAdd.
+    fontAdd(bytes) {
+      return live().fontAdd(bytes);
+    },
+    fontsClear() {
+      live().fontsClear();
+    },
   };
 }
 

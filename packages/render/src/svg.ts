@@ -3,7 +3,8 @@
 // `render` returns SVG text), with no Canvas calls in JS.
 //
 // pigment-svg converts the text to a Pigment command buffer and the renderer draws it, in one WASM
-// call. What the reader does not support (today: `text`, general `pattern`, filter primitives
+// call. Text is laid out with the fonts given to `registerFont` (none are built in). What the
+// reader does not support (today: text without a registered font, general `pattern`, filter primitives
 // beyond the nebula graph; docs/svg/README.md) is skipped and listed in `unsupported` (and in
 // `warnings`, which also lists notes such as invalid values skipped as the spec skips them). With
 // `strict: true` a document with anything unsupported rejects instead, so a host can fall back.
@@ -175,6 +176,31 @@ export async function renderSvg(svg: string, opts: SvgRenderOptions = {}): Promi
 /** renderSvg with a given API: the svg build, as `loadSvg` loaded it. Synchronous. */
 export function renderSvgWith(api: PigmentApi, svg: string, opts: SvgRenderOptions = {}): SvgRendered {
   return guard(() => rendered(api.svg(textArg(svg), outCode(opts), opts.quality ?? "fast", opts.encode ?? "speed", !!opts.alpha, undefined, !!opts.strict)));
+}
+
+export interface SvgFont {
+  /** The font's first family name (what `font-family` matches, case ignored). */
+  family: string;
+  style: "normal" | "italic" | "oblique";
+  weight: number;
+}
+
+/**
+ * Adds a font for SVG text to the svg build: a `.ttf` (TrueType outlines), as bytes. Text is laid
+ * out only with fonts added here (no system fonts, and none built in): `font-family` picks among
+ * them as CSS does, and a character the picked font lacks comes from the first font added that has
+ * it. Text whose family matches none of them is skipped and listed in `unsupported` (so `strict`
+ * rejects it with code "unsupported"). Add each font once per isolate (the instance keeps them);
+ * in a Worker, before the first render, from bytes fetched once or bundled with the Worker.
+ * Rejects with code "invalid" for bytes that are not a TrueType font.
+ */
+export async function registerFont(bytes: Uint8Array, opts: SvgLoadOptions = {}): Promise<SvgFont> {
+  return registerFontWith(await loadSvg(opts), bytes);
+}
+
+/** registerFont with a given API (the svg build). Synchronous. */
+export function registerFontWith(api: PigmentApi, bytes: Uint8Array): SvgFont {
+  return guard(() => api.fontAdd(bytes));
 }
 
 /**
