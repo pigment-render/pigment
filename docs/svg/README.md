@@ -180,9 +180,50 @@ moves further from it. The costliest of 16 Turbo strips at 1200x630, native:
 | frutiger-aero | 21.2 ms | 6.4 ms |
 | spirograph | 10.0 ms | 4.5 ms |
 
-They are still over the 2.6 ms a strip has locally. What now dominates their strips is grain and
-noise (`feTurbulence`, about 4 ms a strip at 1200x630 whatever its rows: milestone (d)), and
-jyotirlinga's and aurora's remaining full-resolution blurs.
+They are still over the 2.6 ms a strip has locally. What dominated their strips next was grain
+and noise (`feTurbulence`, made faster since: see Film grain below), and jyotirlinga's and aurora's
+remaining full-resolution blurs.
+
+## Film grain
+
+Seedwall's grain (`grainFilter`: fractalNoise at 0.85, 2 octaves, stitched, then a colour matrix
+reading only the noise's red, on a full-frame rect) is a noise layer with no blur, which every
+quality makes as resvg does, at full resolution. It costs less now, with the same bytes:
+
+- **The turbulence by row and column.** A pixel's lattice indices, fractions and smoothsteps
+  along x depend only on its column and along y only on its row, so they are made once per
+  column and row (`ExactTurbulence::axis`) with the same f64 steps, and each pixel reads them
+  (`ExactTurbulence::grid`). Up to 16 octaves; more take the per-pixel path.
+- **Only the channels a matrix reads**, and alpha, which the premultiplied round trip reads. A
+  channel no matrix reads comes out 0: it is multiplied by a zero, which gives the same signed zero
+  for every level.
+- **The colour matrix and the shape's opacity as one table.** A matrix reading at most one colour
+  channel makes each pixel from that channel and alpha alone; where the shape is opaque, the matrix
+  and the `arithmetic` composite with it are one function of those two bytes, remembered as each
+  pair is first met (`layer::Memo`).
+- **Turbo takes Exact's merge** for noise layers with no blur at full resolution (resvg's own
+  8-bit merge), not Fast's float planes. Fast keeps its merge and its bytes.
+
+Fast and Exact are byte-identical before and after on every Seedwall generator at both sizes;
+Turbo changes only where Fast's merge differed from Exact's (none of the 37). A grain-only frame
+at 1080p in WASM: 141 ms before, 67 in Fast and 47 in Turbo now; the costliest of 16 strips 12.4
+ms before, 5.8 and 4.7. Per generator (WASM, fastest of 3, from commands):
+
+| Generator | Turbo 1080p, 1 strip | Turbo 1080p, worst of 16 | Fast 1080p, worst of 16 | Turbo 1200x630, worst of 16 |
+|---|---|---|---|---|
+| landscape | 146.6 to 53.6 ms | 12.4 to 5.2 ms | 12.4 to 6.3 ms | 5.1 to 2.4 ms |
+| kintsugi | 150.8 to 51.6 ms | 12.9 to 5.1 ms | 12.6 to 6.1 ms | 5.2 to 2.4 ms |
+| marble | 163.3 to 59.9 ms | 14.6 to 6.2 ms | 15.1 to 7.3 ms | 6.4 to 3.4 ms |
+| trinetra | 173.3 to 79.8 ms | 20.2 to 13.1 ms | 20.9 to 14.2 ms | 10.1 to 7.4 ms |
+| impasto | 247.0 to 135.1 ms | 22.6 to 14.9 ms | 22.7 to 15.7 ms | 13.1 to 10.1 ms |
+| cutting-mat | 178.3 to 85.8 ms | 16.5 to 9.4 ms | 54.6 to 48.2 ms | 7.5 to 4.4 ms |
+| mesh-gradient | 168.1 to 75.5 ms | 15.3 to 7.4 ms | 108.2 to 70.6 ms | 7.2 to 3.3 ms |
+| aurora | 172.7 to 75.5 ms | 16.3 to 8.5 ms | 58.1 to 46.9 ms | 14.3 to 10.7 ms |
+
+The guard's Turbo weight on noise fell from 33.3 to 12.4 ms per megapixel. Grain no longer holds
+marble or trinetra (their read of the SVG does: the same prediction at 16 and 34 strips); the
+others are held by their other work (impasto's stars, aurora's blurs, the rest of landscape and
+kintsugi).
 
 ## The CPU guard
 
@@ -205,33 +246,33 @@ Turbo, rendered from commands, each the fastest of 3 runs: `STAT=min`, which loa
 cannot inflate) and written to `packages/render/src/svg-cost-model.ts`. The features depend on the
 quality (Turbo blurs on the grid what Fast does not). The fit is an expectile regression
 (non-negative, leaning over the measured times at 0.9): its margin, the 95th percentile of
-measured over predicted, is 2.19 in Turbo and 1.77 in Fast (fitted with Seedwall's fonts registered, so
+measured over predicted, is 2.13 in Turbo and 1.73 in Fast (fitted with Seedwall's fonts registered, so
 text is drawn and priced). Held out by generator (fitted without
 it, with the others' margin), 10% of a generator's strips run over the prediction; most by under
-1.5 times, Turbo's grid blurs (jyotirlinga, nebula, frutiger-aero) by up to 4.5, halftone by up to
-2.4. The read is fitted apart, on the KB of SVG and of commands and the number of draws (margin
-2.37; the reader is built for size, so its time follows the elements as much as the bytes). The script also writes each generator's own
+1.5 times, Turbo's grid blurs (jyotirlinga, nebula, frutiger-aero, aurora) by up to 3.5, halftone by
+up to 1.8. The read is fitted apart, on the KB of SVG and of commands and the number of draws (margin
+2.31; the reader is built for size, so its time follows the elements as much as the bytes). The script also writes each generator's own
 margin (the 95th percentile of its measured over predicted, times 1.25) to
 `bench/out/seedwall-margins.json`, for a host that serves known generators to pass as `margin`.
 `bench/seedwall-guard.mjs` lists what the guard admits per generator (`--per-generator` with those
 margins); `--measure` renders the planned strips and reads the SVG and prints their time: every
-admitted plan measured under its budget (the costliest strip 5.8 ms of 7).
+admitted plan measured under its budget (the costliest strip 6.4 ms of 7).
 
 What it admits (Workers Free: 10 ms with 0.7 headroom, so 7 ms of Cloudflare CPU per strip, at
 2.7 times local):
 
 | Margin | Strips allowed | Turbo 1200x630 | Turbo 1080p | Fast 1200x630 | Fast 1080p |
 |---|---|---|---|---|---|
-| the model's | 16 | 9 of 37 | 4 of 37 | 11 of 37 | 5 of 37 |
-| the model's | 34 (all 32-row bands of 1080p) | 10 of 37 | 8 of 37 | 11 of 37 | 10 of 37 |
-| each generator's own | 16 | 13 of 37 | 10 of 37 | 13 of 37 | 10 of 37 |
-| each generator's own | 34 | 13 of 37 | 12 of 37 | 13 of 37 | 12 of 37 |
+| the model's | 16 | 10 of 37 | 4 of 37 | 11 of 37 | 10 of 37 |
+| the model's | 34 (all 32-row bands of 1080p) | 10 of 37 | 9 of 37 | 12 of 37 | 10 of 37 |
+| each generator's own | 16 | 13 of 37 | 11 of 37 | 14 of 37 | 11 of 37 |
+| each generator's own | 34 | 14 of 37 | 12 of 37 | 14 of 37 | 12 of 37 |
 
 The rest are over the budget even in the most strips. Measured from commands in WASM, flow-field,
 seed-head, dhruva and sudarshan fit (1.1 to 2.1 ms local at 1200x630 in 16 strips) but the margin
-puts them at 8 to 13 ms. For the others the work that does not divide is grain and noise
-(`feTurbulence`, about 4 ms a strip whatever its rows), the reach of the largest blurs, and stroking
-long paths.
+puts them at 8 to 13 ms. For the others the work that does not divide is the reach of the
+largest blurs, the noise that remains (grain costs two to three times less since the grain PR), and
+stroking long paths.
 
 Text costs the guard some admissions it had when text was skipped (before, the same table read 11,
 8, 12 and 11): terminal's read is 1.6 ms locally with its 61 lines shaped and outlined, which the
