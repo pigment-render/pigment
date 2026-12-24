@@ -111,7 +111,7 @@ export async function stitchStripParts(strips: Uint8Array[]): Promise<{ head: Ui
  * length. The Worker (bench/cloudflare/worker.ts) has each child check its own blocks against its header
  * before it answers (it holds the whole strip, so this costs nothing), compares each child's Content-Length
  * when it arrives, and checks the total with a FixedLengthStream; a check per chunk in the parent costs it
- * tens of ms of CPU on Cloudflare. For the nebula, `renderNebulaStrip` (`@pigment/render/nebula`) makes
+ * tens of ms of CPU on Cloudflare. For the nebula, `renderNebulaStrip` (`pigment-render/nebula`) makes
  * the strips with the scene built in WASM.
  */
 export async function stitchStripHeads(headers: Uint8Array[]): Promise<{ head: Uint8Array; tail: Uint8Array }> {

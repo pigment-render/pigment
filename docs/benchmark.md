@@ -31,7 +31,7 @@ Set `SEEDWALL_DIR` to point the nebula scenes at another Seedwall checkout. The 
 - OS: darwin 27.2.0 arm64
 - Node: v22.20.0
 - Rust: unknown
-- Versions: @pigment/render 0.0.0, pigment-render crate 0.1.0, @resvg/resvg-js 2.6.2, @resvg/resvg-wasm 2.6.2
+- Versions: pigment-render 0.0.0, pigment-render crate 0.1.0, @resvg/resvg-js 2.6.2, @resvg/resvg-wasm 2.6.2
 - Generated: 2026-12-08T16:49:40.902Z
 
 ## Scene sources

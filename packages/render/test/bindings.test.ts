@@ -51,7 +51,7 @@ describe("Pigment's own glue (no wasm-bindgen)", () => {
       // pg_render_rows, pg_render_png_strip, pg_stitch_parts and pg_stitch_png: strips (round 23 X2).
       ["memory", "pg_alloc", "pg_encode_png", "pg_free", "pg_out_free", "pg_out_len", "pg_out_ptr", "pg_render", "pg_render_png", "pg_render_png_strip", "pg_render_rows", "pg_stitch_parts", "pg_stitch_png"],
     );
-    // The nebula variant (@pigment/render/nebula): the same (strips included), plus pg_nebula.
+    // The nebula variant (pigment-render/nebula): the same (strips included), plus pg_nebula.
     const neb = new WebAssembly.Module(readFileSync(new URL("../wasm/nebula/web/pigment_wasm_bg.wasm", import.meta.url)));
     expect(WebAssembly.Module.imports(neb)).toEqual([]);
     expect(WebAssembly.Module.exports(neb).map((e) => e.name).sort()).toEqual(

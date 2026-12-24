@@ -1,4 +1,4 @@
-// SVG text (stage 2 milestone 5, Latin text): `@pigment/render/svg` with fonts given to
+// SVG text (stage 2 milestone 5, Latin text): `pigment-render/svg` with fonts given to
 // `registerFont`, against resvg-js (Seedwall's rasteriser) with the same fonts, one feature per
 // case, each held to the stage 1 bar. The fonts are Seedwall's (OFL 1.1, public/fonts); without
 // Seedwall the test is skipped locally and fails in CI, as the golden test does.

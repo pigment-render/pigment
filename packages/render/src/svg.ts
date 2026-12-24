@@ -18,7 +18,7 @@
 // svg-cost-model.ts) and picks how many strips to split it into (one per request). It reads the
 // SVG once and returns the commands, which each strip renders from (renderSvgCommandsStrip).
 //
-// Its own entry, `@pigment/render/svg`, with its own WASM build: the svg variant of
+// Its own entry, `pigment-render/svg`, with its own WASM build: the svg variant of
 // scripts/build-wasm.sh (`wasm/svg/{node,web}/`, the renderer plus pigment-svg), so the root entry
 // and its build carry none of it. In Node it loads the Node build; elsewhere the web build, from
 // `{ module }` (Cloudflare Workers: the compiled `wasm/svg/web/pigment_wasm_bg.wasm`) or fetched
@@ -218,7 +218,7 @@ export interface SvgStripOptions extends Omit<SvgRenderOptions, "output"> {
 
 /**
  * Rows `y0..y1` of the SVG as a strip of its PNG (`stitchStripHeads` / `stitchStrips` in
- * `@pigment/render` join the strips of one picture, in row order, into its PNG), read and rendered
+ * `pigment-render` join the strips of one picture, in row order, into its PNG), read and rendered
  * in one WASM call. Each strip of one picture must use the same document and options apart from
  * `rows`. For spreading one render over several Worker requests (bench/cloudflare).
  */

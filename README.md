@@ -10,12 +10,12 @@ It is built for [Seedwall](https://seedwall.suryansh.work)'s wallpaper generator
 
 ## Status
 
-Published on npm as [`@pigment/render`](https://www.npmjs.com/package/@pigment/render) (0.x: the API may still change). Install with `npm install @pigment/render`; usage is in [`packages/render/README.md`](packages/render/README.md).
+Published on npm as [`pigment-render`](https://www.npmjs.com/package/pigment-render) (0.x: the API may still change). Install with `npm install pigment-render`; usage is in [`packages/render/README.md`](packages/render/README.md).
 
 - `packages/render/src/canvas.ts`: the drawing contract every adapter and caller codes against.
 - `docs/contract-check/nebula.draw.ts`: Seedwall's nebula wallpaper drawn through that contract only, as proof that it covers everything nebula draws.
 - `docs/design.md` and `docs/plans/stage-1.md`: the design and the plan.
-- `docs/plans/stage-2.md`: every Seedwall generator as a PNG on Workers Free, with measured per-generator results. `@pigment/render/svg` renders SVG text to PNG with Pigment's own SVG reader.
+- `docs/plans/stage-2.md`: every Seedwall generator as a PNG on Workers Free, with measured per-generator results. `pigment-render/svg` renders SVG text to PNG with Pigment's own SVG reader.
 - No runtime dependencies: the Rust crates use std and alloc only. tiny-skia and resvg are test oracles (dev-dependencies). `scripts/check-deps.sh` checks this.
 
 ## Benchmark

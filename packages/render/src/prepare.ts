@@ -17,7 +17,7 @@
 // grain (fractalNoise 0.85, 2 octaves, seed 3, stitched, 256 x 256, linearRGB) is cached for any
 // grain amount. Pass your own command buffer as `scene` to warm exactly what you draw.
 //
-// Its own entry, `@pigment/render/prepare`: this module imports the web build's glue statically
+// Its own entry, `pigment-render/prepare`: this module imports the web build's glue statically
 // (a synchronous instantiate cannot wait for a dynamic import), so the root entry stays free of it
 // and imports without a built glue, as before. Renders still go through `loadPigment` /
 // `renderToPng`, which return the instance `prepare` warmed.

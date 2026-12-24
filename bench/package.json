@@ -2,7 +2,7 @@
   "name": "pigment-bench",
   "version": "0.0.0",
   "private": true,
-  "description": "Pigment's public benchmark harness. Dev tooling only: nothing here ships in @pigment/render.",
+  "description": "Pigment's public benchmark harness. Dev tooling only: nothing here ships in pigment-render.",
   "type": "module",
   "engines": { "node": ">=22" },
   "scripts": {

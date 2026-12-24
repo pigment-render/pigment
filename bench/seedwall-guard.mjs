@@ -9,7 +9,7 @@
 // (bench/out/seedwall-margins.json, written by seedwall-cost.mjs), as a host serving known
 // generators would. Seedwall's fonts are registered, so Latin text is drawn and costed.
 //
-//   npm run build -w @pigment/render && node bench/seedwall-guard.mjs [--measure]
+//   npm run build -w pigment-render && node bench/seedwall-guard.mjs [--measure]
 // Env: SEEDWALL_DIR, MAX_STRIPS, RUNS (default 3), STAT (median, or min: the fastest run).
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";

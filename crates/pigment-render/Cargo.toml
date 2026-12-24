@@ -12,7 +12,7 @@ profile = []
 # tests: never enabled by the WASM build.
 measure = []
 # Seedwall's nebula generator (`nebula`): only in the separate nebula WASM build
-# (scripts/build-wasm.sh, packages/render's `@pigment/render/nebula`), so the default build carries
+# (scripts/build-wasm.sh, packages/render's `pigment-render/nebula`), so the default build carries
 # none of its code.
 nebula = []
 

@@ -17,7 +17,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 /// `h` split into `k` strips of whole multiples of 32 rows (the last takes the rest), as
-/// `@pigment/render`'s `splitRows`.
+/// `pigment-render`'s `splitRows`.
 fn split(h: u32, k: u32) -> Vec<(u32, u32)> {
     let per = h.div_ceil(k).div_ceil(32) * 32;
     let mut out = Vec::new();

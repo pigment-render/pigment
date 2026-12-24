@@ -3,7 +3,7 @@
 `crates/pigment-svg` reads SVG text and writes a Pigment command buffer, which
 `pigment_render::render` draws. It is a proof of concept for the zero-dependency plan: its own XML
 tokenizer, its own CSS, value and path parsers, and no rendering of its own. It ships in the svg
-WASM build (`pigment-wasm` feature `svg`, `@pigment/render/svg`: `renderSvg(svgText)`), not in the
+WASM build (`pigment-wasm` feature `svg`, `pigment-render/svg`: `renderSvg(svgText)`), not in the
 default or nebula builds.
 
 ```rust
@@ -16,7 +16,7 @@ for w in &c.unsupported { eprintln!("not drawn: {w}"); }  // lost content, each 
 
 Malformed XML, a root that is not `svg`, and a size of 0 or over 8192 px are errors. Anything else
 converts. What the reader does not support is skipped and listed in `Converted::unsupported`, the
-lossy list (`strict: true` in `@pigment/render/svg` rejects on it, code "unsupported", so a host
+lossy list (`strict: true` in `pigment-render/svg` rejects on it, code "unsupported", so a host
 can fall back). `Converted::warnings` holds those and also notes that lose nothing a browser
 would draw: invalid values skipped as the spec skips them, unknown elements, missing `use`
 targets and reference cycles, an anisotropic blur averaged. It does
@@ -39,7 +39,7 @@ character maps and metrics of every glyph of Seedwall's 12 faces equal ttf-parse
 equals rustybuzz's on Seedwall's text and on 40,000 random strings over the 10 Latin faces).
 
 ```ts
-import { loadSvg, registerFont, registerFontWith, renderSvgWith } from "@pigment/render/svg";
+import { loadSvg, registerFont, registerFontWith, renderSvgWith } from "pigment-render/svg";
 const api = await loadSvg({ module });
 registerFontWith(api, interBytes);                 // { family: "Inter", style: "normal", weight: 400 }
 renderSvgWith(api, svg, { strict: true });         // text drawn with the fonts added

@@ -52,7 +52,7 @@ w(`- CPU: ${r.machine.cpu} (${r.machine.cores} cores)`);
 w(`- OS: ${r.machine.os}`);
 w(`- Node: ${r.machine.node}`);
 w(`- Rust: ${r.machine.rust}`);
-w(`- Versions: @pigment/render ${r.versions.pigmentRender}, pigment-render crate ${r.versions.pigmentRenderCrate}, @resvg/resvg-js ${r.versions.resvgJs}, @resvg/resvg-wasm ${r.versions.resvgWasm}`);
+w(`- Versions: pigment-render ${r.versions.pigmentRender}, pigment-render crate ${r.versions.pigmentRenderCrate}, @resvg/resvg-js ${r.versions.resvgJs}, @resvg/resvg-wasm ${r.versions.resvgWasm}`);
 w(`- Generated: ${r.generatedAt}`);
 if (r.nativeGeneratedAt) w(`- Native Rust rows taken separately: ${r.nativeGeneratedAt}${r.nativeBuild ? ` (repository at ${r.nativeBuild})` : ""}`);
 w();

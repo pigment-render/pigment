@@ -34,7 +34,7 @@ pub struct Converted {
     /// `pattern`, an unsupported filter primitive, a limit reached). The rest of `warnings` are
     /// notes: invalid or non-finite input skipped as the spec and resvg skip it, unknown elements,
     /// reference cycles, and small approximations. A caller that must match a reference renderer
-    /// refuses a document with any of these (`@pigment/render/svg`'s `strict`).
+    /// refuses a document with any of these (`pigment-render/svg`'s `strict`).
     pub unsupported: Vec<String>,
 }
 

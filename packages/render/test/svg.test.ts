@@ -1,4 +1,4 @@
-// renderSvg (`@pigment/render/svg`, stage 2 milestone 1): SVG text in, PNG or RGBA out, with
+// renderSvg (`pigment-render/svg`, stage 2 milestone 1): SVG text in, PNG or RGBA out, with
 // pigment-svg compiled into the svg WASM build. The pixels match resvg within the bar on a scene
 // of shapes, a gradient, a blur and a clip; the PNG, RGBA, strip and command outputs agree with
 // each other and with the default build rendering the same commands; skipped features come back

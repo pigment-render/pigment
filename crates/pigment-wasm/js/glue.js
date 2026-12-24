@@ -128,7 +128,7 @@ function bind(x, module) {
   // crates/pigment-wasm/src/lib.rs `nebula_scene_bytes` (asked for, or because it has text).
   // The same protocol as `call`, with pg_nebula's third status (2: the scene).
   api.nebulaFlat = (params, preset, frame, outKind, q, encode, alpha, y0 = 0, y1 = 0) => {
-    if (!x.pg_nebula) throw new Error("Pigment: this build has no nebula: load it with @pigment/render/nebula");
+    if (!x.pg_nebula) throw new Error("Pigment: this build has no nebula: load it with pigment-render/nebula");
     const qc = quality(q);
     const ec = encoding(encode);
     // Coerced before the call, as in renderPngFlat.
@@ -148,7 +148,7 @@ function bind(x, module) {
   // removes them all.
   const fonts = [];
   api.fontAdd = (bytes) => {
-    if (!x.pg_font) throw new Error("Pigment: this build has no SVG reader: load it with @pigment/render/svg");
+    if (!x.pg_font) throw new Error("Pigment: this build has no SVG reader: load it with pigment-render/svg");
     const b = bytesOf(bytes, 0).slice();
     const [family, style, weight] = utf8.decode(call((p, l) => x.pg_font(p, l), [b])).split("\t");
     fonts.push(b);
@@ -168,7 +168,7 @@ function bind(x, module) {
   // features. Returns { width, height, warnings, unsupported, bytes } (crates/pigment-wasm/src/
   // lib.rs `svg_flat`). Errors are thrown with the message's code ("svg invalid: ...").
   api.svgFlat = (svg, outKind, q, encode, alpha, strict = false, y0 = 0, y1 = 0) => {
-    if (!x.pg_svg) throw new Error("Pigment: this build has no SVG reader: load it with @pigment/render/svg");
+    if (!x.pg_svg) throw new Error("Pigment: this build has no SVG reader: load it with pigment-render/svg");
     const qc = quality(q);
     const ec = encoding(encode);
     const row = (v) => Number.isInteger(v) && v >= 0 && v <= 0xffffffff;

@@ -4,7 +4,7 @@
 // preset, random params and seeds, every size class and crops. Then the PNGs, the errors, and
 // Node's own Math against the hashes the Rust port is pinned to.
 //
-// The nebula is its own entry (`@pigment/render/nebula`) with its own build (wasm/nebula/); the
+// The nebula is its own entry (`pigment-render/nebula`) with its own build (wasm/nebula/); the
 // root entry must not reach it, which is checked here too.
 //
 // Seedwall's draw comes from SEEDWALL_DIR (default: ../seedwall-pigment-nebula next to the

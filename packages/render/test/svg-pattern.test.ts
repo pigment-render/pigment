@@ -1,4 +1,4 @@
-// SVG `pattern` paint (stage 2 milestone 4): `@pigment/render/svg` against resvg-js
+// SVG `pattern` paint (stage 2 milestone 4): `pigment-render/svg` against resvg-js
 // (Seedwall's rasteriser), one feature per case, each held to the stage 1 bar in Fast and Turbo.
 // Both draw the tile once and repeat it, with resvg's tile size (round(width x scale) pixels) and
 // sampling (nearest when the tile lands unscaled, bicubic otherwise).

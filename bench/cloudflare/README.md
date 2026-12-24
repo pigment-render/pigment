@@ -119,7 +119,7 @@ If the package exports `prepare()`, the Worker feature-detects it and calls it o
 with `{ module }` (the WASM module). `/warm` and the request log show `prep`: `absent`, `ok` or `error: ...`.
 
 The Worker also loads the nebula build (`wasm/nebula/web/pigment_wasm_bg.wasm`) at global scope and
-warms it with `prepareNebula` (`@pigment/render/nebula`: one 1080p violet strip, rows 0 to 128), so a
+warms it with `prepareNebula` (`pigment-render/nebula`: one 1080p violet strip, rows 0 to 128), so a
 `child=rust` child's first request in an isolate pays neither the instantiation nor the first-call
 compile. `/warm` and the request log show it as `nprep`.
 
