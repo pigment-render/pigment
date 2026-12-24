@@ -20,8 +20,8 @@ if grep -rnE --include='*.rs' 'i32x4_dot_i16x8[[:space:]]*\(' crates >&2; then
   echo "FAIL: i32x4_dot_i16x8 in crates/ (crashes rustc's wasm build; see docs/rustc-wasm-crash.md)" >&2
   exit 1
 fi
-# Every build: the default one, the nebula variant (`@pigment/render/nebula`) and the svg variant
-# (`@pigment/render/svg`), each against the limit.
+# Every build: the default one, the nebula variant (`pigment-render/nebula`) and the svg variant
+# (`pigment-render/svg`), each against the limit.
 if [ -z "$GZIP_CMD" ]; then
   GZIP_CMD="gzip -9c"
   if ! gzip --version 2>&1 | grep -q 'Free Software Foundation'; then

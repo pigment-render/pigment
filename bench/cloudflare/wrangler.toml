@@ -6,4 +6,4 @@ name = "pigment-cpu-test"
 main = "worker.ts"
 compatibility_date = "2026-12-01"
 workers_dev = true
-# No nodejs_compat: the scene builder and @pigment/render's web path need no Node APIs.
+# No nodejs_compat: the scene builder and pigment-render's web path need no Node APIs.

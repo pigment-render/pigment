@@ -1,5 +1,5 @@
 {
-  "name": "@pigment/render",
+  "name": "pigment-render",
   "version": "0.1.0",
   "description": "Pigment: a fast renderer for generated images. Draw through one Canvas contract, get SVG or PNG.",
   "license": "MIT",

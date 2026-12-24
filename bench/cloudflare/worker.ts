@@ -1,5 +1,5 @@
 // Pigment's Cloudflare CPU bench Worker (`pigment-cpu-test`): Seedwall's nebula violet 1920x1080,
-// drawn through @pigment/render (this repo's packages/render source, bundled by wrangler) and
+// drawn through pigment-render (this repo's packages/render source, bundled by wrangler) and
 // rendered with the WASM web build, Turbo, PNG `encode: "speed"`. See README.md.
 //
 // Every path takes `?id=` (ignored here; bench/cloudflare/run.mjs matches tail events by it).

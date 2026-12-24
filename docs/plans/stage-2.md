@@ -2,7 +2,7 @@
 
 **Goal:** Pigment renders PNGs for all 37 Seedwall generators, within the fidelity bar against resvg and within the Cloudflare Workers Free plan (10 ms CPU per request), so Seedwall can turn server PNGs back on in `worker.ts` (off since 2026-12-21: a 503 pointing to the SVG).
 
-**Approach:** Seedwall's generators already produce SVG text (`renderWallpaper`). Pigment reads that SVG with its own reader (`crates/pigment-svg`) inside the WASM build and renders it, so Seedwall needs no per-generator port (nebula keeps its Rust scene, `@pigment/render/nebula`). What the reader skips today, it reports as warnings. The milestones below close those gaps, then make each generator fast enough to fit the CPU limit, splitting a render into strips across Worker requests where needed (the nebula fan-out from stage 1, generalised).
+**Approach:** Seedwall's generators already produce SVG text (`renderWallpaper`). Pigment reads that SVG with its own reader (`crates/pigment-svg`) inside the WASM build and renders it, so Seedwall needs no per-generator port (nebula keeps its Rust scene, `pigment-render/nebula`). What the reader skips today, it reports as warnings. The milestones below close those gaps, then make each generator fast enough to fit the CPU limit, splitting a render into strips across Worker requests where needed (the nebula fan-out from stage 1, generalised).
 
 **Constraints carried over from stage 1:** no runtime dependencies (std and alloc only; resvg and tiny-skia are test oracles, `scripts/check-deps.sh`); the fidelity bar (PSNR at least 45 dB, at least 95% of pixels within 2, 99.5% within 4, none more than 16 off); Fast and Exact keep their byte pins, Turbo may change bytes within the bar; the paid Workers plan is not the fix; small PRs, one per topic.
 
@@ -11,7 +11,7 @@
 Milestone 1 is done in this PR:
 
 - `pg_svg` in `crates/pigment-wasm` (feature `svg`): SVG text in, and out the canvas size, pigment-svg's warnings and one of: the command buffer, a PNG, RGBA, or a PNG strip of rows `y0..y1`.
-- A fourth build, `packages/render/wasm/svg/{web,node}/` (`scripts/build-wasm.sh`), and the entry `@pigment/render/svg`: `renderSvg(svg, opts)`, `renderSvgStrip(svg, { rows })`, `loadSvg`, `svgCommands`. The default and nebula builds are unchanged.
+- A fourth build, `packages/render/wasm/svg/{web,node}/` (`scripts/build-wasm.sh`), and the entry `pigment-render/svg`: `renderSvg(svg, opts)`, `renderSvgStrip(svg, { rows })`, `loadSvg`, `svgCommands`. The default and nebula builds are unchanged.
 - `bench/seedwall.mjs`: every generator's default SVG at 1920x1080 and 1200x630, with warnings, local times and PSNR against resvg. Results go to `bench/out/seedwall.json`; `--write-plan` puts the table below into this file.
 - Tests: `crates/pigment-wasm` (the export and its errors, through linear memory) and `packages/render/test/svg.test.ts` (bar against resvg in Fast and Exact; PNG, RGBA, stitched strips and the default build agree; warnings; malformed input; the root entry cannot reach the svg build).
 

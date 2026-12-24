@@ -9,7 +9,7 @@
 // `external` the host draws: the call hands back the scene, `rasterizeExternal` draws the text,
 // and the scene is rendered with it, as renderToPng does.
 //
-// Its own entry, `@pigment/render/nebula`, with its own WASM build: the nebula variant of
+// Its own entry, `pigment-render/nebula`, with its own WASM build: the nebula variant of
 // scripts/build-wasm.sh (`wasm/nebula/{node,web}/`, the renderer plus the nebula generator, about
 // 25 KB gzip more), so the root entry and its build carry none of it. In Node it loads the Node
 // build; elsewhere the web build, from `{ module }` (Cloudflare Workers: the compiled
@@ -262,7 +262,7 @@ export interface NebulaStripOptions extends Omit<NebulaOptions, "output" | "crop
 
 /**
  * Rows `y0..y1` of Seedwall's nebula as a strip of its PNG (`stitchStripHeads` / `stitchStrips` in
- * `@pigment/render` join the strips of one picture, in row order, into its PNG): the same bytes as
+ * `pigment-render` join the strips of one picture, in row order, into its PNG): the same bytes as
  * `renderStripPng` gives for Seedwall's draw, with the scene built in WASM. Without text it is one
  * WASM call (build, then render and encode the rows); with text the call hands back the scene,
  * `rasterizeExternal` draws the text, and the strip is rendered from it. Each strip of one picture
@@ -297,8 +297,8 @@ export async function renderNebulaStripWith(api: PigmentApi, opts: NebulaStripOp
 
 // ---------- prepareNebula (round 24): load the nebula build synchronously and warm it ----------
 //
-// Here, not in `@pigment/render/prepare`: this entry is the only one that reaches the nebula build,
-// so a bundler emits the nebula .wasm only for code that imports `@pigment/render/nebula`.
+// Here, not in `pigment-render/prepare`: this entry is the only one that reaches the nebula build,
+// so a bundler emits the nebula .wasm only for code that imports `pigment-render/nebula`.
 
 export interface PrepareNebulaOptions {
   /**

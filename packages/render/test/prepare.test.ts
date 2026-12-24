@@ -1,4 +1,4 @@
-// prepare() (its own entry, @pigment/render/prepare): loads a build synchronously, shares it with
+// prepare() (its own entry, pigment-render/prepare): loads a build synchronously, shares it with
 // loadPigment, and warms it by rendering a scene once. It returns nothing; renders go through
 // loadPigment / renderToPng. Renders after it give the bytes renders without it give (it only moves work
 // earlier), at every size and setting, and a renewed instance (after a stopped call) still renders
@@ -223,7 +223,7 @@ describe("prepare from a module (a Worker's global scope)", () => {
 });
 
 describe("entries", () => {
-  it("the root entry imports without the web glue; @pigment/render/prepare is the entry that needs it", async () => {
+  it("the root entry imports without the web glue; pigment-render/prepare is the entry that needs it", async () => {
     vi.resetModules();
     vi.doMock("../wasm/web/pigment_wasm.js", () => {
       throw new Error("web glue imported");

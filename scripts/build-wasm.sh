@@ -5,9 +5,9 @@
 # node.js). No wasm-bindgen. The outputs are generated and gitignored.
 # It also builds the nebula variant (feature `nebula`: the same renderer plus Seedwall's nebula
 # generator, `pg_nebula`) into packages/render/wasm/nebula/{web,node}/, in its own target folder,
-# for `@pigment/render/nebula`; the default build has none of the nebula code.
+# for `pigment-render/nebula`; the default build has none of the nebula code.
 # And the svg variant (feature `svg`: the renderer plus pigment-svg, `pg_svg`) into
-# packages/render/wasm/svg/{web,node}/, for `@pigment/render/svg` (SVG text in, PNG out).
+# packages/render/wasm/svg/{web,node}/, for `pigment-render/svg` (SVG text in, PNG out).
 # `--profile` instead builds the Node build with the `profile` feature (per-stage times, for
 # bench/perf.mjs) into packages/render/wasm/profile/, in its own target folder.
 set -e

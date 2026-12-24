@@ -1,6 +1,6 @@
 // Cold-call measurement (Task 11 round 22, W3): the first renders in fresh processes, with and
 // without `prepare()`. Each run is a new `node --liftoff-only` process (V8's baseline WASM tier,
-// the one Cloudflare's Workers appear to run Pigment in) that imports @pigment/render's built
+// the one Cloudflare's Workers appear to run Pigment in) that imports pigment-render's built
 // package (packages/render/dist), loads the Node build, optionally warms it with `prepare`, then
 // renders nebula violet 1920x1080 (Turbo, PNG "speed") five times. Prints medians per mode:
 //

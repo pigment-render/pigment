@@ -16,7 +16,7 @@ profile = ["pigment-render/profile"]
 # of scripts/build-wasm.sh (packages/render/wasm/nebula/); the default build leaves it out.
 nebula = ["pigment-render/nebula"]
 # Pigment's SVG reader (pigment-svg) built in WASM: pg_svg (svgFlat in the glue). The separate svg
-# build of scripts/build-wasm.sh (packages/render/wasm/svg/, `@pigment/render/svg`); the default
+# build of scripts/build-wasm.sh (packages/render/wasm/svg/, `pigment-render/svg`); the default
 # build leaves it out.
 svg = ["dep:pigment-svg"]
 

@@ -1,5 +1,5 @@
 // The golden test (stage 2): every Seedwall generator's default SVG at 1920x1080, rendered by
-// `@pigment/render/svg` in Fast and Turbo, against resvg as Seedwall's server ran it (resvg-js
+// `pigment-render/svg` in Fast and Turbo, against resvg as Seedwall's server ran it (resvg-js
 // with Seedwall's fonts: src/lib/server/rasterize.ts; Pigment with the same fonts given to
 // `registerFont`, in the same order), and against resvg with no fonts (Pigment with none either:
 // text drawn by neither side, so what remains is the reader and the renderer). Each comparison is

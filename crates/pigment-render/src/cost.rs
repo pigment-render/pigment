@@ -1,5 +1,5 @@
 //! A command buffer's work, as features a caller weighs to predict render time before rendering
-//! (stage 2's CPU guard: `@pigment/render/svg`'s `planSvg` fits the weights and picks a strip
+//! (stage 2's CPU guard: `pigment-render/svg`'s `planSvg` fits the weights and picks a strip
 //! count that keeps each Worker request under its CPU limit).
 //!
 //! The features are cheap to compute (one decode and one walk, no rasterising) and deliberately
@@ -56,7 +56,7 @@ pub fn features(cmds: &[u8], quality: crate::Quality) -> Result<[f64; COUNT], cm
 }
 
 /// [`features`] of each strip `render_rows` draws when the canvas is split as
-/// `@pigment/render`'s `splitRows(height, k, align)` splits it, for `k` from 1 to `max_k`: the
+/// `pigment-render`'s `splitRows(height, k, align)` splits it, for `k` from 1 to `max_k`: the
 /// strips of 1, then of 2, and so on, in row order (`k` strips each, fewer when the height has
 /// fewer than `k` multiples of `align`). A strip's areas are the parts of each layer and draw a
 /// strip render makes in Fast and Turbo: its rows and the guard rows around them, and in a layer
@@ -79,7 +79,7 @@ pub fn strip_features(
     Ok(out)
 }
 
-/// `splitRows` of `@pigment/render` (packages/render/src/strips.ts): `n` row ranges covering
+/// `splitRows` of `pigment-render` (packages/render/src/strips.ts): `n` row ranges covering
 /// `0..height`, as even as whole multiples of `align` rows allow.
 pub fn split_rows(height: u32, n: u32, align: u32) -> Vec<(u32, u32)> {
     let (h, align) = (u64::from(height), u64::from(align.max(1)));

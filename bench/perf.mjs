@@ -66,7 +66,7 @@ for (const [name, file, how] of [["production", "../packages/render/wasm/node/pi
 
 register();
 const { PigmentCanvas, SvgCanvas, loadPigment } = await import("../packages/render/dist/internal.js");
-// `--scene wasm`: the nebula build (@pigment/render/nebula, wasm/nebula/), the default build's
+// `--scene wasm`: the nebula build (pigment-render/nebula, wasm/nebula/), the default build's
 // renderer plus the nebula generator; it renders everything below in that mode.
 const { loadNebula, nebulaScene } = await import("../packages/render/dist/nebula.js");
 const { bindApi } = await import("../packages/render/wasm/api.mjs");

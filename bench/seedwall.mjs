@@ -1,6 +1,6 @@
 // Stage 2's per-generator benchmark: every Seedwall generator's default SVG (its `render` with the
 // schema defaults, seed included), read and rendered by Pigment's svg WASM build
-// (`@pigment/render/svg`: pigment-svg plus the renderer), against resvg as Seedwall's server ran it
+// (`pigment-render/svg`: pigment-svg plus the renderer), against resvg as Seedwall's server ran it
 // (resvg-js with Seedwall's fonts, src/lib/server/rasterize.ts). At 1920x1080 and at the 1200x630
 // share-card size. Per generator and size it records:
 //   - pigment-svg's warnings (the features it skipped),

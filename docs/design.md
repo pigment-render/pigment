@@ -86,7 +86,7 @@ Across all 37 generators the filter primitives in use are only: `feTurbulence` (
 - Name: Pigment.
 - Don't start from scratch: build on existing work.
 - Rollout in three stages: (1) build and prove Pigment locally, with Seedwall still on Vercel; (2) test Pigment on a real Cloudflare Worker (CPU time per request, plan limits); (3) then move Seedwall, and later his other projects, to Cloudflare. The 10 ms free-plan limit is not a v1 design constraint; free vs paid is decided at stage 2 with the measurements. Caching or pre-rendering PNGs is planned at stage 2 only if the free plan is chosen.
-- Home: a GitHub organisation `pigment-render` (Suryansh creates it), crate `pigment-render`, npm `@pigment/render` (fallback `pigment-render`).
+- Home: a GitHub organisation `pigment-render` (Suryansh creates it), crate `pigment-render`, npm `pigment-render` since 0.1.0, because the `@pigment` scope belongs to an unrelated company (was `@pigment/render`, fallback `pigment-render`).
 - Proof of concept first (done, passed 4 of 5 criteria; heavy wallpapers still miss 10 ms on the free plan, simple ones fit).
 
 ## My calls (correct any)
