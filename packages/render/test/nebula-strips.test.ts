@@ -18,7 +18,7 @@ import { loadNebula, nebulaScene, renderNebulaStrip, renderNebulaStripWith, rend
 import { PigmentCanvas } from "../src/pigment-canvas";
 import { splitRows, STRIP_HEADER, readStripHeader } from "../src/strips";
 import { bindApi } from "../wasm/api.mjs";
-import { requireWasm } from "./helpers";
+import { decodePng, requireWasm, stripDiff } from "./helpers";
 
 type Params = Record<string, string | number | boolean>;
 type Gen = { params: Record<string, { default: unknown }>; presets: { id: string; params: Params }[]; draw: (p: Params, size: { w: number; h: number }, rng: () => number, c: Canvas) => void };
@@ -91,7 +91,9 @@ async function check(preset: string, width: number, height: number, splits: [num
   const ref = referenceScene(preset, width, height);
   const images = ref.externals.map(({ bounds }) => ({ rgba: raster("", bounds), ...bounds }));
   const base: NebulaOptions = { preset, width, height, quality: s.quality, encode: s.encode, alpha: s.alpha, rasterizeExternal: raster };
-  const whole = inflatePng(await renderNebulaWith(api, base));
+  const wholePng = await renderNebulaWith(api, base);
+  inflatePng(wholePng);
+  const whole = decodePng(wholePng).rgba;
   for (const split of splits) {
     const label = `${preset} ${width}x${height} ${s.quality} ${s.encode} alpha ${s.alpha} split ${JSON.stringify(split)}`;
     const strips: Uint8Array[] = [];
@@ -103,7 +105,9 @@ async function check(preset: string, width: number, height: number, splits: [num
     }
     const { head, tail } = api.stitchHeads(strips.map((x) => x.subarray(0, STRIP_HEADER)));
     const png = Buffer.concat([head, ...strips.map((x) => x.subarray(STRIP_HEADER)), tail]);
-    if (!inflatePng(png).equals(whole)) expect.fail(`${label}: the stitched PNG does not inflate to the whole render`);
+    inflatePng(png);
+    const diff = stripDiff(decodePng(png).rgba, whole);
+    if (diff) expect.fail(`${label}: the stitched PNG is not the whole render: ${diff}`);
   }
 }
 
@@ -133,14 +137,14 @@ describe(`renderNebulaStrip equals renderPngStrip over the ${hasSeedwall ? "JS-b
   }, 300_000);
   it("params and a seed over a preset", async () => {
     const opts = { preset: "ember", params: { shape: "band", stars: 2.5, grain: 0.2 }, seed: 77, width: 640, height: 360 };
-    const whole = inflatePng(await renderNebulaWith(api, opts));
+    const whole = decodePng(await renderNebulaWith(api, opts)).rgba;
     const strips = await Promise.all(splitRows(360, 5).map((rows) => renderNebulaStripWith(api, { ...opts, rows })));
     // Against Seedwall's JS draw with the same params and seed.
     const ref = referenceScene("ember", 640, 360, opts.params, opts.seed);
     for (const [i, [y0, y1]] of splitRows(360, 5).entries())
       expect(Buffer.from(strips[i]!).equals(Buffer.from(api.renderPngStrip(ref.cmds, "turbo", [], "speed", false, y0, y1))), `${y0}-${y1}`).toBe(true);
     const { head, tail } = api.stitchHeads(strips.map((x) => x.subarray(0, STRIP_HEADER)));
-    expect(inflatePng(Buffer.concat([head, ...strips.map((x) => x.subarray(STRIP_HEADER)), tail])).equals(whole)).toBe(true);
+    expect(stripDiff(decodePng(Buffer.concat([head, ...strips.map((x) => x.subarray(STRIP_HEADER)), tail])).rgba, whole)).toBeNull();
     expect(readStripHeader(strips[1]!)).toMatchObject({ width: 640, height: 360, alpha: false, small: false });
   });
 });

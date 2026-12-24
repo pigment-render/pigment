@@ -1,12 +1,14 @@
 //! Round 23 X2: one picture rendered in horizontal strips and stitched into one PNG.
 //!
-//! - `render_rows` gives exactly the rows of `render` in every quality, for even and uneven
-//!   splits of 1 to 8 strips, at 1x1, odd sizes, a phone, 1080p and 4K, on the crate's nebula
-//!   (whose coarse plan draws its suffix per band) and on the nebula with tall sparkles over it
-//!   (a suffix drawn whole, as Seedwall's violet plans).
+//! - `render_rows` gives the rows of `render` in every quality, for even and uneven splits of 1 to
+//!   8 strips, at 1x1, odd sizes, a phone, 1080p and 4K, on the crate's nebula (whose coarse plan
+//!   draws its suffix per band) and on the nebula with tall sparkles over it (a suffix drawn
+//!   whole, as Seedwall's violet plans): within [`STRIP_MAX`] levels on at most 1% of the bytes
+//!   (stage 2: a strip draws its own rows only, and geometry moved to the strip's rows rounds in
+//!   `f32` where the whole frame's does not; see docs/svg/README.md, "Strips").
 //! - `render_png_strip` strips stitched by `stitch_png` decode (the `png` crate, an inflate
-//!   independent of the crate's) to the whole render, "speed" and "small", alpha on and off; and
-//!   `stitch_parts` with the strips' blocks between is the same file.
+//!   independent of the crate's) to the whole render within the same bound, "speed" and "small",
+//!   alpha on and off; and `stitch_parts` with the strips' blocks between is the same file.
 //! - The checksum combines match the checksums of the joined data.
 //! - Bad rows, malformed or mismatched strips and bad command buffers are errors, not panics.
 
@@ -20,6 +22,21 @@ use pigment_render::encode::{
 use pigment_render::{Error, External, Quality, render, render_png_strip, render_rows, scenes};
 
 const QUALITIES: [Quality; 3] = [Quality::Turbo, Quality::Fast, Quality::Exact];
+
+/// The most a strip's byte may differ from the whole render's (see the module comment).
+const STRIP_MAX: u8 = 12;
+
+/// `got` is `want` within [`STRIP_MAX`] on at most 1% of the bytes: `None`, or what differs.
+fn near(got: &[u8], want: &[u8]) -> Option<String> {
+    if got.len() != want.len() {
+        return Some(format!("{} bytes, want {}", got.len(), want.len()));
+    }
+    let (n, max) = got.iter().zip(want).fold((0usize, 0u8), |(n, m), (a, b)| {
+        let d = a.abs_diff(*b);
+        (n + usize::from(d > 0), m.max(d))
+    });
+    (max > STRIP_MAX || n * 100 > got.len()).then(|| format!("{n} bytes differ, by up to {max}"))
+}
 
 /// `n` even row ranges of `0..h` (fewer when `h < n`), as `h * i / n`.
 fn even(h: u32, n: u32) -> Vec<(u32, u32)> {
@@ -108,18 +125,8 @@ fn check_rows_with(
                 "{what} {q:?}"
             );
             let want = &full.rgba[y0 as usize * stride..y1 as usize * stride];
-            if got.rgba != want {
-                let bad = (0..(y1 - y0) as usize)
-                    .filter(|&r| {
-                        got.rgba[r * stride..(r + 1) * stride] != want[r * stride..(r + 1) * stride]
-                    })
-                    .map(|r| r as u32 + y0)
-                    .collect::<Vec<_>>();
-                panic!(
-                    "{what} {q:?} rows {y0}..{y1}: {} rows differ, first {:?}",
-                    bad.len(),
-                    bad.first()
-                );
+            if let Some(d) = near(&got.rgba, want) {
+                panic!("{what} {q:?} rows {y0}..{y1}: {d}");
             }
         }
     }
@@ -401,7 +408,9 @@ fn stitched_strips_decode_to_the_whole_render() {
                         (want_info.width, want_info.height, want_info.color_type),
                         "{what}"
                     );
-                    assert!(got == want, "{what}: pixels differ");
+                    if let Some(d) = near(&got, &want) {
+                        panic!("{what}: {d}");
+                    }
                     // The same file from the parts, with the strips' blocks between.
                     let infos: Vec<_> = refs.iter().map(|s| strip_info(s).unwrap()).collect();
                     let (head, tail) = stitch_parts(&infos).unwrap();

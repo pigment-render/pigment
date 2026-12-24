@@ -249,6 +249,9 @@ pub struct Converter<'d, 'a> {
     ids: HashMap<&'d str, NodeId>,
     rules: Vec<Rule>,
     warnings: BTreeSet<String>,
+    /// The warnings that are notes ([`Converter::note`]): input handled as the spec or resvg does,
+    /// or a small approximation. The rest dropped or misdrew content.
+    notes: BTreeSet<String>,
     /// The current viewport (for percentages).
     viewport: (f64, f64),
     /// `use` elements being instantiated (cycle guard).
@@ -291,6 +294,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             ids,
             rules,
             warnings,
+            notes: BTreeSet::new(),
             viewport: (100.0, 100.0),
             use_stack: Vec::new(),
             depth: 0,
@@ -299,12 +303,29 @@ impl<'d, 'a> Converter<'d, 'a> {
         }
     }
 
-    pub fn warnings(self) -> Vec<String> {
-        self.warnings.into_iter().collect()
+    /// Every warning, sorted, and the ones that are not notes (content dropped or misdrawn).
+    pub fn warnings(self) -> (Vec<String>, Vec<String>) {
+        let unsupported = self
+            .warnings
+            .iter()
+            .filter(|w| !self.notes.contains(*w))
+            .cloned()
+            .collect();
+        (self.warnings.into_iter().collect(), unsupported)
     }
 
+    /// Something the reader cannot draw: content is dropped or drawn differently.
     fn warn(&mut self, w: impl Into<String>) {
         self.warnings.insert(w.into());
+    }
+
+    /// A warning that is not a loss: invalid or non-finite input skipped as the spec (and resvg)
+    /// skips it, an unknown element, a reference cycle, or a small approximation (a region under
+    /// rotation, an averaged anisotropic blur, antialiased crisp edges).
+    fn note(&mut self, w: impl Into<String>) {
+        let w = w.into();
+        self.notes.insert(w.clone());
+        self.warnings.insert(w);
     }
 
     pub fn run(&mut self) -> Result<Output, ConvertError> {
@@ -468,7 +489,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             if a.name == "transform" {
                 match values::transform(&a.value) {
                     Some(t) => s.transform = Some(t),
-                    None => self.warn(format!("invalid transform `{}`", a.value)),
+                    None => self.note(format!("invalid transform `{}`", a.value)),
                 }
                 continue;
             }
@@ -509,7 +530,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                 if name == "transform" {
                     match values::transform(value) {
                         Some(t) => s.transform = Some(t),
-                        None => self.warn(format!("invalid transform `{value}`")),
+                        None => self.note(format!("invalid transform `{value}`")),
                     }
                 } else if is_property(name) {
                     self.apply(&mut s, parent, name, value);
@@ -657,7 +678,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             {
                 self.warn("unsupported paint-order")
             }
-            "shape-rendering" if v == "crispEdges" || v == "optimizeSpeed" => self.warn(format!(
+            "shape-rendering" if v == "crispEdges" || v == "optimizeSpeed" => self.note(format!(
                 "unsupported shape-rendering `{v}` (drawn antialiased)"
             )),
             "vector-effect" if v != "none" => self.warn(format!("unsupported vector-effect `{v}`")),
@@ -734,7 +755,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             Some(v) => match values::length(v) {
                 Some(l) => self.len(l, dir, fs),
                 None => {
-                    self.warn(format!("invalid `{name}` value `{v}`"));
+                    self.note(format!("invalid `{name}` value `{v}`"));
                     default
                 }
             },
@@ -778,7 +799,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             }
             _ => {
                 if name != crate::xml::FOREIGN {
-                    self.warn(format!("unknown element <{name}>"));
+                    self.note(format!("unknown element <{name}>"));
                 }
                 return;
             }
@@ -806,7 +827,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             return;
         }
         if !finite(&ctm.to_matrix()) {
-            self.warn("non-finite geometry skipped");
+            self.note("non-finite geometry skipped");
             return;
         }
         self.depth += 1;
@@ -885,7 +906,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                     transform: (!ctm.is_identity()).then(|| ctm.to_matrix()),
                 };
                 if !finite_draw(&rect, &Paint::Solid([1.0; 4]), &opts, None) {
-                    c.warn("non-finite geometry skipped");
+                    c.note("non-finite geometry skipped");
                     return;
                 }
                 let mask = |b: &mut SceneBuilder| {
@@ -917,7 +938,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             .and_then(|h| self.ids.get(h).copied())
         else {
             if href.is_some() {
-                self.warn("`use` references a missing or external element");
+                self.note("`use` references a missing or external element");
             }
             return;
         };
@@ -925,7 +946,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             || self.use_stack.len() >= MAX_USE_DEPTH
             || is_ancestor(doc, target, id)
         {
-            self.warn("`use` reference cycle skipped");
+            self.note("`use` reference cycle skipped");
             return;
         }
         let fs = style.font_size;
@@ -1064,7 +1085,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                     ..GroupOpts::default()
                 };
                 if !finite_group(&opts) {
-                    c.warn("non-finite filter skipped");
+                    c.note("non-finite filter skipped");
                     return body(c, b, ctm);
                 }
                 let mask_fn = mask
@@ -1279,7 +1300,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                 if finite_draw(&shape, &p, &opts, None) {
                     b.fill(shape.clone(), p, opts);
                 } else {
-                    self.warn("non-finite geometry skipped");
+                    self.note("non-finite geometry skipped");
                 }
             }
         }
@@ -1309,7 +1330,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                 if finite_draw(&shape, &p, &opts, Some(&stroke_style)) {
                     b.stroke(shape, p, stroke_style, opts);
                 } else {
-                    self.warn("non-finite geometry skipped");
+                    self.note("non-finite geometry skipped");
                 }
             }
         }
@@ -1426,7 +1447,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             transform: (!ctm.is_identity()).then(|| ctm.to_matrix()),
         };
         if !finite_grain(&g) || !finite_draw(shape, &Paint::Solid([1.0; 4]), &opts, None) {
-            self.warn("non-finite geometry skipped");
+            self.note("non-finite geometry skipped");
             return;
         }
         let (w, h) = (f64::from(b.width()), f64::from(b.height()));
@@ -1874,11 +1895,11 @@ impl<'d, 'a> Converter<'d, 'a> {
                         let (kx, ky) = ctm.scales();
                         let (dx, dy) = (sx * prim_scale.0 * kx, sy * prim_scale.1 * ky);
                         if (dx - dy).abs() > 1e-3 * dx.max(dy) {
-                            self.warn("unsupported anisotropic blur (averaged)");
+                            self.note("unsupported anisotropic blur (averaged)");
                         }
                         blur = (dx * dy).sqrt();
                         if !ctm.is_axis_aligned() {
-                            self.warn(
+                            self.note(
                                 "filter region under rotation is approximated by its bounding box",
                             );
                         }
@@ -2127,7 +2148,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                         return None;
                     }
                     if prim_scale.0 != prim_scale.1 {
-                        self.warn("unsupported anisotropic blur (averaged)");
+                        self.note("unsupported anisotropic blur (averaged)");
                     }
                     layers[l].0.blur = (s.max(0.0) * (prim_scale.0 * prim_scale.1).sqrt()) as f32;
                     Res::Layer(l)
@@ -2233,7 +2254,7 @@ impl<'d, 'a> Converter<'d, 'a> {
         body: &dyn Fn(&mut Self, &mut SceneBuilder, Tf),
     ) {
         if !finite_noise(&n.opts) {
-            self.warn("non-finite filter skipped");
+            self.note("non-finite filter skipped");
             return body(self, b, ctm);
         }
         let draw = |c: &mut Self, b: &mut SceneBuilder| {
@@ -2384,7 +2405,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                 if finite_draw(&shape, &paint, &opts, None) {
                     b.fill(shape, paint, opts);
                 } else {
-                    self.warn("non-finite geometry skipped");
+                    self.note("non-finite geometry skipped");
                 }
             }
             "text" => self.warn("unsupported element <text>"),
@@ -2404,7 +2425,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             return Some(None);
         }
         if self.use_stack.contains(&m) {
-            self.warn("mask reference cycle");
+            self.note("mask reference cycle");
             return Some(None);
         }
         let mstyle = self.style(m, &Style::default());
@@ -2471,7 +2492,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             tf = tf.mul(&Tf([bb.w(), 0.0, 0.0, bb.h(), bb.x0, bb.y0]));
         }
         if !ctm.is_axis_aligned() {
-            self.warn("mask region under rotation is approximated by its bounding box");
+            self.note("mask region under rotation is approximated by its bounding box");
         }
         let mut mb = SceneBuilder::new(1, 1);
         self.use_stack.push(m);

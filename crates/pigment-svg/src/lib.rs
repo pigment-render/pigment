@@ -27,8 +27,14 @@ pub struct Converted {
     /// The canvas size in pixels (the document's size, rounded up).
     pub width: u32,
     pub height: u32,
-    /// Unsupported features that were skipped, each listed once, sorted.
+    /// Everything the reader skipped or approximated, each listed once, sorted.
     pub warnings: Vec<String>,
+    /// The warnings that lost content: a feature the reader cannot draw (text, a general
+    /// `pattern`, an unsupported filter primitive, a limit reached). The rest of `warnings` are
+    /// notes: invalid or non-finite input skipped as the spec and resvg skip it, unknown elements,
+    /// reference cycles, and small approximations. A caller that must match a reference renderer
+    /// refuses a document with any of these (`@pigment/render/svg`'s `strict`).
+    pub unsupported: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,10 +68,12 @@ pub fn convert(svg: &str) -> Result<Converted, Error> {
         convert::ConvertError::NotSvg => Error::NotSvg,
         convert::ConvertError::Size => Error::Size,
     })?;
+    let (warnings, unsupported) = c.warnings();
     Ok(Converted {
         commands: out.commands,
         width: out.width,
         height: out.height,
-        warnings: c.warnings(),
+        warnings,
+        unsupported,
     })
 }

@@ -308,7 +308,8 @@ pub unsafe extern "C" fn pg_nebula(
 
 /// [`crate::svg_flat`] over glue-owned inputs (stage 2; feature `svg`): the SVG text in, the
 /// size, warnings and payload of mode `mode` out (0 commands, 1 PNG, 2 RGBA, 3 the PNG strip of
-/// rows `y0..y1`; the other modes ignore the rows). Returns 0 or 1 (error message).
+/// rows `y0..y1`, 4 the cost features; the other modes ignore the rows). `strict` (0 or not)
+/// refuses unsupported features. Returns 0 or 1 (error message, starting with its code).
 ///
 /// # Safety
 /// `(svg, svg_len)` as for [`bytes`].
@@ -322,6 +323,7 @@ pub unsafe extern "C" fn pg_svg(
     quality: u32,
     encode: u32,
     alpha: u32,
+    strict: u32,
     y0: u32,
     y1: u32,
 ) -> u32 {
@@ -333,6 +335,7 @@ pub unsafe extern "C" fn pg_svg(
         quality,
         encode,
         alpha != 0,
+        strict != 0,
         (y0, y1),
     ))
 }
@@ -472,14 +475,21 @@ mod tests {
         let doc = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="6"><rect width="8" height="6" fill="red"/></svg>"#;
         let (p, n) = input(doc);
         // SAFETY: as above.
-        let status = unsafe { pg_svg(p, n, 1, 2, 1, 0, 0, 0) };
+        let status = unsafe { pg_svg(p, n, 1, 2, 1, 0, 1, 0, 0) };
         assert_eq!(status, 0);
         let out = take_out();
-        assert_eq!(out, crate::svg_flat(doc, 1, 2, 1, false, (0, 0)).unwrap());
-        assert_eq!(&out[13..16], b"PNG");
+        assert_eq!(
+            out,
+            crate::svg_flat(doc, 1, 2, 1, false, true, (0, 0)).unwrap()
+        );
+        assert_eq!(&out[17..20], b"PNG");
         // SAFETY: as above.
-        assert_eq!(unsafe { pg_svg(p, n, 9, 2, 1, 0, 0, 0) }, 1);
-        assert!(String::from_utf8(take_out()).unwrap().contains("mode"));
+        assert_eq!(unsafe { pg_svg(p, n, 9, 2, 1, 0, 0, 0, 0) }, 1);
+        assert!(
+            String::from_utf8(take_out())
+                .unwrap()
+                .starts_with("svg invalid: ")
+        );
         // SAFETY: as above.
         unsafe { pg_free(p, n) };
     }

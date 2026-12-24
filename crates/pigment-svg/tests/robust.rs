@@ -239,3 +239,22 @@ fn non_finite_geometry_never_reaches_the_buffer() {
         }
     }
 }
+
+/// Found by tests/fuzz.rs: text that is not a declaration in a DOCTYPE's internal subset, with a
+/// multi-byte character in it, is skipped without slicing inside the character.
+#[test]
+fn doctype_subset_text_with_multibyte_characters() {
+    for doc in [
+        "<!DOCTYPE svg [ \u{feff} ]><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>",
+        "<!DOCTYPE svg [ é𝄞 <!-- c --> ]><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>",
+        "<!DOCTYPE svg [ \u{feff}",
+    ] {
+        let _ = convert(doc);
+    }
+    assert!(
+        convert(&format!(
+            "<!DOCTYPE svg [ \u{feff} ]><svg {NS} width=\"4\" height=\"4\"/>"
+        ))
+        .is_ok()
+    );
+}

@@ -104,6 +104,17 @@ pub(crate) fn noise_layers(
     } else {
         b
     };
+    // A strip: the rows of `b` the target needs, and the blur's reach around them. Layers made
+    // at full resolution are made over these rows only (`exact_layers`); `b` stays the region
+    // (stitching and Fast's grids and edges depend on it), and Fast's grids work on the
+    // target's rows (`Target::rows`).
+    let reach = i64::from(layer::effect_margin(&crate::cmd::GroupOpts {
+        blur: max_blur,
+        ..Default::default()
+    }));
+    let Some(cut) = crate::render::window_cut(b, tgt, reach, 1, ctx) else {
+        return Ok(());
+    };
     let (sx, sy) = user.get_scale();
     if sx.abs() <= f32::EPSILON || sy.abs() <= f32::EPSILON {
         // resvg: a degenerate scale gives a transparent turbulence image, so nothing shows.
@@ -114,8 +125,8 @@ pub(crate) fn noise_layers(
         return Ok(());
     }
     match quality {
-        Draw::Exact => exact_noise_layers(opts, shape, b, opacity, tgt, user, ctx, pool),
-        Draw::Fast => fast::noise_layers(opts, shape, b, opacity, tgt, user, ctx, pool),
+        Draw::Exact => exact_noise_layers(opts, shape, b, cut, opacity, tgt, user, ctx, pool),
+        Draw::Fast => fast::noise_layers(opts, shape, b, cut, opacity, tgt, user, ctx, pool),
     }
 }
 
@@ -124,51 +135,58 @@ fn exact_noise_layers(
     opts: &NoiseLayersOpts,
     shape: &[Op],
     b: Bounds,
+    cut: Bounds,
     opacity: f32,
     tgt: &mut Target,
     user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
 ) -> Result<(), Error> {
-    let mut merged = pool.pixmap(b.width(), b.height())?;
+    let mut merged = pool.pixmap(cut.width(), cut.height())?;
     let all: Vec<usize> = (0..opts.layers.len()).collect();
-    exact_layers(opts, &all, shape, b, user, ctx, pool, |_, lay| {
+    exact_layers(opts, &all, shape, b, cut, user, ctx, pool, |_, lay| {
         // tiny-skia's `draw_pixmap` bytes.
         layer::draw_pixmap(&mut merged.as_mut(), lay.as_ref(), 0, 0);
     })?;
     if opts.color_space == ColorSpace::Linear {
         layer::convert(merged.data_mut(), &layer::tables().to_srgb);
     }
-    composite(tgt, &merged, b, opacity);
+    composite(tgt, &merged, cut, opacity);
     pool.give(merged.take());
     Ok(())
 }
 
 /// The layers `which` (indices into `opts.layers`, in order) as resvg makes them over the box
 /// `b`: premultiplied, in the filter's colour space, each passed to `f` with its index. Fast uses
-/// it for the layers it does not put on a coarse grid.
+/// it for the layers it does not put on a coarse grid. The layers are made over `cut` (`b`
+/// itself, or in a strip render its rows the target needs, `crate::render::window_cut`), with
+/// each pixel's noise as over `b` (the stitch tile is `b`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exact_layers(
     opts: &NoiseLayersOpts,
     which: &[usize],
     shape: &[Op],
     b: Bounds,
+    cut: Bounds,
     user: geom::Transform,
     ctx: &Ctx,
     pool: &mut Pool,
     mut f: impl FnMut(usize, &geom::Pixmap),
 ) -> Result<(), Error> {
     let (w, h) = (b.width(), b.height());
-    let (wu, hu) = (w as usize, h as usize);
-    let mut src = pool.pixmap(w, h)?;
+    let (wu, hu) = (cut.width() as usize, cut.height() as usize);
+    // Rows of `cut` from `b`'s top: a pixel's place in the stitch tile.
+    let dy = (cut.y0 - b.y0) as f64;
+    let mut src = pool.pixmap(cut.width(), cut.height())?;
     {
         let mut st = Target {
             pm: src.as_mut(),
-            ox: b.x0 as i32,
-            oy: b.y0 as i32,
+            ox: cut.x0 as i32,
+            oy: cut.y0 as i32,
             scale: 1,
             float: None,
-            rows: None,
+            rows: crate::render::cut_rows(ctx, cut),
+            uncut: ctx.cut.get().then_some((b.y0, b.y1)),
         };
         draw_ops(shape, &mut st, user, ctx, pool)?;
     }
@@ -183,8 +201,8 @@ pub(crate) fn exact_layers(
     let (sx, sy) = user.get_scale();
     let (sx, sy) = (f64::from(sx), f64::from(sy));
     let off = (
-        b.x0 as f64 - f64::from(user.tx),
-        b.y0 as f64 - f64::from(user.ty),
+        cut.x0 as f64 - f64::from(user.tx),
+        cut.y0 as f64 - f64::from(user.ty),
     );
     let mut turbs: Vec<Option<Vec<u8>>> = vec![None; opts.sources.len()];
     for l in which.iter().filter_map(|&i| opts.layers.get(i)) {
@@ -215,7 +233,7 @@ pub(crate) fn exact_layers(
                     continue;
                 }
                 let nx = (x as f64 + off.0) / sx;
-                let mut px = t.pixel(nx, ny, x as f64, y as f64, &p);
+                let mut px = t.pixel(nx, ny, x as f64, y as f64 + dy, &p);
                 layer::multiply(&mut px);
                 img[i..i + 4].copy_from_slice(&px);
             }
@@ -223,7 +241,7 @@ pub(crate) fn exact_layers(
         turbs[si] = Some(img);
     }
 
-    let mut lay = pool.pixmap(w, h)?;
+    let mut lay = pool.pixmap(cut.width(), cut.height())?;
     for &i in which {
         let Some(l) = opts.layers.get(i) else {
             continue;

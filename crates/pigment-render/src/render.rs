@@ -190,10 +190,13 @@ impl Drop for CoverRows {
     }
 }
 
-/// Rows `y0..y1` of [`render`]'s picture, exactly (a `width` x `y1 - y0` image), drawing only
-/// what those rows need where the frame allows it (Fast's and Turbo's coarse frame: the final
-/// pass and the canvas composites; other frames are drawn whole and cut). See
-/// `crate::coarse::frame`.
+/// Rows `y0..y1` of [`render`]'s picture (a `width` x `y1 - y0` image), drawing only what those
+/// rows need: in Fast's and Turbo's coarse frame the final pass and the canvas composites
+/// (`crate::coarse::frame`), in every other frame the canvas's rows and each layer's rows the
+/// strip needs, with an effect's reach around them (`draw_full`). The rows match the whole
+/// render's within a few levels on a few pixels: geometry is clipped and walked as in the whole
+/// frame, but moved to the strip's rows it rounds differently in `f32` (docs/svg/README.md,
+/// "Strips"; crates/pigment-render/tests/strips.rs bounds it).
 ///
 /// # Errors
 /// As [`render`], and [`Error::Strip`] unless `y0 < y1 <= height`.
@@ -391,6 +394,10 @@ impl Sink for StripSink {
 
 /// Today's frame: every op drawn onto a full-resolution canvas (Exact, and Fast where the coarse
 /// frame does not apply). Returns the canvas's pixels.
+///
+/// In a strip render (`ctx.window`), the canvas is the window's rows only (a target at
+/// `oy = y0`), and each layer is cut to the rows its parent needs ([`window_cut`]), so a strip
+/// costs about its share of the frame. The returned pixels are then the window's rows.
 pub(crate) fn draw_full(
     ops: &[Op],
     user: geom::Transform,
@@ -398,18 +405,36 @@ pub(crate) fn draw_full(
     pool: &mut Pool,
 ) -> Result<Vec<u8>, Error> {
     let setup_span = profile::span(Stage::Setup);
-    let mut pixmap = geom::Pixmap::new(ctx.width, ctx.height).ok_or(Error::Size)?;
+    let (w0, w1) = ctx.window.unwrap_or((0, ctx.height));
+    ctx.cut.set(ctx.window.is_some());
+    // A strip's canvas reaches `STRIP_GUARD` rows past the window each way: geometry crossing
+    // the canvas edge is clipped there, outside the rows kept (clipping moves a clipped line's
+    // start, which antialiased hairlines and thin strokes show near the cut).
+    let guard = STRIP_GUARD;
+    let (y0, y1) = if ctx.window.is_some() {
+        (w0.saturating_sub(guard), (w1 + guard).min(ctx.height))
+    } else {
+        (w0, w1)
+    };
+    let mut pixmap = geom::Pixmap::new(ctx.width, y1 - y0).ok_or(Error::Size)?;
     drop(setup_span);
     let mut target = Target {
         pm: pixmap.as_mut(),
         ox: 0,
-        oy: 0,
+        oy: y0 as i32,
         scale: 1,
         float: None,
-        rows: None,
+        // The rows kept: the windowed writers (composites, noise grids, grain) skip the rest.
+        rows: ctx.window.map(|_| (w0 - y0, w1 - y0)),
+        uncut: ctx.window.map(|_| (0, i64::from(ctx.height))),
     };
     draw_ops(ops, &mut target, user, ctx, pool)?;
-    Ok(pixmap.take())
+    let rgba = pixmap.take();
+    if (y0, y1) == (w0, w1) {
+        return Ok(rgba);
+    }
+    let stride = ctx.width as usize * 4;
+    Ok(rgba[(w0 - y0) as usize * stride..(w1 - y0) as usize * stride].to_vec())
 }
 
 /// What every op needs besides its target.
@@ -432,6 +457,10 @@ pub(crate) struct Ctx<'a, 'e> {
     /// (the plan, layer boxes, grids) is still the whole frame's, so those rows come out as the
     /// whole frame's; only work that cannot reach them is skipped. `None`: every row.
     pub(crate) window: Option<(u32, u32)>,
+    /// Set by [`draw_full`] in a strip render: its canvas is the window's rows only, and layers
+    /// are cut to the rows they feed ([`window_cut`]). The coarse frame keeps the whole frame's
+    /// layer boxes (its strips are exact already).
+    pub(crate) cut: std::cell::Cell<bool>,
 }
 
 impl<'a, 'e> Ctx<'a, 'e> {
@@ -456,6 +485,7 @@ impl<'a, 'e> Ctx<'a, 'e> {
             anchor,
             bail: std::cell::Cell::new(false),
             window: None,
+            cut: std::cell::Cell::new(false),
         }
     }
 }
@@ -482,6 +512,11 @@ pub(crate) struct Target<'p> {
     /// per-pixel blend. `float` then holds these rows only (its index 0 is row `rows.0`).
     /// `None`: every row.
     pub(crate) rows: Option<(u32, u32)>,
+    /// In a strip render (`Ctx::cut`): the device rows of the box this target stands for in the
+    /// whole frame (the canvas, or the layer's uncut box), of which `pm` holds some. Geometry is
+    /// clipped against this box, as in the whole frame (`crate::raster::Uncut`), so a curve
+    /// crossing `pm`'s edge is cut where the whole frame cuts it. `None`: `pm`'s own rows.
+    pub(crate) uncut: Option<(i64, i64)>,
 }
 
 impl Target<'_> {
@@ -647,6 +682,14 @@ pub(crate) fn draw_ops(
     pool: &mut Pool,
 ) -> Result<(), Error> {
     let local = tgt.local(user);
+    // A strip's target: its fills and strokes are clipped against the whole frame's box (see
+    // `Target::uncut`); set around each, so nothing drawn into another pixmap sees it.
+    let uncut = tgt.uncut.filter(|_| tgt.scale == 1).map(|(a, b)| {
+        (
+            (a - i64::from(tgt.oy)) as i32,
+            (b - i64::from(tgt.oy)) as i32,
+        )
+    });
     let mut rest = ops;
     while let Some((op, tail)) = rest.split_first() {
         rest = tail;
@@ -658,6 +701,7 @@ pub(crate) fn draw_ops(
             Op::Fill { shape, paint, opts } => {
                 // A strip's canvas: a covering fill draws the window's rows only.
                 let _rows = CoverRows::set(tgt.rows);
+                let _uncut = crate::raster::Uncut::set(uncut);
                 let grow = |s: &Shape, o: &DrawOpts| {
                     coarse::grow_fill(s, o.transform.as_ref(), user, tgt, ctx)
                 };
@@ -693,7 +737,10 @@ pub(crate) fn draw_ops(
                 paint,
                 style,
                 opts,
-            } => draw::stroke(&mut tgt.pm, shape, paint, style, opts, local),
+            } => {
+                let _uncut = crate::raster::Uncut::set(uncut);
+                draw::stroke(&mut tgt.pm, shape, paint, style, opts, local);
+            }
             Op::External { slot, bounds } => {
                 let rgba = external(ctx, *slot, bounds)?;
                 composite_external(tgt, rgba, bounds, pool)?;
@@ -752,6 +799,16 @@ fn group(
     // On a cell grid, a layer is whole cells; one that holds the canvas holds the grid's
     // margin too (see `coarse`).
     let lb = coarse::layer_box(tgt, b, ctx);
+    let uncut = ctx.cut.get().then_some((lb.y0, lb.y1));
+    // A strip: only the rows the target needs, and the blur's reach around them.
+    let lb = if fast_grid {
+        lb
+    } else {
+        match window_cut(lb, tgt, i64::from(layer::effect_margin(opts)), 1, ctx) {
+            Some(c) => c,
+            None => return Ok(()),
+        }
+    };
     let mut pm = if fast_grid {
         // Children and effects on the coarse grid; `None` when it already composited the layer.
         let direct = mask.is_none().then_some(opacity);
@@ -767,7 +824,8 @@ fn group(
             oy: lb.y0 as i32,
             scale: tgt.scale,
             float: None,
-            rows: None,
+            rows: cut_rows(ctx, lb),
+            uncut,
         };
         draw_ops(children, &mut lt, inner, ctx, pool)?;
         layer::effects(&mut pm, opts, pool)?;
@@ -781,7 +839,8 @@ fn group(
             oy: lb.y0 as i32,
             scale: tgt.scale,
             float: None,
-            rows: None,
+            rows: cut_rows(ctx, lb),
+            uncut,
         };
         draw_ops(mask_ops, &mut mt, user, ctx, pool)?;
         layer::mask(&mut pm, &mpm, pool)?;
@@ -791,6 +850,56 @@ fn group(
     composite(tgt, &pm, b, opacity);
     pool.give(pm.take());
     Ok(())
+}
+
+/// In a strip render (`ctx.window`, on device pixels): `b` cut to the rows of `tgt` that are
+/// drawn, grown by `reach` (an effect's reach, so the rows kept are the whole layer's there),
+/// with the cut's top kept on `b.y0`'s phase of `step` (a grid's cells stay where the whole
+/// frame puts them). `b` itself outside a strip or on a cell grid; `None` when nothing of `b`
+/// is needed.
+pub(crate) fn window_cut(
+    b: Bounds,
+    tgt: &Target,
+    reach: i64,
+    step: i64,
+    ctx: &Ctx,
+) -> Option<Bounds> {
+    if !ctx.cut.get() || tgt.scale != 1 {
+        return Some(b);
+    }
+    let (mut n0, mut n1) = (
+        i64::from(tgt.oy),
+        i64::from(tgt.oy) + i64::from(tgt.pm.height()),
+    );
+    if let Some((r0, r1)) = tgt.rows {
+        n0 = n0.max(i64::from(tgt.oy) + i64::from(r0));
+        n1 = n1.min(i64::from(tgt.oy) + i64::from(r1));
+    }
+    let step = step.max(1);
+    // The guard rows too: geometry is clipped at a layer's edge as at the canvas's.
+    let reach = reach + i64::from(STRIP_GUARD);
+    let (lo, hi) = (n0 - reach, n1 + reach);
+    let y0 = if lo > b.y0 {
+        b.y0 + (lo - b.y0).div_euclid(step) * step
+    } else {
+        b.y0
+    };
+    let y1 = if hi < b.y1 {
+        (b.y0 + (hi - b.y0 + step - 1).div_euclid(step) * step).min(b.y1)
+    } else {
+        b.y1
+    };
+    (y0 < y1).then_some(Bounds { y0, y1, ..b })
+}
+
+/// See [`draw_full`].
+pub(crate) const STRIP_GUARD: u32 = 16;
+
+/// A layer's `Target::rows` in a strip render: all of its rows (it is cut to what it feeds,
+/// [`window_cut`]), set so the windowed writers inside it work on its rows only. `None` outside
+/// a strip render (and on a cell grid, whose layers are not cut).
+pub(crate) fn cut_rows(ctx: &Ctx, b: Bounds) -> Option<(u32, u32)> {
+    ctx.cut.get().then_some((0, b.height()))
 }
 
 /// The transform for a group's children.
@@ -1150,6 +1259,7 @@ mod tests {
             scale: 2,
             float: Some(&mut got),
             rows: None,
+            uncut: None,
         };
         t.flush();
         assert!(t.pm.data_mut().iter().all(|&b| b == 0));
@@ -1184,6 +1294,7 @@ mod tests {
                     scale: 2,
                     float: Some(&mut cells),
                     rows: None,
+                    uncut: None,
                 };
                 t.flush();
                 assert!(t.pm.data_mut().iter().all(|&b| b == 0));

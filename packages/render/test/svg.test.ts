@@ -8,8 +8,8 @@ import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import { loadPigment, type PigmentApi } from "../src/load";
 import { stitchStrips } from "../src/strips";
-import { loadSvg, renderSvg, renderSvgStrip, renderSvgWith, svgCommands } from "../src/svg";
-import { decodePng, fidelity, meetsBar, requireWasm, resvgRgba, showFidelity, svgDoc } from "./helpers";
+import { loadSvg, PigmentSvgError, planSvg, renderSvg, renderSvgStrip, renderSvgWith, svgCommands, svgCost } from "../src/svg";
+import { decodePng, fidelity, meetsBar, requireWasm, resvgRgba, showFidelity, stripDiff, svgDoc } from "./helpers";
 
 const W = 160, H = 90;
 const scene = svgDoc(
@@ -56,10 +56,11 @@ describe("renderSvg", () => {
     expect(Buffer.from(decoded.rgba).equals(Buffer.from(rgba.bytes))).toBe(true);
     const strips = [];
     for (const rows of [[0, 31], [31, 64], [64, 90]] as [number, number][]) strips.push((await renderSvgStrip(scene, { quality: "turbo", encode: "speed", rows })).bytes);
-    // Strips deflate in their own blocks: the stitched PNG has the whole render's pixels.
+    // Strips deflate in their own blocks: the stitched PNG has the whole render's pixels (within a
+    // strip's rounding, `stripDiff`).
     const stitched = decodePng(await stitchStrips(strips));
     expect([stitched.width, stitched.height]).toEqual([W, H]);
-    expect(Buffer.from(stitched.rgba).equals(Buffer.from(rgba.bytes))).toBe(true);
+    expect(stripDiff(stitched.rgba, rgba.bytes)).toBeNull();
     const cmds = svgCommands(api, scene);
     const base = await loadPigment();
     expect(Buffer.from(base.renderPng(cmds.bytes, "turbo", [], "speed", false)).equals(Buffer.from(png.bytes))).toBe(true);
@@ -74,7 +75,8 @@ describe("renderSvg", () => {
   });
 
   it("rejects malformed SVG and bad options", async () => {
-    await expect(renderSvg("<svg")).rejects.toThrow(/^svg: /);
+    await expect(renderSvg("<svg")).rejects.toThrow(/^svg invalid: /);
+    await expect(renderSvg("<svg")).rejects.toMatchObject({ name: "PigmentSvgError", code: "invalid" });
     await expect(renderSvg("<g/>")).rejects.toThrow(/<svg>/);
     await expect(renderSvg(svgDoc(0, 10, ""))).rejects.toThrow(/size/);
     await expect(renderSvg(42 as unknown as string)).rejects.toThrow(/must be a string/);
@@ -84,6 +86,62 @@ describe("renderSvg", () => {
     await expect(renderSvgStrip(scene, { rows: [0, H + 1] })).rejects.toThrow(/rows/);
     // The instance is still usable after the errors.
     expect(renderSvgWith(api, scene).bytes.length).toBeGreaterThan(0);
+  });
+
+  it("lists lossy features as unsupported, and with strict rejects with code \"unsupported\"", async () => {
+    const doc = svgDoc(W, H, `<rect width="${W}" height="${H}" fill="#123"/><text x="10" y="40" font-size="20" fill="#fff">hello</text>`);
+    const r = renderSvgWith(api, doc, { output: "rgba" });
+    expect(r.unsupported.join("\n")).toMatch(/text/);
+    let err: unknown;
+    try {
+      renderSvgWith(api, doc, { strict: true });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(PigmentSvgError);
+    expect((err as PigmentSvgError).code).toBe("unsupported");
+    expect((err as PigmentSvgError).features.join("\n")).toMatch(/text/);
+    // Notes (an invalid value skipped as the spec says) are warnings, not unsupported: strict passes.
+    const noted = svgDoc(W, H, `<rect width="${W}" height="${H}" fill="#123" transform="nonsense"/>`);
+    const n = renderSvgWith(api, noted, { strict: true });
+    expect(n.warnings.length).toBeGreaterThan(0);
+    expect(n.unsupported).toEqual([]);
+    // A supported scene passes strict with nothing listed.
+    expect(renderSvgWith(api, scene, { strict: true }).unsupported).toEqual([]);
+  });
+
+  it("measures cost and plans strips within the Workers Free budget, or rejects with code \"budget\"", () => {
+    const c = svgCost(api, scene);
+    expect([c.width, c.height]).toEqual([W, H]);
+    expect(c.features.canvas_mp).toBeCloseTo((W * H) / 1e6, 6);
+    expect(c.features.draws).toBeGreaterThan(0);
+    // A plain scene (no blur, no noise) small enough for one request.
+    const plain = svgDoc(W, H, `<rect width="${W}" height="${H}" fill="#123"/><circle cx="50" cy="45" r="22" fill="#ff8a3d"/>`);
+    const small = planSvg(api, plain);
+    expect(small.strips).toBe(1);
+    expect(small.rows).toEqual([[0, H]]);
+    expect(small.predictedMs).toBeLessThanOrEqual(7);
+    // Blur and noise are predicted too, strip by strip (their reach counted in each strip).
+    const blurred = planSvg(api, scene);
+    expect(blurred.strips).toBeGreaterThanOrEqual(1);
+    expect(blurred.predictedMs).toBeLessThanOrEqual(7);
+    // A blur over a share card: more strips than one, each predicted within the budget.
+    const blurCard = svgDoc(
+      1200,
+      630,
+      `<defs><filter id="b"><feGaussianBlur stdDeviation="3"/></filter></defs><rect width="1200" height="630" fill="#123"/><g filter="url(#b)">${Array.from({ length: 24 }, (_, i) => `<circle cx="${50 * i + 25}" cy="${(i * 197) % 630}" r="40" fill="#ff8a3d"/>`).join("")}</g>`,
+    );
+    const split = planSvg(api, blurCard, { maxStrips: 20 });
+    expect(split.strips).toBeGreaterThan(1);
+    expect(split.predictedMs).toBeLessThanOrEqual(7);
+    expect(split.rows[0]![0]).toBe(0);
+    expect(split.rows.at(-1)![1]).toBe(630);
+    // A plain 4K frame in one request is over 10 ms; with room it is planned.
+    const big = svgDoc(3840, 2160, `<rect width="3840" height="2160" fill="#123"/><circle cx="1900" cy="1000" r="900" fill="#ff8a3d"/>`);
+    expect(() => planSvg(api, big, { maxStrips: 1 })).toThrow(/svg budget: predicted/);
+    const roomy = planSvg(api, big, { budgetMs: 1e6 });
+    expect(roomy.strips).toBe(1);
+    expect(roomy.rows).toEqual([[0, 2160]]);
   });
 
   it("is not reachable from the root entry or its build", async () => {

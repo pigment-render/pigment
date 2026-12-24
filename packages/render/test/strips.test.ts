@@ -12,7 +12,7 @@ import { loadPigment } from "../src/load";
 import { PigmentCanvas } from "../src/pigment-canvas";
 import { renderToPng } from "../src/render";
 import { readStripHeader, renderStripPng, splitRows, stitchStripHeads, stitchStripParts, stitchStrips, STRIP_HEADER } from "../src/strips";
-import { requireWasm } from "./helpers";
+import { decodePng, requireWasm, stripDiff } from "./helpers";
 import { gradient } from "../../../bench/scenes/gradient";
 import { noise } from "../../../bench/scenes/noise";
 import { ogCard } from "../../../bench/scenes/og-card";
@@ -72,6 +72,10 @@ describe("splitRows", () => {
     expect(splitRows(1080, 6)).toEqual([[0, 192], [192, 352], [352, 544], [544, 736], [736, 896], [896, 1080]]);
     expect(splitRows(1080, 1)).toEqual([[0, 1080]]);
     expect(splitRows(1, 8)).toEqual([[0, 1]]);
+    // The same splits pigment_render::cost::split_rows pins (the CPU guard's strip costs follow them).
+    expect(splitRows(1080, 4)).toEqual([[0, 288], [288, 544], [544, 832], [832, 1080]]);
+    expect(splitRows(630, 16)).toHaveLength(16);
+    expect(splitRows(40, 8)).toEqual([[0, 32], [32, 40]]);
     expect(splitRows(100, 8)).toEqual([[0, 32], [32, 64], [64, 96], [96, 100]]);
     expect(splitRows(5, 3, 1)).toEqual([[0, 2], [2, 3], [3, 5]]);
     for (const [h, n] of [[1080, 7], [2556, 5], [191, 8], [2160, 8]] as const) {
@@ -105,19 +109,20 @@ describe.each([
       for (const split of splits) {
         for (const [y0, y1] of split) {
           const rows = api.renderRows(cmds, quality, [], y0, y1);
-          expect(Buffer.from(rows).equals(Buffer.from(full.subarray(y0 * w * 4, y1 * w * 4))), `${quality} ${y0}-${y1}`).toBe(true);
+          expect(stripDiff(rows, full.subarray(y0 * w * 4, y1 * w * 4)), `${quality} ${y0}-${y1}`).toBeNull();
         }
       }
     }
     for (const encode of ["speed", "small"] as const) {
       const opts = { quality: "turbo" as const, encode, rasterizeExternal: async () => new Uint8Array(0) };
-      const whole = readPng(await renderToPng(draw, { width: w, height: h }, opts));
+      const wholePng = await renderToPng(draw, { width: w, height: h }, opts);
+      const whole = decodePng(wholePng);
       const strips = await Promise.all(splitRows(h, 6).map((rows) => renderStripPng(draw, { width: w, height: h }, { ...opts, rows })));
       expect(readStripHeader(strips[0]!)).toMatchObject({ width: w, height: h, y0: 0, alpha: false, small: encode === "small" });
       const png = await stitchStrips(strips);
       const got = readPng(png);
       expect([got.width, got.height]).toEqual([w, h]);
-      expect(got.raw.equals(whole.raw), encode).toBe(true);
+      expect(stripDiff(decodePng(png).rgba, whole.rgba), encode).toBeNull();
       const { head, tail, bodies } = await stitchStripParts(strips);
       expect(Buffer.concat([head, ...bodies, tail]).equals(Buffer.from(png))).toBe(true);
       // From the headers alone, the blocks streamed between (the Worker's path).
@@ -131,9 +136,9 @@ describe("strips without Seedwall", () => {
   it("a sketch in strips, alpha on, inflates to the whole render", async () => {
     const opts = { quality: "fast" as const, encode: "speed" as const, alpha: true, rasterizeExternal: async () => new Uint8Array(0) };
     const size = { width: 97, height: 61 };
-    const whole = readPng(await renderToPng(sketch, size, opts));
+    const whole = decodePng(await renderToPng(sketch, size, opts));
     const strips = await Promise.all(splitRows(61, 3, 7).map((rows) => renderStripPng(sketch, size, { ...opts, rows })));
-    expect(readPng(await stitchStrips(strips)).raw.equals(whole.raw)).toBe(true);
+    expect(stripDiff(decodePng(await stitchStrips(strips)).rgba, whole.rgba)).toBeNull();
   });
 
   it("bad rows and bad strips throw", async () => {
@@ -197,8 +202,8 @@ async function checkScene(name: string, draw: Draw) {
       for (const split of splits) {
         for (const [y0, y1] of split) {
           const rows = api.renderRows(cmds, quality, images, y0, y1);
-          const same = Buffer.from(rows).equals(Buffer.from(full.buffer, full.byteOffset + y0 * w * 4, (y1 - y0) * w * 4));
-          expect(same, `${name} ${w}x${h} ${quality} rows ${y0}-${y1}`).toBe(true);
+          const diff = stripDiff(rows, new Uint8Array(full.buffer, full.byteOffset + y0 * w * 4, (y1 - y0) * w * 4));
+          expect(diff, `${name} ${w}x${h} ${quality} rows ${y0}-${y1}`).toBeNull();
         }
       }
     }

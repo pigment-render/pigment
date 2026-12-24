@@ -1,0 +1,95 @@
+# Stage 2 robustness checks, on every pull request and push to main:
+# - the Rust tests, with the SVG fuzzer (crates/pigment-svg/tests/fuzz.rs) run longer in release;
+# - the WASM builds, their size limits, and the package tests, including the Seedwall golden test
+#   (packages/render/test/seedwall-golden.test.ts): all 37 generators at 1920x1080 against resvg,
+#   held to seedwall-golden.json, which records which ones meet the bar.
+# Seedwall is pinned to the commit seedwall-golden.json was recorded at; move both together.
+name: golden
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      fuzz_iters:
+        description: "Fuzz mutants per run (release)"
+        type: string
+        default: "50000"
+
+env:
+  SEEDWALL_REF: 8caefdcbdc181be62e5c1131aa72d51ce97e6a61
+
+jobs:
+  golden:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: pigment-render/Seedwall
+          ref: ${{ env.SEEDWALL_REF }}
+          path: seedwall-src
+      - name: Put Seedwall beside the checkout
+        run: mv "$GITHUB_WORKSPACE/seedwall-src" "$GITHUB_WORKSPACE/../Seedwall"
+
+      - name: Rust toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: No runtime dependencies
+        run: bash scripts/check-deps.sh
+
+      - name: Rust format and lints
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      # Release speed (the debug suite takes over half an hour), with overflow checks and debug
+      # assertions kept on, so an overflow is still a panic the tests and the fuzzer see.
+      - name: Rust tests (release, with overflow checks and debug assertions)
+        env:
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+        run: cargo test --workspace --release
+
+      - name: Fuzz the SVG reader and renderer (two seeds)
+        env:
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+          PIGMENT_FUZZ_ITERS: ${{ inputs.fuzz_iters || '50000' }}
+        run: |
+          for seed in "$GITHUB_RUN_ID" "$((GITHUB_RUN_ID + 1))"; do
+            PIGMENT_FUZZ_SEED="$seed" cargo test --release -p pigment-svg --test fuzz -- --nocapture
+          done
+      - name: Keep the fuzz failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failure
+          path: target/fuzz-failure.svg
+          if-no-files-found: ignore
+
+      - name: binaryen (wasm-opt) version 134
+        run: |
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz | tar xz -C "$RUNNER_TEMP"
+          echo "$(ls -d "$RUNNER_TEMP"/binaryen-version_134*)/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build WASM and check sizes
+        run: |
+          bash scripts/build-wasm.sh
+          bash scripts/check-wasm-size.sh
+
+      - name: Package typecheck and tests (with the golden test)
+        run: |
+          npm ci --prefix packages/render
+          npm run build --prefix packages/render
+          npm run typecheck --prefix packages/render
+          npm test --prefix packages/render

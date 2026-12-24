@@ -143,22 +143,35 @@ function bind(x, module) {
     return { scene: status === 2, bytes };
   };
   // ---------- SVG text to pixels (stage 2; the svg build) ----------
-  // svgFlat(svg, out, quality, encode, alpha, y0, y1): `svg` is the document's UTF-8 bytes, `out`
-  // 0 the command buffer, 1 PNG, 2 RGBA, 3 the PNG strip of rows y0..y1 (the other modes ignore
-  // the rows). Returns { width, height, warnings, bytes }: the canvas size, pigment-svg's warnings
-  // (features it skipped) and the payload (crates/pigment-wasm/src/lib.rs `svg_flat`).
-  api.svgFlat = (svg, outKind, q, encode, alpha, y0 = 0, y1 = 0) => {
+  // svgFlat(svg, out, quality, encode, alpha, strict, y0, y1): `svg` is the document's UTF-8
+  // bytes, `out` 0 the command buffer, 1 PNG, 2 RGBA, 3 the PNG strip of rows y0..y1, 4 the cost
+  // features (Float64Array), 5 the cost features of every strip of the splits into 1 to y0 strips
+  // of y1-row multiples (Float64Array, one strip after another); the other modes ignore the rows. `strict` refuses unsupported
+  // features. Returns { width, height, warnings, unsupported, bytes } (crates/pigment-wasm/src/
+  // lib.rs `svg_flat`). Errors are thrown with the message's code ("svg invalid: ...").
+  api.svgFlat = (svg, outKind, q, encode, alpha, strict = false, y0 = 0, y1 = 0) => {
     if (!x.pg_svg) throw new Error("Pigment: this build has no SVG reader: load it with @pigment/render/svg");
     const qc = quality(q);
     const ec = encoding(encode);
     const row = (v) => Number.isInteger(v) && v >= 0 && v <= 0xffffffff;
-    if (!row(y0) || !row(y1)) throw new Error(`svg: rows must be whole numbers from 0 to 2^32 - 1, got ${String(y0)}..${String(y1)}`);
-    const ok = +outKind, af = +alpha, r0 = y0, r1 = y1;
-    const o = call((p, l) => x.pg_svg(p, l, ok, qc, ec, af, r0, r1), [svg]);
+    if (!row(y0) || !row(y1)) throw new Error(`svg invalid: rows must be whole numbers from 0 to 2^32 - 1, got ${String(y0)}..${String(y1)}`);
+    const ok = +outKind, af = +alpha, sf = +!!strict, r0 = y0, r1 = y1;
+    const o = call((p, l) => x.pg_svg(p, l, ok, qc, ec, af, sf, r0, r1), [svg]);
     const dv = new DataView(o.buffer, o.byteOffset, o.byteLength);
+    const lines = (at, n) => {
+      const t = utf8.decode(o.subarray(at, at + n));
+      return t ? t.split("\n") : [];
+    };
     const n = dv.getUint32(8, true);
-    const text = utf8.decode(o.subarray(12, 12 + n));
-    return { width: dv.getUint32(0, true), height: dv.getUint32(4, true), warnings: text ? text.split("\n") : [], bytes: o.subarray(12 + n) };
+    const m = dv.getUint32(12 + n, true);
+    const payload = o.subarray(16 + n + m);
+    return {
+      width: dv.getUint32(0, true),
+      height: dv.getUint32(4, true),
+      warnings: lines(12, n),
+      unsupported: lines(16 + n, m),
+      bytes: ok === 4 || ok === 5 ? new Float64Array(payload.slice().buffer) : payload,
+    };
   };
   Object.defineProperty(api, "generation", { get: () => generation });
   // True once a call has not returned (see `busy`).

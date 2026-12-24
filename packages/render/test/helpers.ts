@@ -121,3 +121,23 @@ export function resvgExternal(view: { x: number; y: number } = { x: 0, y: 0 }) {
     return resvgRgba(svg).rgba;
   };
 }
+
+/**
+ * A strip render's bytes against the whole render's: the same length, no byte off by more than 12,
+ * at most 1% of them off at all (a strip draws its own rows, and geometry moved to them rounds
+ * differently in f32: docs/svg/README.md, "Strips"; the Rust twin is crates/pigment-render/tests/
+ * strips.rs). `null` when near, else what differs.
+ */
+export function stripDiff(got: Uint8Array, want: Uint8Array): string | null {
+  if (got.length !== want.length) return `${got.length} bytes, want ${want.length}`;
+  let n = 0;
+  let max = 0;
+  for (let i = 0; i < got.length; i++) {
+    const d = Math.abs(got[i]! - want[i]!);
+    if (d) {
+      n++;
+      if (d > max) max = d;
+    }
+  }
+  return max > 12 || n * 100 > got.length ? `${n} bytes differ, by up to ${max}` : null;
+}

@@ -1,0 +1,376 @@
+{
+  "seedwall": "8caefdc",
+  "size": "1920x1080",
+  "generators": {
+    "cutting-mat": {
+      "fast": {
+        "full": false,
+        "noText": false
+      },
+      "turbo": {
+        "full": false,
+        "noText": false
+      }
+    },
+    "mesh-gradient": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "topographic": {
+      "fast": {
+        "full": false,
+        "noText": true
+      },
+      "turbo": {
+        "full": false,
+        "noText": true
+      }
+    },
+    "blueprint": {
+      "fast": {
+        "full": false,
+        "noText": true
+      },
+      "turbo": {
+        "full": false,
+        "noText": true
+      }
+    },
+    "terminal": {
+      "fast": {
+        "full": false,
+        "noText": true
+      },
+      "turbo": {
+        "full": false,
+        "noText": true
+      }
+    },
+    "pixel-dither": {
+      "fast": {
+        "full": false,
+        "noText": false
+      },
+      "turbo": {
+        "full": false,
+        "noText": false
+      }
+    },
+    "geometric": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "aurora": {
+      "fast": {
+        "full": false,
+        "noText": false
+      },
+      "turbo": {
+        "full": false,
+        "noText": false
+      }
+    },
+    "minimal-type": {
+      "fast": {
+        "full": false,
+        "noText": true
+      },
+      "turbo": {
+        "full": false,
+        "noText": true
+      }
+    },
+    "flow-field": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "wave-lines": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "landscape": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "truchet": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "git-graph": {
+      "fast": {
+        "full": false,
+        "noText": true
+      },
+      "turbo": {
+        "full": false,
+        "noText": true
+      }
+    },
+    "contributions": {
+      "fast": {
+        "full": false,
+        "noText": true
+      },
+      "turbo": {
+        "full": false,
+        "noText": true
+      }
+    },
+    "circuit": {
+      "fast": {
+        "full": false,
+        "noText": true
+      },
+      "turbo": {
+        "full": false,
+        "noText": true
+      }
+    },
+    "halftone": {
+      "fast": {
+        "full": false,
+        "noText": false
+      },
+      "turbo": {
+        "full": false,
+        "noText": false
+      }
+    },
+    "spirograph": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "code-city": {
+      "fast": {
+        "full": false,
+        "noText": true
+      },
+      "turbo": {
+        "full": false,
+        "noText": true
+      }
+    },
+    "marble": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "event-horizon": {
+      "fast": {
+        "full": false,
+        "noText": false
+      },
+      "turbo": {
+        "full": false,
+        "noText": false
+      }
+    },
+    "cymatics": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "attractor": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "quasicrystal": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "op-art": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "seed-head": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "trinetra": {
+      "fast": {
+        "full": false,
+        "noText": false
+      },
+      "turbo": {
+        "full": false,
+        "noText": false
+      }
+    },
+    "jyotirlinga": {
+      "fast": {
+        "full": false,
+        "noText": false
+      },
+      "turbo": {
+        "full": false,
+        "noText": false
+      }
+    },
+    "sudarshan": {
+      "fast": {
+        "full": false,
+        "noText": false
+      },
+      "turbo": {
+        "full": false,
+        "noText": false
+      }
+    },
+    "padmanabha": {
+      "fast": {
+        "full": false,
+        "noText": false
+      },
+      "turbo": {
+        "full": false,
+        "noText": false
+      }
+    },
+    "dhruva": {
+      "fast": {
+        "full": false,
+        "noText": true
+      },
+      "turbo": {
+        "full": false,
+        "noText": true
+      }
+    },
+    "kintsugi": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "ascent": {
+      "fast": {
+        "full": false,
+        "noText": true
+      },
+      "turbo": {
+        "full": false,
+        "noText": true
+      }
+    },
+    "clockwork": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "impasto": {
+      "fast": {
+        "full": false,
+        "noText": true
+      },
+      "turbo": {
+        "full": false,
+        "noText": true
+      }
+    },
+    "nebula": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    },
+    "frutiger-aero": {
+      "fast": {
+        "full": true,
+        "noText": true
+      },
+      "turbo": {
+        "full": true,
+        "noText": true
+      }
+    }
+  }
+}
