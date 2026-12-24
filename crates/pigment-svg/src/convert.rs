@@ -32,6 +32,8 @@ use pigment_render::cmd::{
 };
 
 use crate::css::{self, Rule};
+
+mod text;
 use crate::values::{self, Length, Rgba, Tf, Unit};
 use crate::xml::{Document, NodeId};
 
@@ -153,6 +155,17 @@ struct Style {
     visible: bool,
     font_size: f64,
     cif_linear: bool,
+    /// Text properties (inherited): `font-family` as written, `font-style`, `font-weight`,
+    /// `font-stretch` (1 to 9), `letter-spacing`, `word-spacing`, `text-anchor` and whether
+    /// kerning is on.
+    font_family: Option<std::rc::Rc<str>>,
+    font_style: pigment_font::Style,
+    font_weight: u16,
+    font_stretch: u16,
+    letter_spacing: Length,
+    word_spacing: Length,
+    anchor: text::Anchor,
+    kerning: bool,
     // Not inherited.
     display: bool,
     opacity: f64,
@@ -185,8 +198,17 @@ impl Default for Style {
             dashoffset: Length::new(0.0, Unit::None),
             color: [0.0, 0.0, 0.0, 1.0],
             visible: true,
-            font_size: 16.0,
+            // usvg's default (resvg's `font_size` option), not CSS's 16.
+            font_size: 12.0,
             cif_linear: true,
+            font_family: None,
+            font_style: pigment_font::Style::Normal,
+            font_weight: 400,
+            font_stretch: 5,
+            letter_spacing: Length::new(0.0, Unit::None),
+            word_spacing: Length::new(0.0, Unit::None),
+            anchor: text::Anchor::Start,
+            kerning: true,
             display: true,
             opacity: 1.0,
             stop_color: PaintSpec::Color([0.0, 0.0, 0.0, 1.0]),
@@ -246,6 +268,9 @@ pub enum ConvertError {
 
 pub struct Converter<'d, 'a> {
     doc: &'d Document<'a>,
+    /// The fonts text is laid out with, and the faces each font request resolved to.
+    fonts: &'d [pigment_font::Face],
+    font_cache: HashMap<text::FontKey, Option<usize>>,
     ids: HashMap<&'d str, NodeId>,
     rules: Vec<Rule>,
     warnings: BTreeSet<String>,
@@ -264,7 +289,7 @@ pub struct Converter<'d, 'a> {
 }
 
 impl<'d, 'a> Converter<'d, 'a> {
-    pub fn new(doc: &'d Document<'a>) -> Self {
+    pub fn new(doc: &'d Document<'a>, fonts: &'d [pigment_font::Face]) -> Self {
         let mut ids = HashMap::new();
         let mut rules = Vec::new();
         let mut warnings = BTreeSet::new();
@@ -291,6 +316,8 @@ impl<'d, 'a> Converter<'d, 'a> {
         }
         Converter {
             doc,
+            fonts,
+            font_cache: HashMap::new(),
             ids,
             rules,
             warnings,
@@ -534,7 +561,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                     }
                 } else if is_property(name) {
                     self.apply(&mut s, parent, name, value);
-                } else if name != "marker" && !name.starts_with("font") {
+                } else if name != "marker" {
                     self.warn(format!("unsupported CSS property `{name}`"));
                 }
             }
@@ -686,6 +713,88 @@ impl<'d, 'a> Converter<'d, 'a> {
                 self.warn("unsupported markers")
             }
             "mask-type" if v == "alpha" => self.warn("unsupported mask-type `alpha`"),
+            "font-family" => s.font_family = Some(v.into()),
+            "font-style" => {
+                s.font_style = match v {
+                    "normal" => pigment_font::Style::Normal,
+                    "italic" => pigment_font::Style::Italic,
+                    "oblique" => pigment_font::Style::Oblique,
+                    _ => s.font_style,
+                }
+            }
+            "font-weight" => {
+                // usvg's: the keywords, the nine round numbers, and bolder and lighter.
+                let w = parent.font_weight;
+                s.font_weight = match v {
+                    "normal" => 400,
+                    "bold" => 700,
+                    "bolder" => (w + if w == 400 { 300 } else { 100 }).clamp(100, 900),
+                    "lighter" => w
+                        .saturating_sub(if w == 400 { 200 } else { 100 })
+                        .clamp(100, 900),
+                    _ => match v.parse::<u16>() {
+                        Ok(n) if n % 100 == 0 && (100..=900).contains(&n) => n,
+                        _ => s.font_weight,
+                    },
+                }
+            }
+            "font-stretch" => {
+                s.font_stretch = match v {
+                    "ultra-condensed" => 1,
+                    "extra-condensed" => 2,
+                    "narrower" | "condensed" => 3,
+                    "semi-condensed" => 4,
+                    "semi-expanded" => 6,
+                    "wider" | "expanded" => 7,
+                    "extra-expanded" => 8,
+                    "ultra-expanded" => 9,
+                    _ => 5,
+                }
+            }
+            "letter-spacing" | "word-spacing" => {
+                let l = if v == "normal" {
+                    Some(Length::new(0.0, Unit::None))
+                } else {
+                    values::length(v)
+                };
+                if let Some(l) = l {
+                    if name == "letter-spacing" {
+                        s.letter_spacing = l;
+                    } else {
+                        s.word_spacing = l;
+                    }
+                }
+            }
+            "text-anchor" => {
+                s.anchor = match v {
+                    "start" => text::Anchor::Start,
+                    "middle" => text::Anchor::Middle,
+                    "end" => text::Anchor::End,
+                    _ => s.anchor,
+                }
+            }
+            "kerning" => s.kerning = values::length(v).is_none_or(|l| l.value != 0.0),
+            "font-kerning" => s.kerning = v != "none",
+            "text-decoration" if v != "none" => {
+                self.warn(format!("unsupported text-decoration `{v}`"))
+            }
+            "dominant-baseline" | "alignment-baseline"
+                if !matches!(v, "auto" | "baseline" | "alphabetic") =>
+            {
+                self.warn(format!("unsupported {name} `{v}`"))
+            }
+            "baseline-shift" if !matches!(v, "baseline" | "0") => {
+                self.warn("unsupported baseline-shift")
+            }
+            "writing-mode" if !matches!(v, "lr" | "lr-tb" | "horizontal-tb") => {
+                self.warn(format!("unsupported writing-mode `{v}`"))
+            }
+            "direction" if v == "rtl" => self.warn("unsupported direction `rtl`"),
+            "font-variant" if v != "normal" => self.warn(format!("unsupported font-variant `{v}`")),
+            "font" => self.warn("unsupported `font` shorthand"),
+            "text-rendering" if v == "optimizeSpeed" => {
+                self.note("unsupported text-rendering `optimizeSpeed` (drawn antialiased)")
+            }
             "transform-origin" => s.transform_origin = Some(v.to_string()),
             "background-color" => s.background = values::color(v),
             _ => {}
@@ -789,11 +898,11 @@ impl<'d, 'a> Converter<'d, 'a> {
         let name = self.doc.name(id);
         match name {
             "g" | "a" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline"
-            | "polygon" | "use" | "svg" | "switch" => {}
+            | "polygon" | "use" | "svg" | "switch" | "text" => {}
             // Not rendered directly, or nothing to draw.
             "defs" | "linearGradient" | "radialGradient" | "clipPath" | "mask" | "filter"
             | "symbol" | "style" | "title" | "desc" | "metadata" | "stop" => return,
-            "text" | "image" | "pattern" | "marker" | "foreignObject" => {
+            "image" | "pattern" | "marker" | "foreignObject" => {
                 self.warn(format!("unsupported element <{name}>"));
                 return;
             }
@@ -849,6 +958,9 @@ impl<'d, 'a> Converter<'d, 'a> {
                 self.group_effects(b, id, &style, ctm, &|c, b, ctm| {
                     c.children(b, id, &style, ctm)
                 });
+            }
+            "text" => {
+                self.group_effects(b, id, &style, ctm, &|c, b, ctm| c.text(b, id, &style, ctm));
             }
             "switch" => {
                 // The first child element whose conditions pass.
@@ -1029,7 +1141,10 @@ impl<'d, 'a> Converter<'d, 'a> {
             body(self, b, ctm);
             return;
         }
-        let is_shape = !matches!(self.doc.name(id), "g" | "a" | "svg" | "use" | "switch");
+        let is_shape = !matches!(
+            self.doc.name(id),
+            "g" | "a" | "svg" | "use" | "switch" | "text"
+        );
         if filter.is_none()
             && clip.is_none()
             && mask.is_none()
@@ -1267,11 +1382,38 @@ impl<'d, 'a> Converter<'d, 'a> {
             return;
         }
         let fs = style.font_size;
-        let Some(mut shape) = self.geometry(id, fs) else {
+        let Some(shape) = self.geometry(id, fs) else {
             return;
         };
+        // Opacity folds into the draws when only one of fill and stroke draws.
+        let fold = if self.has_fill_and_stroke(style) {
+            1.0
+        } else {
+            style.opacity
+        };
+        let fill = self.doc.name(id) != "line";
+        self.draw_shape(b, shape, style, ctm, fill, fold, None);
+    }
+
+    /// Fills and strokes `shape` (in the user space `ctm` maps to the device) with `style`'s
+    /// paints, `fold` times their opacity. `fill` false draws only the stroke (a `line`). `bbox`
+    /// is the object bounding box for paint servers (the shape's own when `None`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shape(
+        &mut self,
+        b: &mut SceneBuilder,
+        mut shape: Shape,
+        style: &Style,
+        ctm: Tf,
+        fill: bool,
+        fold: f64,
+        bbox: Option<Rect>,
+    ) {
+        let fs = style.font_size;
         // The object bounding box, for paint servers in objectBoundingBox units.
-        let bbox = if matches!(style.fill, PaintSpec::Url(..))
+        let bbox = if bbox.is_some() {
+            bbox
+        } else if matches!(style.fill, PaintSpec::Url(..))
             || matches!(style.stroke, PaintSpec::Url(..))
         {
             shape_bounds(&shape, &Tf::IDENTITY)
@@ -1279,17 +1421,11 @@ impl<'d, 'a> Converter<'d, 'a> {
             None
         };
         let transform = (!ctm.is_identity()).then(|| ctm.to_matrix());
-        // Opacity folds into the draws when only one of fill and stroke draws.
-        let fold = if self.has_fill_and_stroke(style) {
-            1.0
-        } else {
-            style.opacity
-        };
         let opts = DrawOpts {
             opacity: fold as f32,
             transform,
         };
-        if style.fill != PaintSpec::None && self.doc.name(id) != "line" {
+        if style.fill != PaintSpec::None && fill {
             if let Shape::Path { fill_rule, .. } = &mut shape {
                 *fill_rule = style.fill_rule;
             }
@@ -2802,6 +2938,24 @@ fn is_property(name: &str) -> bool {
             | "mask-type"
             | "transform-origin"
             | "background-color"
+            | "font-family"
+            | "font-style"
+            | "font-weight"
+            | "font-stretch"
+            | "letter-spacing"
+            | "word-spacing"
+            | "text-anchor"
+            | "kerning"
+            | "font-kerning"
+            | "text-decoration"
+            | "dominant-baseline"
+            | "alignment-baseline"
+            | "baseline-shift"
+            | "writing-mode"
+            | "direction"
+            | "font-variant"
+            | "font"
+            | "text-rendering"
     )
 }
 

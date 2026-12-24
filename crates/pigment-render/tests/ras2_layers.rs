@@ -311,7 +311,8 @@ fn print_hashes() {
     }
 }
 
-/// Fast, Turbo and Exact hashes of each case at 037aa99.
+/// Fast, Turbo and Exact hashes of each case at 037aa99. Since the grain PR, Turbo draws noise
+/// layers it blurs none of through Exact's merge, so cases 22 and 37 take Exact's hash in Turbo.
 const PINS: [[u64; 3]; CASES as usize] = [
     [0xa519ec6d00503af9, 0xa519ec6d00503af9, 0xa519ec6d00503af9], // 0
     [0x8251ea79c2aecb59, 0x8251ea79c2aecb59, 0x979077cdd88d8ee1], // 1
@@ -335,7 +336,7 @@ const PINS: [[u64; 3]; CASES as usize] = [
     [0xe5763856c531b694, 0xe5763856c531b694, 0xe5763856c531b694], // 19
     [0x7eccf26f73da505b, 0x7eccf26f73da505b, 0x7eccf26f73da505b], // 20
     [0x60d0ae41cdc17355, 0x60d0ae41cdc17355, 0x60d0ae41cdc17355], // 21
-    [0x40a1c59290d749c3, 0x40a1c59290d749c3, 0xacc81b83a0d1a3b4], // 22
+    [0x40a1c59290d749c3, 0xacc81b83a0d1a3b4, 0xacc81b83a0d1a3b4], // 22: Turbo is Exact (grain PR)
     [0xb72070ad4bbcbb7b, 0xb72070ad4bbcbb7b, 0xb72070ad4bbcbb7b], // 23
     [0xfa694050d1727009, 0xfa694050d1727009, 0xfa694050d1727009], // 24
     [0x7c8a94ccb13fc352, 0x7c8a94ccb13fc352, 0x7c8a94ccb13fc352], // 25
@@ -350,7 +351,7 @@ const PINS: [[u64; 3]; CASES as usize] = [
     [0x8c623e293343341a, 0x8c623e293343341a, 0xe7938aab30556e35], // 34
     [0xbb3c2e6e9e2523c5, 0xbb3c2e6e9e2523c5, 0x7c72a3d61a920de1], // 35
     [0xb5412230d0760991, 0xb5412230d0760991, 0x4e3fa86316195d08], // 36
-    [0xeda6100a09501186, 0xeda6100a09501186, 0x5bd910ee3e32da5c], // 37
+    [0xeda6100a09501186, 0x5bd910ee3e32da5c, 0x5bd910ee3e32da5c], // 37: Turbo is Exact (grain PR)
     [0x3299f07e73827f9b, 0x3299f07e73827f9b, 0x3299f07e73827f9b], // 38
     [0xdb0da993bb9b280c, 0xdb0da993bb9b280c, 0xdb0da993bb9b280c], // 39
     [0x9500b70c744b7c91, 0x9500b70c744b7c91, 0x9500b70c744b7c91], // 40

@@ -142,6 +142,23 @@ function bind(x, module) {
     const [status, bytes] = invoke(fn, [params, preset]);
     return { scene: status === 2, bytes };
   };
+  // ---------- Fonts for SVG text (the svg build) ----------
+  // fontAdd(bytes): adds a font (a .ttf) that svgFlat lays text out with, kept for the instance's
+  // life (and added again to a renewed instance). Returns { family, style, weight }. fontsClear()
+  // removes them all.
+  const fonts = [];
+  api.fontAdd = (bytes) => {
+    if (!x.pg_font) throw new Error("Pigment: this build has no SVG reader: load it with @pigment/render/svg");
+    const b = bytesOf(bytes, 0).slice();
+    const [family, style, weight] = utf8.decode(call((p, l) => x.pg_font(p, l), [b])).split("\t");
+    fonts.push(b);
+    return { family, style, weight: Number(weight) };
+  };
+  api.fontsClear = () => {
+    if (!x.pg_fonts_clear) return;
+    x.pg_fonts_clear();
+    fonts.length = 0;
+  };
   // ---------- SVG text to pixels (stage 2; the svg build) ----------
   // svgFlat(svg, out, quality, encode, alpha, strict, y0, y1): `svg` is the document's UTF-8
   // bytes, `out` 0 the command buffer, 1 PNG, 2 RGBA, 3 the PNG strip of rows y0..y1, 4 the cost
@@ -194,6 +211,8 @@ function bind(x, module) {
     x = new WebAssembly.Instance(module, imports).exports;
     busy = false;
     generation++;
+    // The new instance has none of the fonts: add them again, in the same order.
+    for (const f of fonts) call((p, l) => x.pg_font(p, l), [f]);
   };
   if (x.pg_profile_take) {
     api.profileTake = () => (x.pg_profile_take(), new Float64Array(out().buffer));

@@ -44,7 +44,7 @@ fn unsupported_features_are_warned_and_skipped() {
         <rect width="10" height="10" fill="url(#g)"/></svg>"##
     ));
     for needle in [
-        "<text>",
+        "matches no font passed in",
         "<image>",
         "paint server <pattern>",
         "feOffset",

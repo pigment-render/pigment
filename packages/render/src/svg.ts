@@ -3,7 +3,8 @@
 // `render` returns SVG text), with no Canvas calls in JS.
 //
 // pigment-svg converts the text to a Pigment command buffer and the renderer draws it, in one WASM
-// call. What the reader does not support (today: `text`, general `pattern`, filter primitives
+// call. Text is laid out with the fonts given to `registerFont` (none are built in). What the
+// reader does not support (today: text without a registered font, general `pattern`, filter primitives
 // beyond the nebula graph; docs/svg/README.md) is skipped and listed in `unsupported` (and in
 // `warnings`, which also lists notes such as invalid values skipped as the spec skips them). With
 // `strict: true` a document with anything unsupported rejects instead, so a host can fall back.
@@ -177,6 +178,31 @@ export function renderSvgWith(api: PigmentApi, svg: string, opts: SvgRenderOptio
   return guard(() => rendered(api.svg(textArg(svg), outCode(opts), opts.quality ?? "fast", opts.encode ?? "speed", !!opts.alpha, undefined, !!opts.strict)));
 }
 
+export interface SvgFont {
+  /** The font's first family name (what `font-family` matches, case ignored). */
+  family: string;
+  style: "normal" | "italic" | "oblique";
+  weight: number;
+}
+
+/**
+ * Adds a font for SVG text to the svg build: a `.ttf` (TrueType outlines), as bytes. Text is laid
+ * out only with fonts added here (no system fonts, and none built in): `font-family` picks among
+ * them as CSS does, and a character the picked font lacks comes from the first font added that has
+ * it. Text whose family matches none of them is skipped and listed in `unsupported` (so `strict`
+ * rejects it with code "unsupported"). Add each font once per isolate (the instance keeps them);
+ * in a Worker, before the first render, from bytes fetched once or bundled with the Worker.
+ * Rejects with code "invalid" for bytes that are not a TrueType font.
+ */
+export async function registerFont(bytes: Uint8Array, opts: SvgLoadOptions = {}): Promise<SvgFont> {
+  return registerFontWith(await loadSvg(opts), bytes);
+}
+
+/** registerFont with a given API (the svg build). Synchronous. */
+export function registerFontWith(api: PigmentApi, bytes: Uint8Array): SvgFont {
+  return guard(() => api.fontAdd(bytes));
+}
+
 /**
  * pigment-svg's command buffer for `svg`, without rendering (for checks and benchmarks; the buffer
  * renders with any build's `render`).
@@ -301,10 +327,10 @@ function predictLocal(weights: Record<string, number>, f: Record<string, number>
   return Object.entries(weights).reduce((t, [k, v]) => t + v * (f[k] ?? 0), 0);
 }
 
-/** Predicted local ms of reading `svgBytes` of SVG into `commandBytes` of commands (margin not applied). */
-function predictRead(svgBytes: number, commandBytes: number): number {
+/** Predicted local ms of reading `svgBytes` of SVG into `commandBytes` of commands and `draws` draws (margin not applied). */
+function predictRead(svgBytes: number, commandBytes: number, draws: number): number {
   const r = COST_MODEL.read;
-  return r.one + (r.svg_kb * svgBytes) / 1024 + (r.commands_kb * commandBytes) / 1024;
+  return r.one + (r.svg_kb * svgBytes) / 1024 + (r.commands_kb * commandBytes) / 1024 + r.draws * draws;
 }
 
 /**
@@ -327,7 +353,7 @@ export function planSvg(api: PigmentApi, svg: string, opts: PlanOptions = {}): S
   const maxStrips = Math.max(1, Math.min(64, Math.floor(opts.maxStrips ?? 16)));
   const text = textArg(svg);
   const { cost, strips, commands } = stripCosts(api, text, maxStrips, quality);
-  const read = predictRead(new TextEncoder().encode(text).length, commands.length) * COST_MODEL.read.margin * cf;
+  const read = predictRead(new TextEncoder().encode(text).length, commands.length, cost.features.draws ?? 0) * COST_MODEL.read.margin * cf;
   if (read > budget) throw new PigmentSvgError("budget", `svg budget: predicted ${read.toFixed(1)} ms of CPU to read the SVG, over ${budget.toFixed(1)} ms`);
   const margin = opts.margin ?? model.margin;
   if (!(margin > 0 && Number.isFinite(margin))) throw new PigmentSvgError("invalid", `svg invalid: margin must be a positive number, got ${String(opts.margin)}`);

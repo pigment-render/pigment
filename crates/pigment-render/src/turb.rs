@@ -833,26 +833,164 @@ impl ExactTurbulence {
         sum
     }
 
-    /// The RGBA8 resvg's feTurbulence writes (not premultiplied).
+    /// One axis of [`ExactTurbulence::sums`]'s lattice for a row or a column of pixels: per
+    /// octave, each sample's lattice indices (stitch wrap applied, masked), fraction and smoothstep,
+    /// computed with exactly the f64 steps `sums` takes, so [`ExactTurbulence::pixel_at`] gives
+    /// `pixel`'s bytes. Sample `k` of `n` has noise point `(k + off) / scale` and its pixel's
+    /// place in the region is `k + place`; `horizontal` picks the frequency and tile size. It
+    /// holds 32 bytes per sample and octave: callers keep it to [`AXIS_OCTAVES`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn axis(
+        &self,
+        n: usize,
+        off: f64,
+        scale: f64,
+        place: f64,
+        horizontal: bool,
+        p: &ExactParams,
+    ) -> Vec<ExactOctave> {
+        let (f, tile) = if horizontal {
+            (p.freq.0, p.tile_w)
+        } else {
+            (p.freq.1, p.tile_h)
+        };
+        let mut out: Vec<ExactOctave> = (0..p.octaves).map(|_| ExactOctave::default()).collect();
+        for k in 0..n {
+            let (pt, px) = ((k as f64 + off) / scale, k as f64 + place);
+            let mut stitch = p.stitch.then(|| {
+                let width = (tile * f + 0.5) as i32;
+                (width, (px * f + PERLIN_N + width as f64) as i32)
+            });
+            let mut x = pt * f;
+            for o in out.iter_mut() {
+                let t = x + PERLIN_N;
+                let mut b0 = t as i32;
+                let mut b1 = b0.wrapping_add(1);
+                let r0 = t - t as i64 as f64;
+                if let Some((width, wrap)) = stitch {
+                    if b0 >= wrap {
+                        b0 = b0.wrapping_sub(width);
+                    }
+                    if b1 >= wrap {
+                        b1 = b1.wrapping_sub(width);
+                    }
+                }
+                // Along x, the first lattice lookups too (`sel` holds 0..=255).
+                let (b0, b1) = ((b0 & BM) as usize, (b1 & BM) as usize);
+                let (b0, b1) = if horizontal {
+                    (self.sel[b0] as usize, self.sel[b1] as usize)
+                } else {
+                    (b0, b1)
+                };
+                o.0.push(AxisPoint {
+                    r0,
+                    r1: r0 - 1.0,
+                    s: r0 * r0 * (3.0 - 2.0 * r0),
+                    b0: b0 as u8,
+                    b1: b1 as u8,
+                });
+                x *= 2.0;
+                if let Some((width, wrap)) = stitch.as_mut() {
+                    *width = width.wrapping_mul(2);
+                    *wrap = wrap.wrapping_mul(2).wrapping_sub(PERLIN_N as i32);
+                }
+            }
+        }
+        out
+    }
+
+    /// [`ExactTurbulence::pixel`] at column `i` of `xa` and row `j` of `ya` (made by
+    /// [`ExactTurbulence::axis`]), for the channels in `chans` only: the others come out 0.
+    pub fn pixel_at(
+        &self,
+        xa: &[ExactOctave],
+        i: usize,
+        ya: &[ExactOctave],
+        j: usize,
+        p: &ExactParams,
+        chans: [bool; 4],
+    ) -> [u8; 4] {
+        let mut out = [0u8; 4];
+        self.grid(
+            xa,
+            i..i + 1,
+            ya,
+            j..j + 1,
+            p,
+            chans,
+            |_, _| true,
+            |_, _, v| out = v,
+        );
+        out
+    }
+
+    /// [`ExactTurbulence::pixel_at`] at every column in `cols` of every row in `rows` where
+    /// `want(i, j)`, passed to `f(i, j, pixel)` row by row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grid(
+        &self,
+        xa: &[ExactOctave],
+        cols: std::ops::Range<usize>,
+        ya: &[ExactOctave],
+        rows: std::ops::Range<usize>,
+        p: &ExactParams,
+        chans: [bool; 4],
+        want: impl Fn(usize, usize) -> bool,
+        mut f: impl FnMut(usize, usize, [u8; 4]),
+    ) {
+        let sel = |k: usize| self.sel[k] as usize;
+        let lerp = |t: f64, a: f64, b: f64| a + t * (b - a);
+        for j in rows {
+            for i in cols.clone() {
+                if !want(i, j) {
+                    continue;
+                }
+                let mut ratio = 1.0;
+                let mut sum = [0f64; 4];
+                for (x, y) in xa.iter().zip(ya) {
+                    let (x, y) = (&x.0[i], &y.0[j]);
+                    let (ii, jj) = (x.b0 as usize, x.b1 as usize);
+                    let (rx0, rx1, sx) = (x.r0, x.r1, x.s);
+                    let (by0, by1) = (y.b0 as usize, y.b1 as usize);
+                    let (ry0, ry1, sy) = (y.r0, y.r1, y.s);
+                    let (b00, b10) = (sel(ii + by0), sel(jj + by0));
+                    let (b01, b11) = (sel(ii + by1), sel(jj + by1));
+                    for k in 0..4 {
+                        if !chans[k] {
+                            continue;
+                        }
+                        let q = self.g[b00][k];
+                        let u = rx0 * q[0] + ry0 * q[1];
+                        let q = self.g[b10][k];
+                        let v = rx1 * q[0] + ry0 * q[1];
+                        let a = lerp(sx, u, v);
+                        let q = self.g[b01][k];
+                        let u = rx0 * q[0] + ry1 * q[1];
+                        let q = self.g[b11][k];
+                        let v = rx1 * q[0] + ry1 * q[1];
+                        let b = lerp(sx, u, v);
+                        let n = lerp(sy, a, b);
+                        sum[k] += if p.fractal { n } else { n.abs() } / ratio;
+                    }
+                    ratio *= 2.0;
+                }
+                let mut out = [0u8; 4];
+                for k in 0..4 {
+                    if chans[k] {
+                        out[k] = level(sum[k], p.fractal);
+                    }
+                }
+                f(i, j, out);
+            }
+        }
+    }
+
+    /// The RGBA8 resvg's feTurbulence writes (not premultiplied). Not inlined: its callers are
+    /// per-pixel loops that share one copy.
+    #[inline(never)]
     pub fn pixel(&self, x: f64, y: f64, px: f64, py: f64, p: &ExactParams) -> [u8; 4] {
         let s = self.sums(x, y, px, py, p);
-        s.map(|v| {
-            let n = if p.fractal {
-                (v * 255.0 + 255.0) / 2.0
-            } else {
-                v * 255.0
-            };
-            // resvg: f32_bound(0, n as f32, 255) + 0.5, truncated.
-            let n = n as f32;
-            let n = if n > 255.0 {
-                255.0
-            } else if n >= 0.0 {
-                n
-            } else {
-                0.0
-            };
-            (n + 0.5) as u8
-        })
+        s.map(|v| level(v, p.fractal))
     }
 
     #[inline(always)]
@@ -913,6 +1051,43 @@ impl ExactTurbulence {
     }
 }
 
+/// A turbulence sum as the 8-bit level resvg writes.
+fn level(v: f64, fractal: bool) -> u8 {
+    let n = if fractal {
+        (v * 255.0 + 255.0) / 2.0
+    } else {
+        v * 255.0
+    };
+    // resvg: f32_bound(0, n as f32, 255) + 0.5, truncated.
+    let n = n as f32;
+    let n = if n > 255.0 {
+        255.0
+    } else if n >= 0.0 {
+        n
+    } else {
+        0.0
+    };
+    (n + 0.5) as u8
+}
+
+/// Most octaves [`ExactTurbulence::axis`] is used for (its tables grow with them: 16 octaves of a
+/// 4K canvas's columns and rows are 3 MB). More than any filter needs, well under Skia's 255.
+pub const AXIS_OCTAVES: u32 = 16;
+
+/// One octave of an [`ExactTurbulence::axis`]: per sample, its [`AxisPoint`].
+#[derive(Default)]
+pub struct ExactOctave(Vec<AxisPoint>);
+
+/// A sample's place on one axis of the lattice: its two lattice indices (after the stitch wrap,
+/// masked; along x, already through `sel`), its fraction from each and its smoothstep.
+struct AxisPoint {
+    r0: f64,
+    r1: f64,
+    s: f64,
+    b0: u8,
+    b1: u8,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{RAND_M, random};
@@ -943,6 +1118,85 @@ mod tests {
     fn random_is_the_spec_step_for_every_seed() {
         for seed in 1..RAND_M {
             assert_eq!(random(seed), schrage(seed), "seed {seed}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod exact_axis_tests {
+    use super::{ExactParams, ExactTurbulence};
+
+    /// `pixel_at` over axis tables gives `pixel`'s bytes in every channel it computes, for
+    /// stitched and plain noise, both kinds, offsets, scales and strip offsets.
+    #[test]
+    fn pixel_at_is_pixel() {
+        let cases = [
+            (3, (0.85, 0.85), 2, true, true, (0.0, 0.0), (1.0, 1.0), 0.0),
+            (
+                3,
+                (0.85, 0.85),
+                2,
+                true,
+                true,
+                (12.5, -7.0),
+                (1.6, 1.6),
+                40.0,
+            ),
+            (
+                -7,
+                (0.02, 0.031),
+                4,
+                false,
+                true,
+                (0.0, 0.0),
+                (1.0, 1.0),
+                0.0,
+            ),
+            (
+                1234,
+                (0.013, 0.013),
+                3,
+                true,
+                false,
+                (-3.0, 5.0),
+                (0.75, 1.25),
+                17.0,
+            ),
+            (
+                9,
+                (0.5, 0.2),
+                1,
+                false,
+                false,
+                (100.0, 0.0),
+                (2.0, 2.0),
+                0.0,
+            ),
+        ];
+        for (seed, freq, octaves, fractal, stitch, off, sc, dy) in cases {
+            let (w, h) = (97usize, 61usize);
+            let t = ExactTurbulence::new(seed);
+            let p = ExactParams::new(freq, octaves, fractal, stitch, w as f64, h as f64 + dy);
+            let xa = t.axis(w, off.0, sc.0, 0.0, true, &p);
+            let ya = t.axis(h, off.1, sc.1, dy, false, &p);
+            for y in 0..h {
+                for x in 0..w {
+                    let want = t.pixel(
+                        (x as f64 + off.0) / sc.0,
+                        (y as f64 + off.1) / sc.1,
+                        x as f64,
+                        y as f64 + dy,
+                        &p,
+                    );
+                    assert_eq!(
+                        t.pixel_at(&xa, x, &ya, y, &p, [true; 4]),
+                        want,
+                        "seed {seed} at {x},{y}"
+                    );
+                    let got = t.pixel_at(&xa, x, &ya, y, &p, [true, false, false, true]);
+                    assert_eq!(got, [want[0], 0, 0, want[3]]);
+                }
+            }
         }
     }
 }

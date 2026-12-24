@@ -19,14 +19,17 @@ impl<'a> Stream<'a> {
         }
     }
 
+    #[inline(always)]
     pub fn at_end(&self) -> bool {
         self.pos >= self.b.len()
     }
 
+    #[inline(always)]
     pub fn peek(&self) -> Option<u8> {
         self.b.get(self.pos).copied()
     }
 
+    #[inline(always)]
     pub fn skip_spaces(&mut self) {
         while self
             .peek()
@@ -37,6 +40,7 @@ impl<'a> Stream<'a> {
     }
 
     /// Spaces, then at most one comma, then spaces.
+    #[inline(always)]
     pub fn skip_comma_spaces(&mut self) {
         self.skip_spaces();
         if self.peek() == Some(b',') {
@@ -45,6 +49,7 @@ impl<'a> Stream<'a> {
         }
     }
 
+    #[inline(always)]
     pub fn eat(&mut self, c: u8) -> bool {
         if self.peek() == Some(c) {
             self.pos += 1;

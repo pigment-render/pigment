@@ -54,6 +54,15 @@ export interface PigmentApi {
    * or "svg internal: ".
    */
   svg(text: string | Uint8Array, out: 0 | 1 | 2 | 3 | 4 | 5 | 6, quality: QualityArg, encode: "small" | "speed", alpha: boolean, rows?: readonly [number, number], strict?: boolean): { width: number; height: number; warnings: string[]; unsupported: string[]; bytes: Uint8Array | Float64Array; costs?: Float64Array };
+  /**
+   * Adds a font (a `.ttf`: TrueType outlines) that `svg` lays text out with, for the instance's life
+   * (the glue adds it again to a renewed instance). Fonts are matched as CSS matches them; a
+   * character the matched font lacks comes from the first font added that has it. The svg build
+   * only. Throws "svg invalid: font: ..." for bytes that are not a TrueType font.
+   */
+  fontAdd(bytes: Uint8Array): { family: string; style: "normal" | "italic" | "oblique"; weight: number };
+  /** Removes every font added. */
+  fontsClear(): void;
 }
 
 /** Renews (in place) an instance the glue marks `broken` (a call that trapped or was stopped mid-way) before the next call. */

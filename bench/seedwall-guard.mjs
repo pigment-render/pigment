@@ -7,7 +7,7 @@
 // RUNS) and reads the SVG, and prints those times times the model's cfFactor, to check the plan
 // against the clock. With --per-generator each generator plans with its own margin
 // (bench/out/seedwall-margins.json, written by seedwall-cost.mjs), as a host serving known
-// generators would.
+// generators would. Seedwall's fonts are registered, so Latin text is drawn and costed.
 //
 //   npm run build -w @pigment/render && node bench/seedwall-guard.mjs [--measure]
 // Env: SEEDWALL_DIR, MAX_STRIPS, RUNS (default 3), STAT (median, or min: the fastest run).
@@ -26,7 +26,7 @@ const stat = process.env.STAT === "min" ? (t) => Math.min(...t) : median;
 const SIZES = [[1200, 630], [1920, 1080]];
 const QUALITIES = ["turbo", "fast"];
 
-const { loadSvg, planSvg, renderSvgCommandsStrip, svgCommands } = await import(pathToFileURL(here("../packages/render/dist/svg.js")).href);
+const { loadSvg, planSvg, registerFontWith, renderSvgCommandsStrip, svgCommands } = await import(pathToFileURL(here("../packages/render/dist/svg.js")).href);
 const { COST_MODEL } = await import(pathToFileURL(here("../packages/render/dist/svg-cost-model.js")).href);
 const seedwall = resolve(process.env.SEEDWALL_DIR ?? here("../../Seedwall"));
 register();
@@ -34,6 +34,11 @@ const { GENERATORS } = await import(pathToFileURL(join(seedwall, "src/generators
 const { resolveParams, renderWallpaper } = await import(pathToFileURL(join(seedwall, "src/generators/render.ts")).href);
 
 const api = await loadSvg();
+// Seedwall's fonts, as its server gives them to resvg (public/fonts, in directory order): Latin
+// text is laid out and drawn; Devanagari is still unsupported.
+const { readdirSync, readFileSync } = await import("node:fs");
+const fontDir = join(seedwall, "public/fonts");
+for (const f of readdirSync(fontDir).filter((f) => f.endsWith(".ttf")).sort()) registerFontWith(api, readFileSync(join(fontDir, f)));
 const margins = perGenerator ? JSON.parse((await import("node:fs")).readFileSync(here("./out/seedwall-margins.json"), "utf8")) : undefined;
 const admitted = Object.fromEntries(QUALITIES.flatMap((q) => SIZES.map(([w, h]) => [`${q} ${w}x${h}`, 0])));
 const lines = [];

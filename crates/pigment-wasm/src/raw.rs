@@ -340,6 +340,26 @@ pub unsafe extern "C" fn pg_svg(
     ))
 }
 
+/// [`crate::font_add`] over a glue-owned input (feature `svg`): the font's bytes in, its family,
+/// style and weight out (tab-separated UTF-8). Returns 0 or 1 (error message).
+///
+/// # Safety
+/// `(font, font_len)` as for [`bytes`].
+#[cfg(feature = "svg")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_font(font: *const u8, font_len: usize) -> u32 {
+    // SAFETY: the caller's contract.
+    let font = unsafe { bytes(font, font_len) };
+    finish(crate::font_add(font))
+}
+
+/// [`crate::fonts_clear`] (feature `svg`): removes every font added.
+#[cfg(feature = "svg")]
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_fonts_clear() {
+    crate::fonts_clear()
+}
+
 #[cfg(feature = "profile")]
 mod profile {
     use pigment_render::profile;

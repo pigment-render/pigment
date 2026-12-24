@@ -17,6 +17,7 @@ mod xml;
 
 use std::fmt;
 
+pub use pigment_font::{Face, FontError, Style as FontStyle};
 pub use xml::XmlError;
 
 /// A converted document.
@@ -29,7 +30,7 @@ pub struct Converted {
     pub height: u32,
     /// Everything the reader skipped or approximated, each listed once, sorted.
     pub warnings: Vec<String>,
-    /// The warnings that lost content: a feature the reader cannot draw (text, a general
+    /// The warnings that lost content: a feature the reader cannot draw (text without a font, a general
     /// `pattern`, an unsupported filter primitive, a limit reached). The rest of `warnings` are
     /// notes: invalid or non-finite input skipped as the spec and resvg skip it, unknown elements,
     /// reference cycles, and small approximations. A caller that must match a reference renderer
@@ -60,10 +61,21 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Convert SVG text to a Pigment command buffer.
+/// Convert SVG text to a Pigment command buffer, with no fonts: any `text` is skipped and listed
+/// in [`Converted::unsupported`].
 pub fn convert(svg: &str) -> Result<Converted, Error> {
+    convert_with_fonts(svg, &[])
+}
+
+/// Convert SVG text to a Pigment command buffer, laying out `text` with `fonts` (matched by
+/// family, style, weight and stretch as CSS does; a character none of the matched face has comes
+/// from the first other font that has it, in this order). Text whose font family matches none of
+/// them, or that needs a script the shaper does not cover yet (right-to-left and Indic), is
+/// skipped and listed in [`Converted::unsupported`]. The command buffer holds the text as paths,
+/// so rendering it, and its strips, needs no fonts.
+pub fn convert_with_fonts(svg: &str, fonts: &[Face]) -> Result<Converted, Error> {
     let doc = xml::Document::parse(svg).map_err(Error::Xml)?;
-    let mut c = convert::Converter::new(&doc);
+    let mut c = convert::Converter::new(&doc, fonts);
     let out = c.run().map_err(|e| match e {
         convert::ConvertError::NotSvg => Error::NotSvg,
         convert::ConvertError::Size => Error::Size,

@@ -342,11 +342,46 @@ mod nebula {
 
 // ---------- SVG text to pixels (stage 2 milestone 1; feature `svg`) ----------
 #[cfg(feature = "svg")]
-pub use svg::svg_flat;
+pub use svg::{font_add, fonts_clear, svg_flat};
 
 #[cfg(feature = "svg")]
 mod svg {
+    use std::cell::RefCell;
+
+    use pigment_svg::FontStyle;
+
     use super::{mode, quality};
+
+    thread_local! {
+        /// The fonts `svg_flat` lays text out with, in the order they were added (the order a
+        /// missing character's fallback font is looked for in).
+        static FONTS: RefCell<Vec<pigment_svg::Face>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Adds a font (TrueType outlines: a `.ttf`, or an OpenType font with `glyf`) for text.
+    /// Returns its first family name, style (`normal`, `italic` or `oblique`) and weight, separated
+    /// by tabs, UTF-8. Errors start `svg invalid: `.
+    pub fn font_add(bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let face = pigment_svg::Face::parse(bytes.to_vec())
+            .map_err(|e| format!("svg invalid: font: {e}"))?;
+        let style = match face.style() {
+            FontStyle::Normal => "normal",
+            FontStyle::Italic => "italic",
+            FontStyle::Oblique => "oblique",
+        };
+        let info = format!(
+            "{}\t{style}\t{}",
+            face.families().first().map_or("", String::as_str),
+            face.weight()
+        );
+        FONTS.with(|f| f.borrow_mut().push(face));
+        Ok(info.into_bytes())
+    }
+
+    /// Removes every font added.
+    pub fn fonts_clear() {
+        FONTS.with(|f| f.borrow_mut().clear());
+    }
 
     /// Converts SVG text with pigment-svg and returns, in one buffer: the canvas width and height,
     /// the warnings' byte length, the warnings (UTF-8, one per line, sorted), the unsupported
@@ -389,7 +424,9 @@ mod svg {
         let q = quality(q).map_err(|e| invalid(&e))?;
         let encode = mode(encode).map_err(|e| invalid(&e))?;
         let text = std::str::from_utf8(svg).map_err(|_| invalid("the text is not UTF-8"))?;
-        let c = pigment_svg::convert(text).map_err(|e| invalid(&e.to_string()))?;
+        let c = FONTS
+            .with(|f| pigment_svg::convert_with_fonts(text, &f.borrow()))
+            .map_err(|e| invalid(&e.to_string()))?;
         if strict && !c.unsupported.is_empty() {
             return Err(["svg unsupported: ", &c.unsupported.join("; ")].concat());
         }

@@ -48,7 +48,7 @@ use crate::render::{
 };
 use crate::simd::F4;
 use crate::simd::fixed::ConstAlpha;
-use crate::turb::{ExactParams, ExactTurbulence};
+use crate::turb::{AXIS_OCTAVES, ExactParams, ExactTurbulence};
 
 /// Draw a noise layers op onto `tgt`.
 pub(crate) fn noise_layers(
@@ -124,10 +124,35 @@ pub(crate) fn noise_layers(
         ctx.bail.set(true);
         return Ok(());
     }
+    // Fast makes the layers it does not blur as Exact does (`exact_layers`), then merges them
+    // as float planes. Turbo, when it blurs none and draws at full resolution, takes Exact's
+    // 8-bit merge instead: resvg's bytes, without the planes (a grain layer's frame costs about
+    // a third less).
+    let unblurred = opts.layers.iter().all(|l| fast::layer_step(l.blur) == 1);
+    let quality = match quality {
+        Draw::Fast if ctx.turbo && unblurred && tgt.scale == 1 && route_unblurred() => Draw::Exact,
+        q => q,
+    };
     match quality {
         Draw::Exact => exact_noise_layers(opts, shape, b, cut, opacity, tgt, user, ctx, pool),
         Draw::Fast => fast::noise_layers(opts, shape, b, cut, opacity, tgt, user, ctx, pool),
     }
+}
+
+#[cfg(not(test))]
+fn route_unblurred() -> bool {
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Off: Turbo keeps unblurred layers on Fast's merge.
+    pub(crate) static ROUTE_UNBLURRED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+fn route_unblurred() -> bool {
+    ROUTE_UNBLURRED.get()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -223,19 +248,38 @@ pub(crate) fn exact_layers(
             f64::from(w),
             f64::from(h),
         );
+        // The channels this source's layers read through their matrices, and alpha, which the
+        // premultiplied round trip reads. The others come out 0: a matrix multiplies them by 0
+        // and gives the same +0 as for any level (levels are 0 or more).
+        let mut chans = [false, false, false, true];
+        for m in which
+            .iter()
+            .filter_map(|&i| opts.layers.get(i))
+            .filter(|o| o.source == l.source)
+        {
+            for (c, read) in chans.iter_mut().enumerate() {
+                *read |= (0..4).any(|r| m.matrix[r * 5 + c] != 0.0);
+            }
+        }
         let mut img = pool.bytes(wu * hu * 4)?;
         let alpha = src.data();
-        for y in 0..hu {
-            let ny = (y as f64 + off.1) / sy;
-            for x in 0..wu {
-                let i = (y * wu + x) * 4;
-                if alpha[i + 3] == 0 {
-                    continue;
+        let shows = |x: usize, y: usize| alpha[(y * wu + x) * 4 + 3] != 0;
+        let mut put = |x: usize, y: usize, mut px: [u8; 4]| {
+            layer::multiply(&mut px);
+            let i = (y * wu + x) * 4;
+            img[i..i + 4].copy_from_slice(&px);
+        };
+        if p.octaves <= AXIS_OCTAVES {
+            // Each column's and row's lattice per octave, made once (`ExactTurbulence::axis`).
+            let xa = t.axis(wu, off.0, sx, 0.0, true, &p);
+            let ya = t.axis(hu, off.1, sy, dy, false, &p);
+            t.grid(&xa, 0..wu, &ya, 0..hu, &p, chans, shows, put);
+        } else {
+            for y in 0..hu {
+                for x in (0..wu).filter(|&x| shows(x, y)) {
+                    let (nx, ny) = ((x as f64 + off.0) / sx, (y as f64 + off.1) / sy);
+                    put(x, y, t.pixel(nx, ny, x as f64, y as f64 + dy, &p));
                 }
-                let nx = (x as f64 + off.0) / sx;
-                let mut px = t.pixel(nx, ny, x as f64, y as f64 + dy, &p);
-                layer::multiply(&mut px);
-                img[i..i + 4].copy_from_slice(&px);
             }
         }
         turbs[si] = Some(img);
@@ -250,8 +294,7 @@ pub(crate) fn exact_layers(
             Some(Some(t)) => lay.data_mut().copy_from_slice(t),
             _ => lay.data_mut().fill(0),
         }
-        layer::color_matrix(lay.data_mut(), &l.matrix);
-        arithmetic_k1(l.opacity, lay.data_mut(), src.data());
+        matrix_k1(lay.data_mut(), src.data(), &l.matrix, l.opacity);
         if l.blur >= blur::MIN_SIGMA {
             layer::blur_rgba(lay.data_mut(), wu, hu, l.blur, pool)?;
         }
@@ -265,10 +308,10 @@ pub(crate) fn exact_layers(
     Ok(())
 }
 
-/// resvg's `feComposite operator="arithmetic"` with only `k1`: `k1 * i1 * i2` per premultiplied
-/// channel, alpha clamped to 0..1 and colour to alpha, truncated to 8 bits; transparent where the
-/// alpha is zero. Writes into `i1`.
-fn arithmetic_k1(k1: f32, i1: &mut [u8], i2: &[u8]) {
+/// resvg's `feComposite operator="arithmetic"` with only `k1` on one pixel: `k1 * c1 * c2` per
+/// premultiplied channel, alpha clamped to 0..1 and colour to alpha, truncated to 8 bits;
+/// transparent where the alpha is zero. Writes into `c1`.
+fn k1_pixel(k1: f32, c1: &mut [u8; 4], c2: &[u8; 4]) {
     let calc = |a: u8, b: u8, max: f32| {
         let r = k1 * (f32::from(a) / 255.0) * (f32::from(b) / 255.0);
         if r > max {
@@ -279,22 +322,42 @@ fn arithmetic_k1(k1: f32, i1: &mut [u8], i2: &[u8]) {
             0.0
         }
     };
-    for (c1, c2) in i1
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(i2.as_chunks::<4>().0.iter())
-    {
-        let a = calc(c1[3], c2[3], 1.0);
-        // usvg's `approx_zero_ulps(4)`.
-        if a.to_bits() & 0x7fff_ffff <= 4 {
-            *c1 = [0; 4];
-            continue;
+    let a = calc(c1[3], c2[3], 1.0);
+    // usvg's `approx_zero_ulps(4)`.
+    if a.to_bits() & 0x7fff_ffff <= 4 {
+        *c1 = [0; 4];
+        return;
+    }
+    let r = (calc(c1[0], c2[0], a) * 255.0) as u8;
+    let g = (calc(c1[1], c2[1], a) * 255.0) as u8;
+    let bl = (calc(c1[2], c2[2], a) * 255.0) as u8;
+    *c1 = [r, g, bl, (a * 255.0) as u8];
+}
+
+/// A layer from its turbulence, in place in `lay`: the colour matrix `m`, then [`k1_pixel`] with
+/// the shape `src` (its colour channels are its alpha) at `k1`. Where the shape is opaque the two
+/// are one function of the turbulence's pixel, remembered as it is met ([`layer::Memo`]) when
+/// the matrix allows.
+fn matrix_k1(lay: &mut [u8], src: &[u8], m: &crate::cmd::ColorMatrix, k1: f32) {
+    let lay = lay.as_chunks_mut::<4>().0;
+    let src = src.as_chunks::<4>().0;
+    let mut memo = layer::Memo::for_matrix(m, lay.len());
+    for (o, sp) in lay.iter_mut().zip(src) {
+        let mut p = *o;
+        match &mut memo {
+            Some(memo) if sp[3] == 255 => {
+                p = memo.get(p, |mut q| {
+                    layer::color_matrix_pixel(&mut q, m);
+                    k1_pixel(k1, &mut q, &[255; 4]);
+                    q
+                });
+            }
+            _ => {
+                layer::color_matrix_pixel(&mut p, m);
+                k1_pixel(k1, &mut p, sp);
+            }
         }
-        let r = (calc(c1[0], c2[0], a) * 255.0) as u8;
-        let g = (calc(c1[1], c2[1], a) * 255.0) as u8;
-        let bl = (calc(c1[2], c2[2], a) * 255.0) as u8;
-        *c1 = [r, g, bl, (a * 255.0) as u8];
+        *o = p;
     }
 }
 
@@ -916,6 +979,179 @@ mod tests {
         blend_grain_f32(&mut want, &src, 0.5);
         blend_grain(&mut got, &src, 0.5);
         assert_eq!(want, got);
+    }
+
+    /// The fused matrix and `k1` step, memoised where it can be, gives the bytes of the two in
+    /// turn pixel by pixel: turbulence pixels premultiplied and not, shapes opaque and soft,
+    /// matrices reading no colour channel, one (memoised) or several, opacities 0 to 1.
+    #[test]
+    fn matrix_k1_is_the_matrix_then_k1() {
+        let mut seed = 0x1234_5679u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let n = 300_000;
+        let mut turb = vec![0u8; n * 4];
+        let mut src = vec![0u8; n * 4];
+        for k in 0..n {
+            let r = rnd().to_le_bytes();
+            let a = if k % 2 == 0 { 255 } else { r[0] };
+            src[k * 4..k * 4 + 4].copy_from_slice(&[a; 4]);
+            let mut t = rnd().to_le_bytes();
+            if k % 3 != 0 {
+                for c in 0..3 {
+                    t[c] = t[c].min(t[3]);
+                }
+            }
+            turb[k * 4..k * 4 + 4].copy_from_slice(&t);
+        }
+        let seedwall = [
+            2.4, 0.0, 0.0, 0.0, -0.7, 2.4, 0.0, 0.0, 0.0, -0.7, 2.4, 0.0, 0.0, 0.0, -0.7, 0.0, 0.0,
+            0.0, 0.0, 0.08,
+        ];
+        let mut ms = vec![seedwall, [0.0; 20]];
+        let mut m = seedwall;
+        m[6] = 1.5;
+        ms.push(m);
+        let mut m = [0.0; 20];
+        m[3] = 0.6;
+        m[17] = -0.0;
+        m[18] = 1.2;
+        m[14] = 0.3;
+        ms.push(m);
+        for m in &ms {
+            for k1 in [1.0, 0.63, 0.0] {
+                let mut want = turb.clone();
+                for (p, sp) in want
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<4>().0)
+                {
+                    layer::color_matrix_pixel(p, m);
+                    k1_pixel(k1, p, sp);
+                }
+                let mut got = turb.clone();
+                matrix_k1(&mut got, &src, m, k1);
+                assert!(got == want, "matrix {m:?} k1 {k1}");
+            }
+        }
+    }
+
+    /// Turbo renders noise layers it blurs none of as Exact does, whole and in strips, and
+    /// keeps Fast's merge when one is blurred: over random scenes (one to three sources and
+    /// layers, both kinds, stitched or not, matrices reading any channels, opacities, both
+    /// colour spaces, shapes with soft alpha, fractional views).
+    #[test]
+    fn turbo_takes_exacts_merge_for_unblurred_noise_layers() {
+        use crate::builder::SceneBuilder;
+        use crate::cmd::{DrawOpts, NoiseLayer, NoiseSource, Paint, Region, Shape};
+        use crate::render::{Quality, render, render_rows};
+        let mut seed = 0x2545_f491u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            f64::from(seed) / f64::from(u32::MAX)
+        };
+        let mut routed = 0;
+        for case in 0..60 {
+            let (w, h) = (96 + (rnd() * 160.0) as u32, 64 + (rnd() * 120.0) as u32);
+            let view = ((rnd() * 7.0 - 3.0) as f32, (rnd() * 5.0 - 2.0) as f32);
+            let mut b = SceneBuilder::with_view(w, h, view.0, view.1);
+            let full = Shape::Rect {
+                x: -20.0,
+                y: -20.0,
+                w: w as f32 + 40.0,
+                h: h as f32 + 40.0,
+                rx: 0.0,
+            };
+            b.fill(
+                full,
+                Paint::Solid([0.2, 0.25, 0.4, 1.0]),
+                DrawOpts::default(),
+            );
+            let sources: Vec<NoiseSource> = (0..1 + (rnd() * 3.0) as usize)
+                .map(|_| NoiseSource {
+                    kind: if rnd() < 0.5 {
+                        NoiseKind::FractalNoise
+                    } else {
+                        NoiseKind::Turbulence
+                    },
+                    base_frequency: [(0.01 + rnd()) as f32, (0.01 + rnd()) as f32],
+                    octaves: 1 + (rnd() * 3.0) as u32,
+                    seed: (rnd() * 100.0) as i32 - 20,
+                    stitch: rnd() < 0.6,
+                })
+                .collect();
+            let layers: Vec<NoiseLayer> = (0..1 + (rnd() * 3.0) as usize)
+                .map(|_| {
+                    let mut matrix = [0f32; 20];
+                    for v in matrix.iter_mut() {
+                        if rnd() < 0.3 {
+                            *v = (rnd() * 4.0 - 1.5) as f32;
+                        }
+                    }
+                    NoiseLayer {
+                        source: (rnd() * sources.len() as f64) as u32 % sources.len() as u32,
+                        matrix,
+                        opacity: (0.2 + rnd()).min(1.0) as f32,
+                        blur: [0.0, 0.0, 0.0, 0.8, 1.6, 3.0][(rnd() * 6.0) as usize % 6],
+                    }
+                })
+                .collect();
+            let region = Region {
+                x: (rnd() * 30.0 - 10.0) as f32,
+                y: (rnd() * 30.0 - 10.0) as f32,
+                w: (w as f64 * (0.5 + rnd() * 0.7)) as f32,
+                h: (h as f64 * (0.5 + rnd() * 0.7)) as f32,
+            };
+            let unblurred = layers.iter().all(|l| l.blur < 2.0);
+            let opts = NoiseLayersOpts {
+                sources,
+                layers,
+                region,
+                color_space: if rnd() < 0.7 {
+                    ColorSpace::Linear
+                } else {
+                    ColorSpace::Srgb
+                },
+                opacity: (0.3 + rnd()).min(1.0) as f32,
+            };
+            let (cx, cy) = ((rnd() * w as f64) as f32, (rnd() * h as f64) as f32);
+            let (rx, ry) = ((20.0 + rnd() * 80.0) as f32, (20.0 + rnd() * 60.0) as f32);
+            let alpha = (0.3 + rnd() * 0.7) as f32;
+            b.noise_layers(opts, |b| {
+                b.fill(
+                    Shape::Ellipse { cx, cy, rx, ry },
+                    Paint::Solid([1.0, 1.0, 1.0, alpha]),
+                    DrawOpts::default(),
+                );
+            });
+            let cmds = b.finish();
+            let cut = (h / 3, h / 3 + 1 + (rnd() * f64::from(h / 2)) as u32);
+            let turbo = render(&cmds, Quality::Turbo, &[]).unwrap().rgba;
+            let turbo_rows = render_rows(&cmds, Quality::Turbo, &[], cut).unwrap().rgba;
+            ROUTE_UNBLURRED.set(false);
+            let unrouted = render(&cmds, Quality::Turbo, &[]).unwrap().rgba;
+            ROUTE_UNBLURRED.set(true);
+            if unblurred {
+                let exact = render(&cmds, Quality::Exact, &[]).unwrap().rgba;
+                let exact_rows = render_rows(&cmds, Quality::Exact, &[], cut).unwrap().rgba;
+                assert!(turbo == exact, "case {case}");
+                assert!(turbo_rows == exact_rows, "case {case} rows {cut:?}");
+                routed += 1;
+            } else {
+                assert!(turbo == unrouted, "case {case}");
+            }
+        }
+        assert!(
+            (10..=50).contains(&routed),
+            "{routed} of 60 cases unblurred"
+        );
     }
 
     /// Seedwall's grain at `amount` (its colour matrix's alpha row), 256 x 256 pixel tiles.

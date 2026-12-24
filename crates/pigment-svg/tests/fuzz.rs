@@ -221,9 +221,30 @@ struct Stats {
     rendered: usize,
 }
 
+/// Seedwall's fonts when they are beside this repo (SEEDWALL_DIR), so text is laid out too;
+/// else none (text is then listed and skipped).
+fn fonts() -> &'static [pigment_svg::Face] {
+    static FONTS: std::sync::OnceLock<Vec<pigment_svg::Face>> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        let root = std::env::var("SEEDWALL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Seedwall"));
+        let Ok(entries) = std::fs::read_dir(root.join("public/fonts")) else {
+            return Vec::new();
+        };
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
+        paths.retain(|p| p.extension().is_some_and(|x| x == "ttf"));
+        paths.sort();
+        paths
+            .iter()
+            .filter_map(|p| pigment_svg::Face::parse(std::fs::read(p).ok()?).ok())
+            .collect()
+    })
+}
+
 /// Converts, costs and renders `text`; panics only if Pigment does.
 fn exercise(text: &str, stats: &mut Stats) {
-    let Ok(c) = pigment_svg::convert(text) else {
+    let Ok(c) = pigment_svg::convert_with_fonts(text, fonts()) else {
         return;
     };
     stats.converted += 1;

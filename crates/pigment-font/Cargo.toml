@@ -1,0 +1,15 @@
+[package]
+name = "pigment-font"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pigment's font reader and shaper: TrueType outlines, cmap, metrics and OpenType layout (GSUB, GPOS) for SVG text."
+
+# None: Pigment's runtime is std and alloc only (scripts/check-deps.sh).
+[dependencies]
+
+[dev-dependencies]
+# Test oracles only: the shaping and outline tests compare with rustybuzz and ttf-parser, the
+# versions resvg-js 2.6 (Seedwall's rasteriser) shapes text with.
+rustybuzz = "=0.13.0"
+ttf-parser = "=0.20.0"

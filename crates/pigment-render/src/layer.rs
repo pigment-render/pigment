@@ -429,16 +429,63 @@ pub(crate) fn convert(data: &mut [u8], table: &[u8; 256]) {
 
 /// `feColorMatrix type="matrix"` on unpremultiplied 8-bit channels, as resvg does.
 pub(crate) fn color_matrix(data: &mut [u8], m: &ColorMatrix) {
+    for p in data.as_chunks_mut::<4>().0 {
+        color_matrix_pixel(p, m);
+    }
+}
+
+/// A function of a premultiplied pixel that reads only its colour channel `c` and its alpha,
+/// remembered for each pair as it is first met. A colour matrix that reads at most one colour
+/// channel is one ([`Memo::for_matrix`]): the channels it does not read are demultiplied to
+/// finite levels and multiplied by a zero, which gives the same signed zero for every level
+/// (all are 0 or more) and so leaves every sum as it was.
+pub(crate) struct Memo {
+    c: usize,
+    /// Per (alpha, channel `c`): the result's bytes, with bit 32 set once it is known.
+    t: Vec<u64>,
+}
+
+impl Memo {
+    /// For `m` over `n` pixels: `None` when it reads two colour channels or more, or the image is
+    /// too small for the table to pay.
+    pub(crate) fn for_matrix(m: &ColorMatrix, n: usize) -> Option<Memo> {
+        let mut read = (0..3).filter(|&c| (0..4).any(|r| m[r * 5 + c] != 0.0));
+        let c = read.next().unwrap_or(0);
+        (read.next().is_none() && n >= MEMO_MIN_PIXELS).then(|| Memo {
+            c,
+            t: vec![0; 256 * 256],
+        })
+    }
+
+    /// `f` at `p`, which is given `p` with its other colour channels 0.
+    #[inline(always)]
+    pub(crate) fn get(&mut self, p: [u8; 4], f: impl FnOnce([u8; 4]) -> [u8; 4]) -> [u8; 4] {
+        let k = usize::from(p[3]) << 8 | usize::from(p[self.c]);
+        let e = self.t[k];
+        if e != 0 {
+            return (e as u32).to_le_bytes();
+        }
+        let mut q = [0u8; 4];
+        q[self.c] = p[self.c];
+        q[3] = p[3];
+        let out = f(q);
+        self.t[k] = u64::from(u32::from_le_bytes(out)) | 1 << 32;
+        out
+    }
+}
+
+/// Below this many pixels [`Memo::for_matrix`] declines (its table is 512 KB).
+const MEMO_MIN_PIXELS: usize = 4096;
+
+/// [`color_matrix`] on one premultiplied pixel.
+pub(crate) fn color_matrix_pixel(p: &mut [u8; 4], m: &ColorMatrix) {
     // resvg's `from_normalized` truncates.
     let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
-    for p in data.as_chunks_mut::<4>().0.iter_mut() {
-        demultiply(p);
-        let [r, g, b, a] = [p[0], p[1], p[2], p[3]].map(|c| f32::from(c) / 255.0);
-        let row = |i: usize| r * m[i] + g * m[i + 1] + b * m[i + 2] + a * m[i + 3] + m[i + 4];
-        let out = [to(row(0)), to(row(5)), to(row(10)), to(row(15))];
-        p.copy_from_slice(&out);
-        multiply(p);
-    }
+    demultiply(p);
+    let [r, g, b, a] = p.map(|c| f32::from(c) / 255.0);
+    let row = |i: usize| r * m[i] + g * m[i + 1] + b * m[i + 2] + a * m[i + 3] + m[i + 4];
+    *p = [to(row(0)), to(row(5)), to(row(10)), to(row(15))];
+    multiply(p);
 }
 
 /// Gaussian blur of each channel of a premultiplied RGBA8 image, transparent outside it, with
@@ -550,6 +597,75 @@ mod tests {
     use super::*;
     use crate::geom::oracle::{Own, OwnMut};
     use tiny_skia as ts;
+
+    /// A [`Memo`] of [`color_matrix_pixel`] gives the per-pixel bytes, for every
+    /// (channel, alpha) pair and arbitrary other channels, over matrices reading no colour channel
+    /// or one, with signed zeros, large and fractional coefficients.
+    #[test]
+    fn color_matrix_memo_is_per_pixel() {
+        let n = 4 * 256 * 256;
+        let mut seed = 0x9e37_79b9u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut img = vec![0u8; n * 4];
+        for (k, p) in img.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let r = rnd().to_le_bytes();
+            *p = if k < 256 * 256 {
+                // Every (c, a) for each channel, others random.
+                [
+                    (k & 255) as u8,
+                    (k & 255) as u8,
+                    (k & 255) as u8,
+                    (k >> 8) as u8,
+                ]
+            } else {
+                r
+            };
+            if k % 3 == 0 {
+                // Premultiplied pixels, too.
+                let a = p[3];
+                for c in &mut p[..3] {
+                    *c = (*c).min(a);
+                }
+            }
+        }
+        let mut ms: Vec<ColorMatrix> = Vec::new();
+        for c in 0..4 {
+            let mut m = [0f32; 20];
+            for r in 0..4 {
+                m[r * 5 + c] = [2.4, -1.3, 0.37, 7.0][r];
+                m[r * 5 + 4] = [-0.7, 0.2, 0.0, 0.08][r];
+            }
+            // Signed zeros on the channels not read.
+            for z in 0..3 {
+                if z != c {
+                    m[z * 5 + z] = -0.0;
+                }
+            }
+            ms.push(m);
+        }
+        ms.push([
+            2.4, 0.0, 0.0, 0.0, -0.7, 2.4, 0.0, 0.0, 0.0, -0.7, 2.4, 0.0, 0.0, 0.0, -0.7, 0.0, 0.0,
+            0.0, 0.0, 0.08,
+        ]);
+        for m in &ms {
+            let mut want = img.clone();
+            color_matrix(&mut want, m);
+            let mut got = img.clone();
+            let mut memo = Memo::for_matrix(m, n).expect("one colour channel read");
+            for p in got.as_chunks_mut::<4>().0 {
+                *p = memo.get(*p, |mut q| {
+                    color_matrix_pixel(&mut q, m);
+                    q
+                });
+            }
+            assert!(got == want, "matrix {m:?}");
+        }
+    }
 
     /// tiny-skia's layer composite as `render::composite` drew it before round 15: a pattern of
     /// `src` (Bilinear, Pad, `opacity`) at the whole-pixel offset, filling its rect.
