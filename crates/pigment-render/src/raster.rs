@@ -637,7 +637,20 @@ fn fill_tile(
             bottom: box_h as f32,
         });
         let mut finite = true;
+        // A strip's pixmap: a piece wholly above or below its rows (with a row to spare) adds
+        // no winding on them, so it is not built. One with a point that is not finite is kept,
+        // as it ends the build.
+        let rows = uncut.map(|_| ((shift - 1) as f32, (shift + th as i32 + 1) as f32));
+        let off = |pts: &[Point]| {
+            rows.is_some_and(|(lo, hi)| {
+                pts.iter().all(|p| p.y.is_finite() && p.y < lo)
+                    || pts.iter().all(|p| p.y.is_finite() && p.y > hi)
+            })
+        };
         path_edges(path, |e| match (&clip, e) {
+            (_, Piece::Line(p0, p1)) if off(&[p0, p1]) => {}
+            (_, Piece::Quad(p)) if off(&p) => {}
+            (_, Piece::Cubic(p)) if off(&p) => {}
             (None, Piece::Line(p0, p1)) => push_line(edges, p0, p1),
             (None, Piece::Quad(p)) => push_quad(edges, &p),
             (None, Piece::Cubic(p)) => push_cubic(edges, &p),

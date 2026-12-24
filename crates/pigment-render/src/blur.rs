@@ -72,6 +72,59 @@ fn horz(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
     }
 }
 
+/// [`horz`] with [`ROWS`] rows side by side: a row's running sum is a chain of dependent adds as
+/// long as the row, and rows are independent, so several run interleaved (each with its own sum,
+/// in the same order as alone: the same bits), which the processor overlaps.
+fn horz_rows(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+    let inv = 1.0 / box_width(r) as f32;
+    let mut y = 0;
+    while y + ROWS <= h {
+        let src = &src[y * w..(y + ROWS) * w];
+        let dst = &mut dst[y * w..(y + ROWS) * w];
+        let mut acc = [0f32; ROWS];
+        for x in 0..r.min(w) {
+            for (l, a) in acc.iter_mut().enumerate() {
+                *a += src[l * w + x];
+            }
+        }
+        for x in 0..w {
+            if x.wrapping_add(r) < w {
+                let at = x.wrapping_add(r);
+                for (l, a) in acc.iter_mut().enumerate() {
+                    *a += src[l * w + at];
+                }
+            }
+            for (l, a) in acc.iter().enumerate() {
+                dst[l * w + x] = a * inv;
+            }
+            if x >= r {
+                for (l, a) in acc.iter_mut().enumerate() {
+                    *a -= src[l * w + x - r];
+                }
+            }
+        }
+        y += ROWS;
+    }
+    horz(&src[y * w..], &mut dst[y * w..], w, h - y, r);
+}
+
+/// Rows [`horz_rows`] runs side by side.
+const ROWS: usize = 8;
+
+/// `src` (`h` rows of `w`) to `dst` as `w` rows of `h`, in tiles of 16 x 16 values.
+fn transpose<T: Copy>(src: &[T], dst: &mut [T], w: usize, h: usize) {
+    const T: usize = 16;
+    for y0 in (0..h).step_by(T) {
+        for x0 in (0..w).step_by(T) {
+            for y in y0..(y0 + T).min(h) {
+                for x in x0..(x0 + T).min(w) {
+                    dst[x * h + y] = src[y * w + x];
+                }
+            }
+        }
+    }
+}
+
 fn vert(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, acc: &mut [f32]) {
     let inv = 1.0 / box_width(r) as f32;
     acc.fill(0.0);
@@ -207,7 +260,7 @@ pub fn box_blur_8bit(
         }
         vert(buf, tmp, w, h, r, acc);
         tmp.iter_mut().for_each(|v| *v = v.round_ties_even());
-        horz(tmp, buf, w, h, r);
+        horz_rows(tmp, buf, w, h, r);
         buf.iter_mut().for_each(|v| *v = v.round_ties_even());
     }
 }
@@ -777,7 +830,7 @@ pub fn iir(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
 /// then columns, then one gain `(nu / lambda)^(2 * steps)` for both axes together. The caller
 /// truncates `value * 255` back to 8 bits, as resvg does. A sigma below [`MIN_SIGMA`] leaves
 /// `buf` unchanged.
-pub fn iir_8bit(buf: &mut [f64], w: usize, h: usize, sigma: f32) {
+pub fn iir_8bit(buf: &mut [f64], w: usize, h: usize, sigma: f32, turned: &mut [f64]) {
     if sigma < MIN_SIGMA || w == 0 || h == 0 {
         return;
     }
@@ -786,33 +839,125 @@ pub fn iir_8bit(buf: &mut [f64], w: usize, h: usize, sigma: f32) {
     let steps = IIR_STEPS as usize;
     let lambda = (sigma * sigma) / (2.0 * steps as f64);
     let dnu = (1.0 + 2.0 * lambda - (1.0 + 4.0 * lambda).sqrt()) / (2.0 * lambda);
-    for row in buf.chunks_exact_mut(w) {
-        for _ in 0..steps {
-            for x in 1..w {
-                row[x] += dnu * row[x - 1];
-            }
-            for x in (1..w).rev() {
-                row[x - 1] += dnu * row[x];
-            }
-        }
-    }
-    for x in 0..w {
-        for _ in 0..steps {
-            for y in 1..h {
-                buf[y * w + x] += dnu * buf[(y - 1) * w + x];
-            }
-            for y in (1..h).rev() {
-                buf[(y - 1) * w + x] += dnu * buf[y * w + x];
-            }
-        }
-    }
+    // The row pass is the column pass on the plane turned on its side (`turned`, `w * h` values):
+    // each row's steps in the same order (the same bits), every row's side by side.
+    let turned = &mut turned[..w * h];
+    transpose(buf, turned, w, h);
+    iir_cols(turned, h, w, steps, dnu);
+    transpose(turned, buf, h, w);
+    iir_cols(buf, w, h, steps, dnu);
     let post_scale = ((dnu * dnu).sqrt() / (lambda * lambda).sqrt()).powi(2 * steps as i32);
     buf.iter_mut().for_each(|v| *v *= post_scale);
+}
+
+/// [`iir_8bit`]'s passes down each column of a `w` x `h` plane, a row at a time: every column's
+/// step `y` after its step `y - 1`, in the same order per column as one column at a time.
+fn iir_cols(buf: &mut [f64], w: usize, h: usize, steps: usize, dnu: f64) {
+    for _ in 0..steps {
+        for y in 1..h {
+            let (above, row) = buf[(y - 1) * w..(y + 1) * w].split_at_mut(w);
+            for (v, a) in row.iter_mut().zip(above.iter()) {
+                *v += dnu * a;
+            }
+        }
+        for y in (1..h).rev() {
+            let (above, row) = buf[(y - 1) * w..(y + 1) * w].split_at_mut(w);
+            for (a, v) in above.iter_mut().zip(row.iter()) {
+                *a += dnu * v;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pseudo-random 8-bit levels, some runs of zeros among them (a layer's empty rows).
+    fn levels(n: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|i| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if (i / 37) % 3 == 0 {
+                    0.0
+                } else {
+                    (s >> 24) as f32
+                }
+            })
+            .collect()
+    }
+
+    /// [`box_blur_8bit`], its rows run side by side ([`horz_rows`]), gives the bits of one row at a
+    /// time ([`horz`]).
+    #[test]
+    fn box_blur_8bit_rows_side_by_side_match_one_at_a_time() {
+        for (w, h) in [(1, 1), (5, 3), (40, 8), (41, 17), (300, 23), (17, 300)] {
+            for sigma in [2.0f32, 3.15, 10.0, 37.8, 200.0] {
+                let src = levels(w * h, (w * 31 + h) as u32);
+                let mut got = src.clone();
+                let (mut tmp, mut acc) = (vec![0f32; w * h], vec![0f32; w]);
+                box_blur_8bit(&mut got, w, h, sigma, &mut tmp, &mut acc);
+                let mut want = src;
+                for &r in &box_radii(sigma) {
+                    if r == 0 {
+                        continue;
+                    }
+                    vert(&want, &mut tmp, w, h, r, &mut acc);
+                    tmp.iter_mut().for_each(|v| *v = v.round_ties_even());
+                    horz(&tmp, &mut want, w, h, r);
+                    want.iter_mut().for_each(|v| *v = v.round_ties_even());
+                }
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "{w}x{h} sigma {sigma}");
+            }
+        }
+    }
+
+    /// [`iir_8bit`], its rows turned into columns and the columns run a row at a time, gives the
+    /// bits of one row, then one column, at a time.
+    #[test]
+    fn iir_turned_matches_one_at_a_time() {
+        for (w, h) in [(1, 1), (3, 9), (16, 8), (17, 19), (120, 33)] {
+            for sigma in [0.6f32, 1.0, 1.58, 1.99] {
+                let src: Vec<f64> = levels(w * h, (w + 7 * h) as u32)
+                    .iter()
+                    .map(|&v| f64::from(v) / 255.0)
+                    .collect();
+                let mut got = src.clone();
+                iir_8bit(&mut got, w, h, sigma, &mut vec![0.0; w * h]);
+                let mut want = src;
+                let sigma = f64::from(sigma);
+                let steps = IIR_STEPS as usize;
+                let lambda = (sigma * sigma) / (2.0 * steps as f64);
+                let dnu = (1.0 + 2.0 * lambda - (1.0 + 4.0 * lambda).sqrt()) / (2.0 * lambda);
+                for row in want.chunks_exact_mut(w) {
+                    for _ in 0..steps {
+                        for x in 1..w {
+                            row[x] += dnu * row[x - 1];
+                        }
+                        for x in (1..w).rev() {
+                            row[x - 1] += dnu * row[x];
+                        }
+                    }
+                }
+                for x in 0..w {
+                    for _ in 0..steps {
+                        for y in 1..h {
+                            want[y * w + x] += dnu * want[(y - 1) * w + x];
+                        }
+                        for y in (1..h).rev() {
+                            want[(y - 1) * w + x] += dnu * want[y * w + x];
+                        }
+                    }
+                }
+                let post = ((dnu * dnu).sqrt() / (lambda * lambda).sqrt()).powi(2 * steps as i32);
+                want.iter_mut().for_each(|v| *v *= post);
+                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "{w}x{h} sigma {sigma}");
+            }
+        }
+    }
 
     /// `box_profile_to` is `box_profile` cut to `end`, bit for bit, wherever `end` falls: at 0,
     /// inside the first box, in the middle, within the passes' reach of the far end, at and past

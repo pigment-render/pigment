@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import { loadPigment, type PigmentApi } from "../src/load";
 import { stitchStrips } from "../src/strips";
-import { loadSvg, PigmentSvgError, planSvg, renderSvg, renderSvgStrip, renderSvgWith, svgCommands, svgCost } from "../src/svg";
+import { loadSvg, PigmentSvgError, planSvg, renderSvg, renderSvgCommandsStrip, renderSvgStrip, renderSvgStripWith, renderSvgWith, svgCommands, svgCost } from "../src/svg";
 import { decodePng, fidelity, meetsBar, requireWasm, resvgRgba, showFidelity, stripDiff, svgDoc } from "./helpers";
 
 const W = 160, H = 90;
@@ -136,6 +136,20 @@ describe("renderSvg", () => {
     expect(split.predictedMs).toBeLessThanOrEqual(7);
     expect(split.rows[0]![0]).toBe(0);
     expect(split.rows.at(-1)![1]).toBe(630);
+    // The plan read the SVG once: its commands are pigment-svg's, and each strip renders from them
+    // to the bytes renderSvgStrip makes from the SVG.
+    expect(Buffer.from(split.commands).equals(Buffer.from(svgCommands(api, blurCard).bytes))).toBe(true);
+    expect(split.predictedReadMs).toBeGreaterThan(0);
+    for (const rows of [split.rows[0]!, split.rows.at(-1)!]) {
+      const fromCommands = renderSvgCommandsStrip(api, split.commands, { quality: "turbo", encode: "speed", rows });
+      const fromSvg = renderSvgStripWith(api, blurCard, { quality: "turbo", encode: "speed", rows }).bytes;
+      expect(Buffer.from(fromCommands).equals(Buffer.from(fromSvg))).toBe(true);
+    }
+    expect(() => renderSvgCommandsStrip(api, split.commands, { rows: [10, 5] })).toThrow(PigmentSvgError);
+    expect(() => renderSvgCommandsStrip(api, "x" as unknown as Uint8Array, { rows: [0, 32] })).toThrow(/commands must be a Uint8Array/);
+    // A host's own margin per generator: a smaller one plans no more strips.
+    expect(planSvg(api, blurCard, { maxStrips: 20, margin: 0.5 }).strips).toBeLessThan(split.strips);
+    expect(() => planSvg(api, blurCard, { margin: -1 })).toThrow(/margin/);
     // A plain 4K frame in one request is over 10 ms; with room it is planned.
     const big = svgDoc(3840, 2160, `<rect width="3840" height="2160" fill="#123"/><circle cx="1900" cy="1000" r="900" fill="#ff8a3d"/>`);
     expect(() => planSvg(api, big, { maxStrips: 1 })).toThrow(/svg budget: predicted/);

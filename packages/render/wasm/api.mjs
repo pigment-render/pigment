@@ -77,9 +77,9 @@ export function bindApi(wasm) {
         if (!Array.isArray(rows) || rows.length !== 2) throw new Error("svg invalid: rows must be [y0, y1]");
         rowsArg(rows[0], rows[1]);
       }
-      // Mode 5 takes [most strips, row alignment] in `rows` (crates/pigment-wasm/src/lib.rs).
-      if (out === 5 && (!Array.isArray(rows) || rows.length !== 2)) throw new Error("svg invalid: strip costs take [most strips, alignment]");
-      const [y0, y1] = out === 3 || out === 5 ? rows : [0, 0];
+      // Modes 5 and 6 take [most strips, row alignment] in `rows` (crates/pigment-wasm/src/lib.rs).
+      if ((out === 5 || out === 6) && (!Array.isArray(rows) || rows.length !== 2)) throw new Error("svg invalid: strip costs take [most strips, alignment]");
+      const [y0, y1] = out === 3 || out === 5 || out === 6 ? rows : [0, 0];
       const bytes = typeof text === "string" ? new TextEncoder().encode(text) : text;
       return live().svgFlat(bytes, out, qualityName(quality), encode, alpha, strict, y0, y1);
     },

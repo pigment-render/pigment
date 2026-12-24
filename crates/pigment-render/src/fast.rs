@@ -78,17 +78,23 @@ pub(crate) fn step(sigma: f32) -> usize {
     }
 }
 
-/// Whether a group's blur runs on a coarse grid in Fast. Not when its step is 1, and not for a
-/// linearRGB group whose content is more than one flat colour: resvg rounds to 8 bits after
-/// each of its ten box passes, and in linearRGB a channel that is near black (a few levels)
-/// comes back to sRGB in steps of about 13 levels, which a float blur on a grid does not copy
-/// (even per-pass rounding of the cells does not: a cell is not a pixel). Such groups are drawn
-/// as Exact draws them. Flat colour layers keep their colour and only blur alpha, so the
+/// Whether a group's blur runs on a coarse grid in Fast (and Turbo). Not when its step is 1, and
+/// in Fast not for a linearRGB group whose content is more than one flat colour: resvg rounds to
+/// 8 bits after each of its ten box passes, and in linearRGB a channel that is near black (a few
+/// levels) comes back to sRGB in steps of about 13 levels, which a float blur on a grid does not
+/// copy (even per-pass rounding of the cells does not: a cell is not a pixel). Such groups are
+/// drawn as Exact draws them. Flat colour layers keep their colour and only blur alpha, so the
 /// steps do not arise.
-pub(crate) fn coarse(opts: &GroupOpts, children: &[Op]) -> bool {
+///
+/// Turbo puts those on the grid too (milestone 3): the full-resolution blur of a share card's
+/// aurora, mesh or glass layers is 15 to 30 ms a strip, the grid's well under one. Measured
+/// against resvg, spirograph, frutiger-aero and mesh-gradient still meet the bar; cutting-mat's
+/// near-black mat moves by a level or two over 14% of its pixels (it met the bar only without
+/// text at 1200x630, and has text), and aurora (which did not meet it) moves further from it.
+pub(crate) fn coarse(opts: &GroupOpts, children: &[Op], turbo: bool) -> bool {
     let grid = opts.blur >= blur::MIN_SIGMA && step(opts.blur) > 1;
     let flat = opts.color_matrix.is_none() && flat_color(children).is_some();
-    grid && (opts.color_space != ColorSpace::Linear || flat)
+    grid && (opts.color_space != ColorSpace::Linear || flat || turbo)
 }
 
 /// A grid of `gw` x `gh` cells of `s` device pixels; cell (i, j) covers device x from
@@ -367,7 +373,8 @@ fn flat_color(ops: &[Op]) -> Option<[f32; 3]> {
 
 /// `ops` drawn into the grid as premultiplied 0..1 planes, `[a]` when `alpha_only` else
 /// `[r, g, b, a]`, each cell counting only its part inside `b`. `full` caches a full resolution
-/// drawing of `ops` over `b` between calls (for content that cannot be drawn scaled).
+/// drawing of `ops` over `b` between calls (for content that cannot be drawn scaled). With
+/// `rows`, only the cell rows `j0..j1` are drawn (a strip's, [`strip_cells`]); the rest stay 0.
 #[allow(clippy::too_many_arguments)]
 fn grid_planes(
     ops: &[Op],
@@ -380,7 +387,25 @@ fn grid_planes(
     linear: bool,
     max_q: usize,
     full: &mut Option<geom::Pixmap>,
+    rows: Option<(usize, usize)>,
 ) -> Result<Vec<Vec<f32>>, Error> {
+    let (j0, j1) = rows.unwrap_or((0, g.gh));
+    // The box's rows those cells cover (all of `b` without `rows`).
+    let b = match rows {
+        None => b,
+        Some(_) => {
+            let y0 = (g.y0 + (j0 * g.s) as f64).floor() as i64;
+            let y1 = (g.y0 + (j1 * g.s) as f64).ceil() as i64;
+            match b.intersect(Bounds { y0, y1, ..b }) {
+                Some(c) => c,
+                None => {
+                    let n = g.len();
+                    let k = if alpha_only { 1 } else { 4 };
+                    return (0..k).map(|_| zeros::<f32>(n)).collect();
+                }
+            }
+        }
+    };
     let n = g.len();
     let channels: &[usize] = if alpha_only { &[3] } else { &[0, 1, 2, 3] };
     let mut planes = Vec::with_capacity(channels.len());
@@ -391,12 +416,17 @@ fn grid_planes(
         // Drawn at `q` pixels per cell and averaged down: tiny-skia places antialiased edges to
         // a quarter of a pixel, which at one pixel per cell would move edges by up to s / 8.
         let q = g.s.min(max_q).max(1);
-        let (pw, ph) = (g.gw * q, g.gh * q);
+        let (pw, ph) = (g.gw * q, (j1 - j0) * q);
         let mut pm = pool.pixmap(pw as u32, ph as u32)?;
         let k = q as f32 / g.s as f32;
         let t = user
             .post_translate(-g.x0 as f32, -g.y0 as f32)
             .post_scale(k, k);
+        let t = if j0 > 0 {
+            t.post_translate(0.0, -((j0 * q) as f32))
+        } else {
+            t
+        };
         {
             let mut tgt = Target {
                 pm: pm.as_mut(),
@@ -422,8 +452,11 @@ fn grid_planes(
         let mut acc = vec![0u32; g.gw];
         for (p, &c) in planes.iter_mut().zip(channels) {
             for (j, (prow, &fy)) in p.chunks_exact_mut(g.gw).zip(&wy).enumerate() {
+                if !(j0..j1).contains(&j) {
+                    continue;
+                }
                 acc.fill(0);
-                for row in data[j * q * pw * 4..][..q * pw * 4].chunks_exact(pw * 4) {
+                for row in data[(j - j0) * q * pw * 4..][..q * pw * 4].chunks_exact(pw * 4) {
                     for (a, cell) in acc.iter_mut().zip(row.chunks_exact(q * 4)) {
                         let mut sum = 0;
                         for px in cell.as_chunks::<4>().0 {
@@ -1369,6 +1402,7 @@ pub(crate) fn group_layer(
     opts: &GroupOpts,
     children: &[Op],
     b: Bounds,
+    lb: Bounds,
     direct: Option<f32>,
     tgt: &mut Target,
     user: geom::Transform,
@@ -1400,6 +1434,7 @@ pub(crate) fn group_layer(
         flat.is_none() && linear,
         SUPERSAMPLE,
         &mut full,
+        strip_cells(&g, lb, opts, ctx),
     )?;
     if let Some(f) = full {
         pool.give(f.take());
@@ -1430,8 +1465,8 @@ pub(crate) fn group_layer(
         ctx.bail.set(true);
         return Ok(None);
     }
-    // On a cell grid the layer is whole cells of it (the caller composites it over the same box).
-    let lb = crate::coarse::layer_box(tgt, b, ctx);
+    // `lb`: the layer's box on the target (on a cell grid whole cells of it; in a strip only the
+    // rows the strip needs), which the caller composites it over.
     let mut pm = tgt.layer(lb, pool)?;
     {
         let layers = [Layer {
@@ -1462,10 +1497,47 @@ pub(crate) fn group_layer(
         );
     }
     for (strip, ext) in strips {
-        exact_strip(&mut pm, b, strip, ext, opts, children, user, ctx, pool)?;
+        // In a strip render, only the rows of the layer it keeps, computed over those rows and
+        // the blur's reach (as the windowed renderer cuts an Exact layer).
+        let (strip, ext) = if ctx.cut.get() {
+            let Some(strip) = strip.intersect(lb) else {
+                continue;
+            };
+            let reach = i64::from(crate::layer::effect_margin(opts)) + 2;
+            let Some(ext) = ext.intersect(Bounds {
+                y0: strip.y0 - reach,
+                y1: strip.y1 + reach,
+                ..ext
+            }) else {
+                continue;
+            };
+            (strip, ext)
+        } else {
+            (strip, ext)
+        };
+        exact_strip(&mut pm, lb, strip, ext, opts, children, user, ctx, pool)?;
     }
     Ok(Some(pm))
 }
+
+/// In a strip render (`lb`, the layer's rows the strip needs): the cell rows of `g` whose content
+/// can reach those rows, through the blur (its reach on device pixels, and a cell per box pass on
+/// the grid) and the upsampling's taps (two cells). The rest of the layer is not drawn: their
+/// cells stay 0, which only cells beyond that reach read. `None` (every row) outside a strip.
+fn strip_cells(g: &Grid, lb: Bounds, opts: &GroupOpts, ctx: &Ctx) -> Option<(usize, usize)> {
+    if !ctx.cut.get() {
+        return None;
+    }
+    let reach = f64::from(layer::effect_margin(opts)) + (2 + PASS_CELLS) as f64 * g.s as f64;
+    let s = g.s as f64;
+    let j0 = ((lb.y0 as f64 - reach - g.y0) / s).floor().max(0.0) as usize;
+    let j1 = (((lb.y1 as f64 + reach - g.y0) / s).ceil().max(0.0) as usize).min(g.gh);
+    (j0 > 0 || j1 < g.gh).then_some((j0.min(j1), j1))
+}
+
+/// The cells a grid blur's passes spread content by, beyond its reach on device pixels, at most
+/// (each pass's kernel reaches a cell further at most; resvg's three boxes, one cell each).
+pub(crate) const PASS_CELLS: usize = 3;
 
 /// Where the layer box cuts content (the shape reaches the box edge), the blur's falloff at the
 /// edge is resvg's zero padding applied to a hard edge, which a grid cell straddling the edge
@@ -3393,7 +3465,9 @@ pub(crate) fn noise_layers(
                 }
             }
             None => {
-                let mut p = grid_planes(shape, &gf, b, user, ctx, pool, true, false, 1, &mut full)?;
+                let mut p = grid_planes(
+                    shape, &gf, b, user, ctx, pool, true, false, 1, &mut full, None,
+                )?;
                 p.pop().unwrap_or_default()
             }
         };
@@ -3436,6 +3510,7 @@ pub(crate) fn noise_layers(
                     false,
                     SUPERSAMPLE,
                     &mut full,
+                    None,
                 )?;
                 planes.pop().unwrap_or_default()
             }
@@ -3594,6 +3669,7 @@ mod tests {
                     false,
                     q,
                     &mut full,
+                    None,
                 )
                 .unwrap()
                 .pop()
@@ -4106,6 +4182,7 @@ mod tests {
                         linear,
                         q,
                         &mut f1,
+                        None,
                     )
                     .unwrap();
                     let mut f2 = None;

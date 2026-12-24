@@ -10,7 +10,7 @@
 use crate::cmd::{self, Matrix, NoiseLayersOpts, Op, Region, Segment, Shape};
 
 /// How many features [`features`] returns.
-pub const COUNT: usize = 14;
+pub const COUNT: usize = 15;
 
 /// The features' names, in [`features`]' order.
 pub const NAMES: [&str; COUNT] = [
@@ -28,10 +28,13 @@ pub const NAMES: [&str; COUNT] = [
     "noise_mp",
     "noise_grid_mp",
     "grain_mp",
-    // Counts of the draws a strip touches (their box, grown as the areas are): the segments of
+    // Counts of the contours a strip touches (their box, grown as the areas are): the segments of
     // the fills and of the strokes it flattens, strokes and rasterises.
     "fill_segments",
     "stroke_segments",
+    // The segments of hairlines (a mapped width of a pixel or less) a strip draws: drawn one by
+    // one, far cheaper than a wider stroke's.
+    "hairline_segments",
 ];
 
 /// The features that are areas (megapixels); the others are counts.
@@ -43,8 +46,8 @@ const AREAS: std::ops::Range<usize> = 4..12;
 /// area once per octave, and `noise_grid_mp` the same for sources whose every layer is blurred,
 /// which Fast and Turbo sample on a cell grid (nebula's clouds: far cheaper per pixel than
 /// unblurred noise such as film grain on a full-frame rect); `grain_mp` is the canvas area a tiled grain op covers.
-pub fn features(cmds: &[u8]) -> Result<[f64; COUNT], cmd::DecodeError> {
-    let work = Work::of(cmds)?;
+pub fn features(cmds: &[u8], quality: crate::Quality) -> Result<[f64; COUNT], cmd::DecodeError> {
+    let work = Work::of(cmds, quality)?;
     Ok(work.strip((0, work.height)))
 }
 
@@ -53,13 +56,16 @@ pub fn features(cmds: &[u8]) -> Result<[f64; COUNT], cmd::DecodeError> {
 /// strips of 1, then of 2, and so on, in row order (`k` strips each, fewer when the height has
 /// fewer than `k` multiples of `align`). A strip's areas are the parts of each layer and draw a
 /// strip render makes in Fast and Turbo: its rows and the guard rows around them, and in a layer
-/// with effects the effect's reach around those (layers on Fast's coarse grid are made whole).
+/// with effects the effect's reach around those (on Fast's and Turbo's coarse grid, the blur's
+/// cells are made whole and the full-resolution layer only on those rows). The features differ by
+/// `quality` where Turbo puts a layer on the grid that Fast does not ([`crate::fast::coarse`]).
 pub fn strip_features(
     cmds: &[u8],
     max_k: u32,
     align: u32,
+    quality: crate::Quality,
 ) -> Result<Vec<[f64; COUNT]>, cmd::DecodeError> {
-    let work = Work::of(cmds)?;
+    let work = Work::of(cmds, quality)?;
     let mut out = Vec::new();
     for k in 1..=max_k {
         for rows in split_rows(work.height, k, align) {
@@ -90,6 +96,17 @@ struct Work {
     height: u32,
     counts: [f64; 4],
     items: Vec<Item>,
+    /// Segment counts: per feature and grow, the segments' top rows and bottom rows, sorted (a
+    /// strip counts those whose rows meet its own, grown).
+    segs: Vec<Segs>,
+}
+
+/// One feature's segments drawn under one grow: their top and bottom rows, each sorted.
+struct Segs {
+    feature: u8,
+    grow: f64,
+    tops: Vec<f64>,
+    bottoms: Vec<f64>,
 }
 
 /// An area feature's box (device pixels, canvas coordinates) and its growth in a strip: a strip
@@ -106,22 +123,29 @@ struct Item {
 }
 
 impl Work {
-    fn of(cmds: &[u8]) -> Result<Work, cmd::DecodeError> {
+    fn of(cmds: &[u8], quality: crate::Quality) -> Result<Work, cmd::DecodeError> {
         let scene = cmd::decode(cmds)?;
         let mut w = Walk {
+            turbo: quality == crate::Quality::Turbo,
             canvas: (scene.width as f64, scene.height as f64),
             view: (scene.view_x as f64, scene.view_y as f64),
             counts: [1.0, 0.0, 0.0, 0.0],
             items: Vec::new(),
+            segs: Vec::new(),
             grow: f64::from(crate::render::STRIP_GUARD),
         };
         w.push(4, Some(w.whole()));
         w.ops(&scene.ops);
+        for s in &mut w.segs {
+            s.tops.sort_by(f64::total_cmp);
+            s.bottoms.sort_by(f64::total_cmp);
+        }
         Ok(Work {
             width: scene.width,
             height: scene.height,
             counts: w.counts,
             items: w.items,
+            segs: w.segs,
         })
     }
 
@@ -147,6 +171,18 @@ impl Work {
                 };
             }
         }
+        for sg in &self.segs {
+            let (lo, hi) = if sg.grow.is_finite() {
+                ((y0 - sg.grow).max(0.0), (y1 + sg.grow).min(h))
+            } else {
+                (0.0, h)
+            };
+            // Those whose rows meet lo..hi: all, less the ones ending at or above lo and the
+            // ones starting at or below hi.
+            let above = sg.bottoms.partition_point(|&b| b <= lo);
+            let below = sg.tops.len() - sg.tops.partition_point(|&t| t < hi);
+            f[usize::from(sg.feature)] += (sg.tops.len() - above - below) as f64;
+        }
         for v in &mut f[AREAS] {
             *v /= 1e6;
         }
@@ -155,10 +191,13 @@ impl Work {
 }
 
 struct Walk {
+    /// Turbo's coarse grid ([`crate::fast::coarse`]).
+    turbo: bool,
     canvas: (f64, f64),
     view: (f64, f64),
     counts: [f64; 4],
     items: Vec<Item>,
+    segs: Vec<Segs>,
     /// The rows a strip grows what is drawn here by: the guard rows, plus every enclosing
     /// layer's effect reach and guard; infinite inside a layer made whole.
     grow: f64,
@@ -189,6 +228,37 @@ impl Walk {
                 grow: self.grow,
             });
         }
+    }
+
+    /// Counts one segment of `feature` whose box (scene coordinates) is `b`, under this grow.
+    fn push_seg(&mut self, feature: u8, b: Option<Box2>) {
+        let Some((x0, y0, x1, y1)) = b else {
+            return;
+        };
+        let (x0, x1) = (x0 - self.view.0, x1 - self.view.0);
+        let (y0, y1) = (y0 - self.view.1, y1 - self.view.1);
+        if [x0, x1, y0, y1].iter().any(|v| v.is_nan()) || x1 <= 0.0 || x0 >= self.canvas.0 {
+            return;
+        }
+        let grow = self.grow;
+        let at = match self
+            .segs
+            .iter()
+            .position(|s| s.feature == feature && s.grow == grow)
+        {
+            Some(i) => i,
+            None => {
+                self.segs.push(Segs {
+                    feature,
+                    grow,
+                    tops: Vec::new(),
+                    bottoms: Vec::new(),
+                });
+                self.segs.len() - 1
+            }
+        };
+        self.segs[at].tops.push(y0);
+        self.segs[at].bottoms.push(y1);
     }
 
     fn whole(&self) -> Box2 {
@@ -233,28 +303,34 @@ impl Walk {
                 } => {
                     self.counts[3] += 1.0;
                     // A layer in a strip: its rows the parent needs, grown by the effect's reach
-                    // and the guard (`crate::render::window_cut`); Fast's coarse-grid layers whole.
-                    // Fast's coarse grid (`crate::fast::coarse`): the blur on cells, the layer
-                    // whole; otherwise the blur at full resolution.
-                    let coarse = crate::fast::coarse(opts, children);
-                    let by = if coarse {
-                        f64::INFINITY
+                    // and the guard (`crate::render::window_cut`). On the coarse grid
+                    // (`crate::fast::coarse`) the blur runs on every cell, the children are drawn
+                    // into the cells within the blur's reach and two cells more
+                    // (`crate::fast::strip_cells`), and the full-resolution layer (and its mask)
+                    // only on the rows the parent needs; otherwise the blur at full resolution.
+                    let coarse = crate::fast::coarse(opts, children, self.turbo);
+                    let guard = f64::from(crate::render::STRIP_GUARD);
+                    let margin = f64::from(crate::layer::effect_margin(opts)) + guard;
+                    // The rows each part is grown by: the layer, the blur, the children.
+                    let (layer, blur, drawn) = if coarse {
+                        let cells = (2 + crate::fast::PASS_CELLS) as f64
+                            * crate::fast::step(opts.blur) as f64;
+                        (guard, f64::INFINITY, margin + cells)
                     } else {
-                        f64::from(crate::layer::effect_margin(opts))
-                            + f64::from(crate::render::STRIP_GUARD)
+                        (margin, margin, margin)
                     };
                     let region = Some(self.region(&opts.region));
-                    self.grown(by, |w| {
+                    self.grown(layer, |w| {
                         w.push(6, region);
-                        if opts.blur > 0.0 {
-                            w.push(if coarse { 8 } else { 7 }, region);
-                        }
                         if let Some(m) = mask {
                             w.push(6, region);
                             w.ops(m);
                         }
-                        w.ops(children);
                     });
+                    if opts.blur > 0.0 {
+                        self.grown(blur, |w| w.push(if coarse { 8 } else { 7 }, region));
+                    }
+                    self.grown(drawn, |w| w.ops(children));
                 }
                 Op::NoiseLayers { opts, shape } => {
                     let max_blur = opts.layers.iter().map(|l| l.blur).fold(0.0f32, f32::max);
@@ -310,46 +386,78 @@ impl Walk {
 
     fn draw(&mut self, shape: &Shape, t: Option<&Matrix>, stroke: f64) {
         self.counts[1] += 1.0;
-        let before = self.counts[2];
-        let pts: Vec<(f64, f64)> = match shape {
+        // Each contour's segments, each a list of its points (from the point before it): a strip
+        // builds the edges of a fill's pieces on its rows (`crate::raster`) and draws a
+        // hairline's segments on them (`crate::hairline`), and strokes a wider stroke's contours
+        // that reach them (`crate::stroke`).
+        let contours: Vec<Vec<Vec<(f64, f64)>>> = match shape {
             Shape::Rect { x, y, w, h, .. } => {
-                self.counts[2] += 4.0;
-                corners((*x as f64, *y as f64, (*x + *w) as f64, (*y + *h) as f64))
+                let c = corners((*x as f64, *y as f64, (*x + *w) as f64, (*y + *h) as f64));
+                vec![(0..4).map(|i| vec![c[i], c[(i + 1) % 4]]).collect()]
             }
             Shape::Ellipse { cx, cy, rx, ry } => {
-                self.counts[2] += 4.0;
                 let (cx, cy, rx, ry) = (*cx as f64, *cy as f64, *rx as f64, *ry as f64);
-                corners((cx - rx, cy - ry, cx + rx, cy + ry))
+                let c = corners((cx - rx, cy - ry, cx + rx, cy + ry));
+                vec![(0..4).map(|i| vec![c[i], c[(i + 1) % 4]]).collect()]
             }
             Shape::Path { segments, .. } => {
-                self.counts[2] += segments.len() as f64;
-                let mut p = Vec::with_capacity(segments.len() * 3);
+                let mut out: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
+                let (mut last, mut start) = ((0.0, 0.0), (0.0, 0.0));
                 for s in segments {
-                    match *s {
-                        Segment::MoveTo(x, y) | Segment::LineTo(x, y) => {
-                            p.push((x as f64, y as f64))
+                    let pt = |x: f32, y: f32| (x as f64, y as f64);
+                    let seg = match *s {
+                        Segment::MoveTo(x, y) => {
+                            (last, start) = (pt(x, y), pt(x, y));
+                            out.push(Vec::new());
+                            continue;
                         }
-                        Segment::QuadTo(a, b, x, y) => {
-                            p.push((a as f64, b as f64));
-                            p.push((x as f64, y as f64));
-                        }
+                        Segment::LineTo(x, y) => vec![last, pt(x, y)],
+                        Segment::QuadTo(a, b, x, y) => vec![last, pt(a, b), pt(x, y)],
                         Segment::CubicTo(a, b, c, d, x, y) => {
-                            p.push((a as f64, b as f64));
-                            p.push((c as f64, d as f64));
-                            p.push((x as f64, y as f64));
+                            vec![last, pt(a, b), pt(c, d), pt(x, y)]
                         }
-                        Segment::Close => {}
+                        Segment::Close => vec![last, start],
+                    };
+                    last = *seg.last().expect("a point");
+                    if out.is_empty() {
+                        out.push(Vec::new());
                     }
+                    out.last_mut().expect("pushed").push(seg);
                 }
-                p
+                out
             }
         };
-        let b = bounds(pts.iter().map(|&p| apply(t, p)));
-        let half = stroke / 2.0 * t.map_or(1.0, scale);
-        let b = b.map(|(x0, y0, x1, y1)| (x0 - half, y0 - half, x1 + half, y1 + half));
+        let sc = t.map_or(1.0, scale);
+        // The reach of a stroke's joins and caps, about as the stroker's cull judges it; a
+        // hairline (a mapped width of a pixel or less) reaches a pixel or two.
+        let hairline = stroke > 0.0 && stroke * sc <= 1.0;
+        let half = if hairline { 2.0 } else { stroke * 0.75 * sc };
+        let grow = |b: Option<Box2>| {
+            b.map(|(x0, y0, x1, y1)| (x0 - half, y0 - half, x1 + half, y1 + half))
+        };
+        let all = contours.iter().flatten().flatten();
+        let b = grow(bounds(all.map(|&q| apply(t, q))));
         self.push(5, b);
-        let segments = self.counts[2] - before;
-        self.push_count(if stroke > 0.0 { 13 } else { 12 }, b, segments);
+        let feature = match (stroke > 0.0, hairline) {
+            (false, _) => 12,
+            (true, false) => 13,
+            (true, true) => 14,
+        };
+        for c in &contours {
+            self.counts[2] += c.len() as f64 + 1.0;
+            if stroke > 0.0 && !hairline {
+                let cb = grow(bounds(c.iter().flatten().map(|&q| apply(t, q))));
+                self.push_count(feature, cb, c.len() as f64);
+            } else {
+                for seg in c {
+                    // A row each way: a flat piece still meets the rows it lies on.
+                    let sb = bounds(seg.iter().map(|&q| apply(t, q))).map(|(x0, y0, x1, y1)| {
+                        (x0 - half, y0 - half - 1.0, x1 + half, y1 + half + 1.0)
+                    });
+                    self.push_seg(feature, sb);
+                }
+            }
+        }
     }
 }
 
@@ -399,21 +507,21 @@ mod tests {
     #[test]
     fn counts_and_areas() {
         let s = crate::scenes::nebula_violet(200, 100);
-        let f = features(&s.cmds).unwrap();
+        let f = features(&s.cmds, crate::Quality::Fast).unwrap();
         assert_eq!(f[0], 1.0);
         assert!((f[4] - 0.02).abs() < 1e-12, "canvas 200 x 100 is 0.02 MP");
         assert!(f[1] > 0.0 && f[2] > 0.0 && f[9] + f[10] > 0.0, "{f:?}");
         for (v, n) in f.iter().zip(NAMES) {
             assert!(v.is_finite() && *v >= 0.0, "{n} = {v}");
         }
-        assert!(features(&s.cmds[..s.cmds.len() - 1]).is_err());
+        assert!(features(&s.cmds[..s.cmds.len() - 1], crate::Quality::Fast).is_err());
     }
 
     #[test]
     fn strips_add_up_to_at_least_the_whole() {
         let s = crate::scenes::nebula_violet(300, 200);
-        let whole = features(&s.cmds).unwrap();
-        let all = strip_features(&s.cmds, 4, 32).unwrap();
+        let whole = features(&s.cmds, crate::Quality::Fast).unwrap();
+        let all = strip_features(&s.cmds, 4, 32, crate::Quality::Fast).unwrap();
         // 1 + 2 + 3 + 4 strips (200 rows hold 7 bands of 32).
         assert_eq!(all.len(), 10);
         assert_eq!(all[0], whole);

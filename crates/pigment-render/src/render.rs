@@ -790,7 +790,7 @@ fn group(
         Some(b) => b,
         None => return Ok(()),
     };
-    let fast_grid = ctx.quality == Draw::Fast && fast::coarse(opts, children);
+    let fast_grid = ctx.quality == Draw::Fast && fast::coarse(opts, children, ctx.turbo);
     if tgt.scale > 1 && effects && !fast_grid {
         // Effects run on device pixels (`coarse::smooth` keeps these off the grid).
         ctx.bail.set(true);
@@ -801,18 +801,21 @@ fn group(
     let lb = coarse::layer_box(tgt, b, ctx);
     let uncut = ctx.cut.get().then_some((lb.y0, lb.y1));
     // A strip: only the rows the target needs, and the blur's reach around them.
-    let lb = if fast_grid {
-        lb
+    // On Fast's grid the blur is made on cells over the whole layer, so the full-resolution layer
+    // needs no reach: only the rows the target needs (and the guard).
+    let reach = if fast_grid {
+        0
     } else {
-        match window_cut(lb, tgt, i64::from(layer::effect_margin(opts)), 1, ctx) {
-            Some(c) => c,
-            None => return Ok(()),
-        }
+        i64::from(layer::effect_margin(opts))
+    };
+    let lb = match window_cut(lb, tgt, reach, 1, ctx) {
+        Some(c) => c,
+        None => return Ok(()),
     };
     let mut pm = if fast_grid {
         // Children and effects on the coarse grid; `None` when it already composited the layer.
         let direct = mask.is_none().then_some(opacity);
-        match fast::group_layer(opts, children, b, direct, tgt, inner, ctx, pool)? {
+        match fast::group_layer(opts, children, b, lb, direct, tgt, inner, ctx, pool)? {
             Some(pm) => pm,
             None => return Ok(()),
         }

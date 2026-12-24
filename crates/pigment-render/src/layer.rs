@@ -33,7 +33,7 @@ pub(crate) struct Pool {
     /// Bytes handed out and not yet given back.
     live: usize,
     /// Scratch for the blur: one channel plane, the box passes' temporary and column
-    /// accumulator, and the IIR's f64 plane.
+    /// accumulator, and the IIR's f64 plane and the plane turned on its side.
     plane: Vec<f32>,
     tmp: Vec<f32>,
     acc: Vec<f32>,
@@ -482,7 +482,7 @@ pub(crate) fn blur_scratch_bytes(w: usize, h: usize, sigma: f32) -> usize {
     if sigma >= blur::BOX_THRESHOLD {
         n.saturating_mul(8).saturating_add(w.saturating_mul(4))
     } else {
-        n.saturating_mul(8)
+        n.saturating_mul(16)
     }
 }
 
@@ -529,17 +529,15 @@ fn blur_iir(
     pool: &mut Pool,
     n: usize,
 ) -> Result<(), Error> {
-    zeroed(&mut pool.plane64, n)?;
+    // The channel plane, then the plane turned on its side.
+    zeroed(&mut pool.plane64, n.saturating_mul(2))?;
+    let (plane, turned) = pool.plane64.split_at_mut(n);
     for ch in 0..4 {
-        for (v, p) in pool.plane64.iter_mut().zip(data.as_chunks::<4>().0.iter()) {
+        for (v, p) in plane.iter_mut().zip(data.as_chunks::<4>().0.iter()) {
             *v = f64::from(p[ch]) / 255.0;
         }
-        blur::iir_8bit(&mut pool.plane64, w, h, sigma);
-        for (v, p) in pool
-            .plane64
-            .iter()
-            .zip(data.as_chunks_mut::<4>().0.iter_mut())
-        {
+        blur::iir_8bit(plane, w, h, sigma, turned);
+        for (v, p) in plane.iter().zip(data.as_chunks_mut::<4>().0.iter_mut()) {
             // resvg: `(v * 255.0) as u8`, a saturating truncation.
             p[ch] = (v * 255.0) as u8;
         }

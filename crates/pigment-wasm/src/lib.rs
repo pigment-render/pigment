@@ -356,8 +356,10 @@ mod svg {
     /// of rows `y0..y1` (`pigment_render::render_png_strip`), 4 the cost features
     /// (`pigment_render::cost::features`, little-endian `f64`s), 5 the cost features of every strip
     /// of every split into 1 to `y0` strips of whole multiples of `y1` rows
-    /// (`pigment_render::cost::strip_features`, the same `f64`s one strip after another). Other
-    /// modes ignore `rows`.
+    /// (`pigment_render::cost::strip_features`, the same `f64`s one strip after another), 6 the
+    /// command buffer and those strip costs from one read (the buffer's byte length as a `u32`,
+    /// the buffer, then the `f64`s): a host plans the strips and sends each the commands, so no
+    /// strip reads the SVG again. Other modes ignore `rows`.
     ///
     /// Errors start with a code, so a host can tell them apart: `svg invalid: ` (not UTF-8, not
     /// XML, no `svg` root, no valid size, bad mode, quality, encode or rows), `svg unsupported: `
@@ -374,12 +376,12 @@ mod svg {
         (y0, y1): (u32, u32),
     ) -> Result<Vec<u8>, String> {
         let invalid = |m: &str| ["svg invalid: ", m].concat();
-        if out > 5 {
+        if out > 6 {
             return Err(invalid(
-                "mode must be 0 (commands), 1 (PNG), 2 (RGBA), 3 (a PNG strip), 4 (cost) or 5 (strip costs)",
+                "mode must be 0 (commands), 1 (PNG), 2 (RGBA), 3 (a PNG strip), 4 (cost), 5 (strip costs) or 6 (commands and strip costs)",
             ));
         }
-        if out == 5 && !((1..=64).contains(&y0) && y1 >= 1) {
+        if out >= 5 && !((1..=64).contains(&y0) && y1 >= 1) {
             return Err(invalid(
                 "strip costs take 1 to 64 strips (y0) and a row alignment of at least 1 (y1)",
             ));
@@ -408,17 +410,24 @@ mod svg {
             }
             3 => pigment_render::render_png_strip(&c.commands, q, &[], alpha, encode, (y0, y1))
                 .map_err(|e| internal(e.to_string()))?,
-            4 => pigment_render::cost::features(&c.commands)
+            4 => pigment_render::cost::features(&c.commands, q)
                 .map_err(|e| internal(e.to_string()))?
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect(),
-            _ => pigment_render::cost::strip_features(&c.commands, y0, y1)
-                .map_err(|e| internal(e.to_string()))?
-                .iter()
-                .flatten()
-                .flat_map(|v| v.to_le_bytes())
-                .collect(),
+            _ => {
+                let costs = pigment_render::cost::strip_features(&c.commands, y0, y1, q)
+                    .map_err(|e| internal(e.to_string()))?;
+                let costs = costs.iter().flatten().flat_map(|v| v.to_le_bytes());
+                if out == 5 {
+                    costs.collect()
+                } else {
+                    let mut b = (c.commands.len() as u32).to_le_bytes().to_vec();
+                    b.extend_from_slice(&c.commands);
+                    b.extend(costs);
+                    b
+                }
+            }
         };
         let warnings = c.warnings.join("\n");
         let unsupported = c.unsupported.join("\n");
@@ -640,14 +649,14 @@ mod tests {
             render_png_strip_flat(&c.commands, 2, &[], &[], 1, false, (10, 30)).unwrap()
         );
         let (.., cost) = split(&run(4, 2, 1, false, (0, 0)).unwrap());
-        let want: Vec<u8> = pigment_render::cost::features(&c.commands)
+        let want: Vec<u8> = pigment_render::cost::features(&c.commands, Quality::Turbo)
             .unwrap()
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
         assert_eq!(cost, want);
         let (.., strips) = split(&run(5, 2, 1, false, (3, 8)).unwrap());
-        let want: Vec<u8> = pigment_render::cost::strip_features(&c.commands, 3, 8)
+        let want: Vec<u8> = pigment_render::cost::strip_features(&c.commands, 3, 8, Quality::Turbo)
             .unwrap()
             .iter()
             .flatten()
@@ -656,6 +665,10 @@ mod tests {
         assert_eq!(strips, want);
         // 1 + 2 + 3 strips of 8-row multiples of 30 rows.
         assert_eq!(strips.len(), 6 * pigment_render::cost::COUNT * 8);
+        let (.., both) = split(&run(6, 2, 1, false, (3, 8)).unwrap());
+        let n = u32::from_le_bytes(both[..4].try_into().unwrap()) as usize;
+        assert_eq!(both[4..4 + n], c.commands);
+        assert_eq!(both[4 + n..], strips);
         let err = |r: Result<Vec<u8>, String>| r.err().unwrap();
         assert!(err(run(5, 2, 1, false, (0, 8))).starts_with("svg invalid: "));
         assert!(err(run(6, 2, 1, false, (0, 0))).starts_with("svg invalid: "));
