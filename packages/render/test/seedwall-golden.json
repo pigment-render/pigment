@@ -54,12 +54,12 @@
     },
     "pixel-dither": {
       "fast": {
-        "full": false,
-        "noText": false
+        "full": true,
+        "noText": true
       },
       "turbo": {
-        "full": false,
-        "noText": false
+        "full": true,
+        "noText": true
       }
     },
     "geometric": {

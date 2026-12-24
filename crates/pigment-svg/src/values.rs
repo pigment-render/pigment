@@ -627,12 +627,6 @@ impl Tf {
         self.0[1] == 0.0 && self.0[2] == 0.0
     }
 
-    /// The scale along x and y (lengths of the mapped unit vectors).
-    pub fn scales(&self) -> (f64, f64) {
-        let [a, b, c, d, _, _] = self.0;
-        (a.hypot(b), c.hypot(d))
-    }
-
     pub fn to_matrix(self) -> Matrix {
         self.0.map(|v| v as f32)
     }

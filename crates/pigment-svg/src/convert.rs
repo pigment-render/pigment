@@ -33,6 +33,7 @@ use pigment_render::cmd::{
 
 use crate::css::{self, Rule};
 
+mod pattern;
 mod text;
 use crate::values::{self, Length, Rgba, Tf, Unit};
 use crate::xml::{Document, NodeId};
@@ -271,6 +272,8 @@ pub struct Converter<'d, 'a> {
     /// The fonts text is laid out with, and the faces each font request resolved to.
     fonts: &'d [pigment_font::Face],
     font_cache: HashMap<text::FontKey, Option<usize>>,
+    /// The patterns being painted, innermost last (a pattern cannot paint with itself).
+    patterns: Vec<NodeId>,
     ids: HashMap<&'d str, NodeId>,
     rules: Vec<Rule>,
     warnings: BTreeSet<String>,
@@ -318,6 +321,7 @@ impl<'d, 'a> Converter<'d, 'a> {
             doc,
             fonts,
             font_cache: HashMap::new(),
+            patterns: Vec::new(),
             ids,
             rules,
             warnings,
@@ -857,6 +861,35 @@ impl<'d, 'a> Converter<'d, 'a> {
         self.abs_len(l, font_size)
     }
 
+    fn href(&self, id: NodeId) -> Option<&'d str> {
+        let doc = self.doc;
+        doc.attr(id, "href").or_else(|| doc.attr(id, "xlink:href"))
+    }
+
+    /// The element of this document that `id`'s `href` names.
+    fn href_target(&self, id: NodeId) -> Option<NodeId> {
+        let name = self.href(id)?.trim().strip_prefix('#')?;
+        self.ids.get(name).copied()
+    }
+
+    /// `id` and the elements its `href`s lead to, cycle-safe, up to the first one not named in
+    /// `names`; false if such an element ended it.
+    fn href_chain(&self, id: NodeId, names: &[&str]) -> (Vec<NodeId>, bool) {
+        let mut chain = vec![id];
+        let mut cur = id;
+        while let Some(next) = self.href_target(cur) {
+            if chain.contains(&next) {
+                break;
+            }
+            if !names.contains(&self.doc.name(next)) {
+                return (chain, false);
+            }
+            chain.push(next);
+            cur = next;
+        }
+        (chain, true)
+    }
+
     /// An attribute as a length in user units, or `default` when absent or invalid.
     fn attr_len(&mut self, id: NodeId, name: &str, dir: Dir, fs: f64, default: f64) -> f64 {
         match self.doc.attr(id, name) {
@@ -900,9 +933,9 @@ impl<'d, 'a> Converter<'d, 'a> {
             "g" | "a" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline"
             | "polygon" | "use" | "svg" | "switch" | "text" => {}
             // Not rendered directly, or nothing to draw.
-            "defs" | "linearGradient" | "radialGradient" | "clipPath" | "mask" | "filter"
-            | "symbol" | "style" | "title" | "desc" | "metadata" | "stop" => return,
-            "image" | "pattern" | "marker" | "foreignObject" => {
+            "defs" | "linearGradient" | "radialGradient" | "pattern" | "clipPath" | "mask"
+            | "filter" | "symbol" | "style" | "title" | "desc" | "metadata" | "stop" => return,
+            "image" | "marker" | "foreignObject" => {
                 self.warn(format!("unsupported element <{name}>"));
                 return;
             }
@@ -1044,12 +1077,8 @@ impl<'d, 'a> Converter<'d, 'a> {
 
     fn use_element(&mut self, b: &mut SceneBuilder, id: NodeId, style: &Style, ctm: Tf) {
         let doc = self.doc;
-        let href = doc.attr(id, "href").or_else(|| doc.attr(id, "xlink:href"));
-        let Some(target) = href
-            .and_then(|h| h.trim().strip_prefix('#'))
-            .and_then(|h| self.ids.get(h).copied())
-        else {
-            if href.is_some() {
+        let Some(target) = self.href_target(id) else {
+            if self.href(id).is_some() {
                 self.note("`use` references a missing or external element");
             }
             return;
@@ -1432,6 +1461,17 @@ impl<'d, 'a> Converter<'d, 'a> {
             if let Some(g) = self.grain_fill(&style.fill) {
                 let opacity = (style.fill_opacity * fold) as f32;
                 self.grain(b, g, opacity, &shape, ctm);
+            } else if let Some(pid) = self.pattern_of(&style.fill) {
+                if let Some(area) = shape_bounds(&shape, &Tf::IDENTITY)
+                    && finite_draw(&shape, &Paint::Solid([1.0; 4]), &opts, None)
+                {
+                    let m = shape.clone();
+                    let mask =
+                        move |b: &mut SceneBuilder| b.fill(m.clone(), Paint::Solid([1.0; 4]), opts);
+                    let mask: Option<&dyn Fn(&mut SceneBuilder)> =
+                        (!covers(b, &shape, ctm)).then_some(&mask);
+                    self.pattern(b, pid, style.fill_opacity * fold, bbox, area, ctm, mask);
+                }
             } else if let Some(p) = self.paint(&style.fill, style.fill_opacity, style, bbox) {
                 if finite_draw(&shape, &p, &opts, None) {
                     b.fill(shape.clone(), p, opts);
@@ -1462,7 +1502,33 @@ impl<'d, 'a> Converter<'d, 'a> {
                 cap: style.linecap,
                 join: style.linejoin,
             };
-            if let Some(p) = self.paint(&style.stroke, style.stroke_opacity, style, bbox) {
+            if let Some(pid) = self.pattern_of(&style.stroke) {
+                if let Some(area) = shape_bounds(&shape, &Tf::IDENTITY)
+                    && finite_draw(&shape, &Paint::Solid([1.0; 4]), &opts, Some(&stroke_style))
+                {
+                    // Joins and caps reach at most the miter limit (4) times half the width.
+                    let g = width * 2.0;
+                    let area = Rect::new(
+                        area.x0 - g,
+                        area.y0 - g,
+                        area.w() + 2.0 * g,
+                        area.h() + 2.0 * g,
+                    );
+                    let (m, ss, o) = (shape.clone(), stroke_style.clone(), opts);
+                    let mask = move |b: &mut SceneBuilder| {
+                        b.stroke(m.clone(), Paint::Solid([1.0; 4]), ss.clone(), o)
+                    };
+                    self.pattern(
+                        b,
+                        pid,
+                        style.stroke_opacity * fold,
+                        bbox,
+                        area,
+                        ctm,
+                        Some(&mask),
+                    );
+                }
+            } else if let Some(p) = self.paint(&style.stroke, style.stroke_opacity, style, bbox) {
                 if finite_draw(&shape, &p, &opts, Some(&stroke_style)) {
                     b.stroke(shape, p, stroke_style, opts);
                 } else {
@@ -1586,27 +1652,6 @@ impl<'d, 'a> Converter<'d, 'a> {
             self.note("non-finite geometry skipped");
             return;
         }
-        let (w, h) = (f64::from(b.width()), f64::from(b.height()));
-        // A rect over the whole canvas needs no mask.
-        let covers = match *shape {
-            Shape::Rect {
-                x,
-                y,
-                w: rw,
-                h: rh,
-                rx,
-            } => {
-                let r = Rect::new(f64::from(x), f64::from(y), f64::from(rw), f64::from(rh));
-                let d = r.transformed(&ctm);
-                rx <= 0.0
-                    && ctm.is_axis_aligned()
-                    && d.x0 <= 0.0
-                    && d.y0 <= 0.0
-                    && d.x1 >= w
-                    && d.y1 >= h
-            }
-            _ => false,
-        };
         let draw = |b: &mut SceneBuilder| {
             if ctm.is_identity() {
                 b.grain(g);
@@ -1621,12 +1666,21 @@ impl<'d, 'a> Converter<'d, 'a> {
                 );
             }
         };
-        if covers {
+        if covers(b, shape, ctm) {
             draw(b);
             return;
         }
         let mask = |b: &mut SceneBuilder| b.fill(shape.clone(), Paint::Solid([1.0; 4]), opts);
         b.group(GroupOpts::default(), Some(&mask), draw);
+    }
+
+    /// The pattern `spec` names, if it names one.
+    fn pattern_of(&self, spec: &PaintSpec) -> Option<NodeId> {
+        let PaintSpec::Url(id, _) = spec else {
+            return None;
+        };
+        let t = *self.ids.get(id.as_str())?;
+        (self.doc.name(t) == "pattern").then_some(t)
     }
 
     /// Resolve a paint for a shape with bounding box `bbox`. `None` draws nothing.
@@ -1682,24 +1736,7 @@ impl<'d, 'a> Converter<'d, 'a> {
         bbox: Option<Rect>,
     ) -> Result<Option<Paint>, ()> {
         let doc = self.doc;
-        // The href chain, cycle-safe.
-        let mut chain = vec![id];
-        let mut cur = id;
-        while let Some(h) = doc
-            .attr(cur, "href")
-            .or_else(|| doc.attr(cur, "xlink:href"))
-        {
-            let Some(&next) = h.trim().strip_prefix('#').and_then(|h| self.ids.get(h)) else {
-                break;
-            };
-            if chain.contains(&next)
-                || !matches!(doc.name(next), "linearGradient" | "radialGradient")
-            {
-                break;
-            }
-            chain.push(next);
-            cur = next;
-        }
+        let (chain, _) = self.href_chain(id, &["linearGradient", "radialGradient"]);
         let Some(stops_from) = chain
             .iter()
             .copied()
@@ -1862,10 +1899,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                 let fs = style.font_size;
                 let x = self.attr_len(id, "x", Dir::X, fs, 0.0);
                 let y = self.attr_len(id, "y", Dir::Y, fs, 0.0);
-                let href = doc
-                    .attr(id, "href")
-                    .or_else(|| doc.attr(id, "xlink:href"))?;
-                let t = *self.ids.get(href.trim().strip_prefix('#')?)?;
+                let t = self.href_target(id)?;
                 if is_ancestor(doc, t, id) {
                     return None;
                 }
@@ -2028,17 +2062,16 @@ impl<'d, 'a> Converter<'d, 'a> {
                         } else {
                             (sx, sy)
                         };
-                        let (kx, ky) = ctm.scales();
+                        // resvg scales each deviation by tiny-skia's Transform::get_scale and
+                        // blurs along the device axes, over the device box of the filter region
+                        // (rotated or not), as this does.
+                        let [ta, tb, tc, td, _, _] = ctm.0;
+                        let (kx, ky) = (ta.hypot(tc), tb.hypot(td));
                         let (dx, dy) = (sx * prim_scale.0 * kx, sy * prim_scale.1 * ky);
                         if (dx - dy).abs() > 1e-3 * dx.max(dy) {
                             self.note("unsupported anisotropic blur (averaged)");
                         }
                         blur = (dx * dy).sqrt();
-                        if !ctm.is_axis_aligned() {
-                            self.note(
-                                "filter region under rotation is approximated by its bounding box",
-                            );
-                        }
                     }
                     _ => {
                         self.warn("unsupported filter chain");
@@ -2504,10 +2537,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                 let fs = style.font_size;
                 let x = self.attr_len(id, "x", Dir::X, fs, 0.0);
                 let y = self.attr_len(id, "y", Dir::Y, fs, 0.0);
-                let href = doc.attr(id, "href").or_else(|| doc.attr(id, "xlink:href"));
-                if let Some(&t) = href
-                    .and_then(|h| h.trim().strip_prefix('#'))
-                    .and_then(|h| self.ids.get(h))
+                if let Some(t) = self.href_target(id)
                     && matches!(
                         doc.name(t),
                         "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
@@ -2821,6 +2851,20 @@ fn finite_noise(n: &NoiseLayersOpts) -> bool {
         && n.layers
             .iter()
             .all(|l| finite(&l.matrix) && finite(&[l.opacity, l.blur]))
+}
+
+/// Whether `shape` is a rect over the whole canvas: painting the canvas then needs no mask.
+fn covers(b: &SceneBuilder, shape: &Shape, ctm: Tf) -> bool {
+    let Shape::Rect { x, y, w, h, rx } = *shape else {
+        return false;
+    };
+    let d = Rect::new(f64::from(x), f64::from(y), f64::from(w), f64::from(h)).transformed(&ctm);
+    rx <= 0.0
+        && ctm.is_axis_aligned()
+        && d.x0 <= 0.0
+        && d.y0 <= 0.0
+        && d.x1 >= f64::from(b.width())
+        && d.y1 >= f64::from(b.height())
 }
 
 fn finite_grain(g: &GrainOpts) -> bool {

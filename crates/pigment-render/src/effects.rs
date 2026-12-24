@@ -38,13 +38,14 @@ use std::rc::Rc;
 use crate::geom;
 
 use crate::blur;
-use crate::cmd::{ColorSpace, GrainOpts, NoiseKind, NoiseLayersOpts, Op};
+use crate::cmd::{ColorSpace, GrainOpts, NoiseKind, NoiseLayersOpts, Op, TileOpts};
 use crate::draw;
 use crate::fast;
 use crate::layer::{self, Pool};
 use crate::profile::{self, Stage};
 use crate::render::{
-    Bounds, Ctx, Draw, Error, Target, composite, draw_ops, fallback_box, layer_limit, region_bounds,
+    Bounds, Ctx, Draw, Error, Target, composite, draw_ops, fallback_box, layer_limit,
+    region_bounds, tile_ctx,
 };
 use crate::simd::F4;
 use crate::simd::fixed::ConstAlpha;
@@ -469,17 +470,7 @@ fn pattern_fill(
         return;
     }
     let step = if tiled { TILE } else { dw.max(dh) };
-    let (tw, th) = (tile.width(), tile.height());
-    let sampler = Sampler {
-        data: tile.data(),
-        w: tw as f32,
-        h: th as f32,
-        inv_w: 1.0 / tw as f32,
-        inv_h: 1.0 / th as f32,
-        stride: tw as usize,
-        xmax: f32::from_bits((tw as f32).to_bits() - 1),
-        ymax: f32::from_bits((th as f32).to_bits() - 1),
-    };
+    let sampler = Sampler::new(tile);
     let width = dw as usize;
     let data = pm.data_mut();
     for ty in (0..dh).step_by(step as usize) {
@@ -541,6 +532,103 @@ fn pattern_fill(
     }
 }
 
+/// Draws the tile once and fills the canvas with it repeated, as resvg fills a shape with a
+/// pattern: each pixel samples the tile at its centre, the nearest pixel when the tile lands
+/// unscaled and unrotated and bicubically (tiny-skia's 4 x 4) otherwise. The samples are taken in
+/// the canvas's coordinates whatever part of it `tgt` holds, so a strip's rows are the frame's.
+pub(crate) fn tile(
+    opts: &TileOpts,
+    children: &[Op],
+    tgt: &mut Target,
+    user: geom::Transform,
+    ctx: &Ctx,
+    pool: &mut Pool,
+) -> Result<(), Error> {
+    if tgt.scale > 1 {
+        // The tile's pixels are device pixels (`coarse::smooth` keeps tiles off the grid).
+        ctx.bail.set(true);
+        return Ok(());
+    }
+    let opacity = draw::unit(opts.opacity);
+    let Some(inv) = user.pre_concat(draw::transform(&opts.transform)).invert() else {
+        return Ok(());
+    };
+    // The canvas's part of the rows the target keeps.
+    let (ox, oy) = (i64::from(tgt.ox), i64::from(tgt.oy));
+    let (r0, r1) = tgt.rows.unwrap_or((0, tgt.pm.height()));
+    let (y0, y1) = (
+        (oy + i64::from(r0)).max(0),
+        (oy + i64::from(r1)).min(i64::from(ctx.height)),
+    );
+    let (x0, x1) = (
+        ox.max(0),
+        (ox + i64::from(tgt.pm.width())).min(i64::from(ctx.width)),
+    );
+    if opacity == 0.0 || children.is_empty() || !inv.is_finite() || x0 >= x1 || y0 >= y1 {
+        return Ok(());
+    }
+    let mut pm = pool.pixmap(opts.width, opts.height)?;
+    let mut inner = Target {
+        pm: pm.as_mut(),
+        ox: 0,
+        oy: 0,
+        scale: 1,
+        float: None,
+        rows: None,
+        uncut: None,
+    };
+    let body = tile_ctx(opts, ctx);
+    draw_ops(
+        children,
+        &mut inner,
+        geom::Transform::default(),
+        &body,
+        pool,
+    )?;
+    let _p = profile::span(Stage::Grain);
+    let s = Sampler::new(pm.as_ref());
+    let stride = tgt.pm.width() as usize * 4;
+    let (c0, c1) = ((x0 - ox) as usize * 4, (x1 - ox) as usize * 4);
+    let centre = |v: i64| v as f32 + 0.5;
+    let nearest = inv.is_identity() || inv.is_translate();
+    // Nearest: each column's byte offset in a tile row, and the canvas row of tile pixels.
+    let mut cols: Vec<u32> = Vec::new();
+    let mut line: Vec<u8> = Vec::new();
+    let near = |v: f32, limit: f32, inv: f32, max: f32| {
+        Sampler::repeat(v, limit, inv).max(0.0).min(max) as usize
+    };
+    if nearest {
+        cols.extend((x0..x1).map(|x| near(centre(x) + inv.tx, s.w, s.inv_w, s.xmax) as u32 * 4));
+        line.resize(c1 - c0, 0);
+    }
+    let mut last = usize::MAX;
+    for y in y0..y1 {
+        let at = (y - oy) as usize * stride;
+        let dst = &mut tgt.pm.data_mut()[at + c0..at + c1];
+        let cy = centre(y);
+        if nearest {
+            let r = near(cy + inv.ty, s.h, s.inv_h, s.ymax);
+            if r != last {
+                let row = &s.data[r * s.stride * 4..(r + 1) * s.stride * 4];
+                for (d, &c) in line.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
+                    d.copy_from_slice(&row[c as usize..c as usize + 4]);
+                }
+                last = r;
+            }
+            blend_grain(dst, &line, opacity);
+            continue;
+        }
+        for (d, x) in dst.as_chunks_mut::<4>().0.iter_mut().zip(x0..x1) {
+            let cx = centre(x);
+            let tx = cx * inv.sx + (cy * inv.kx + inv.tx);
+            let ty = cx * inv.ky + (cy * inv.sy + inv.ty);
+            over_f32(d, s.bicubic(tx, ty), opacity);
+        }
+    }
+    pool.give(pm.take());
+    Ok(())
+}
+
 /// A Repeat pattern's pixmap as tiny-skia's `highp` stages read it.
 struct Sampler<'a> {
     data: &'a [u8],
@@ -554,7 +642,21 @@ struct Sampler<'a> {
     ymax: f32,
 }
 
-impl Sampler<'_> {
+impl<'a> Sampler<'a> {
+    fn new(tile: geom::PixmapRef<'a>) -> Self {
+        let (w, h) = (tile.width() as f32, tile.height() as f32);
+        Sampler {
+            data: tile.data(),
+            w,
+            h,
+            inv_w: 1.0 / w,
+            inv_h: 1.0 / h,
+            stride: tile.width() as usize,
+            xmax: f32::from_bits(w.to_bits() - 1),
+            ymax: f32::from_bits(h.to_bits() - 1),
+        }
+    }
+
     /// `exclusive_repeat`: `v - floor(v / limit) * limit`, with the reciprocal.
     fn repeat(v: f32, limit: f32, inv: f32) -> f32 {
         v - (v * inv).floor() * limit

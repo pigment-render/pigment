@@ -37,6 +37,10 @@ pub const NAMES: [&str; COUNT] = [
     "hairline_segments",
 ];
 
+/// The `grain_mp` a pixel of a tile sampled bicubically counts for: about 28 ms per megapixel in
+/// WASM (Apple M series), where the model fitted on Seedwall puts a grain at 1.1.
+const BICUBIC_GRAINS: usize = 26;
+
 /// The features that are areas (megapixels); the others are counts.
 const AREAS: std::ops::Range<usize> = 4..12;
 
@@ -113,8 +117,9 @@ struct Segs {
 /// of rows `y0..y1` makes the rows `y0 - grow..y1 + grow` of it (all of it for an infinite grow).
 struct Item {
     feature: u8,
-    /// A count feature's value when the strip touches the box; 0 for an area.
-    count: f64,
+    /// What a strip that touches the box adds, whatever its rows (for an area in pixels, a tile's
+    /// own work); `None` for the box's own area.
+    count: Option<f64>,
     x0: f64,
     x1: f64,
     y0: f64,
@@ -125,28 +130,38 @@ struct Item {
 impl Work {
     fn of(cmds: &[u8], quality: crate::Quality) -> Result<Work, cmd::DecodeError> {
         let scene = cmd::decode(cmds)?;
+        Ok(Work::of_ops(
+            &scene.ops,
+            (scene.width, scene.height),
+            (scene.view_x as f64, scene.view_y as f64),
+            quality == crate::Quality::Turbo,
+        ))
+    }
+
+    fn of_ops(ops: &[Op], size: (u32, u32), view: (f64, f64), turbo: bool) -> Work {
         let mut w = Walk {
-            turbo: quality == crate::Quality::Turbo,
-            canvas: (scene.width as f64, scene.height as f64),
-            view: (scene.view_x as f64, scene.view_y as f64),
+            turbo,
+            canvas: (size.0 as f64, size.1 as f64),
+            view,
+            within: None,
             counts: [1.0, 0.0, 0.0, 0.0],
             items: Vec::new(),
             segs: Vec::new(),
             grow: f64::from(crate::render::STRIP_GUARD),
         };
         w.push(4, Some(w.whole()));
-        w.ops(&scene.ops);
+        w.ops(ops);
         for s in &mut w.segs {
             s.tops.sort_by(f64::total_cmp);
             s.bottoms.sort_by(f64::total_cmp);
         }
-        Ok(Work {
-            width: scene.width,
-            height: scene.height,
+        Work {
+            width: size.0,
+            height: size.1,
             counts: w.counts,
             items: w.items,
             segs: w.segs,
-        })
+        }
     }
 
     /// The features of the strip of rows `y0..y1`.
@@ -164,11 +179,7 @@ impl Work {
             let rows = it.y1.min(hi) - it.y0.max(lo);
             let cols = it.x1.min(w) - it.x0.max(0.0);
             if rows > 0.0 && cols > 0.0 {
-                f[usize::from(it.feature)] += if AREAS.contains(&usize::from(it.feature)) {
-                    rows * cols
-                } else {
-                    it.count
-                };
+                f[usize::from(it.feature)] += it.count.unwrap_or(rows * cols);
             }
         }
         for sg in &self.segs {
@@ -201,6 +212,8 @@ struct Walk {
     /// The rows a strip grows what is drawn here by: the guard rows, plus every enclosing
     /// layer's effect reach and guard; infinite inside a layer made whole.
     grow: f64,
+    /// The region of the innermost group with one: a tile there is drawn and repeated in it only.
+    within: Option<Box2>,
 }
 
 type Box2 = (f64, f64, f64, f64);
@@ -208,10 +221,14 @@ type Box2 = (f64, f64, f64, f64);
 impl Walk {
     /// Adds `b` (scene coordinates) to feature `feature`: its area, or `count` for a count.
     fn push(&mut self, feature: u8, b: Option<Box2>) {
-        self.push_count(feature, b, 0.0);
+        self.push_item(feature, b, None);
     }
 
     fn push_count(&mut self, feature: u8, b: Option<Box2>, count: f64) {
+        self.push_item(feature, b, Some(count));
+    }
+
+    fn push_item(&mut self, feature: u8, b: Option<Box2>, count: Option<f64>) {
         let Some((x0, y0, x1, y1)) = b else {
             return;
         };
@@ -330,7 +347,10 @@ impl Walk {
                     if opts.blur > 0.0 {
                         self.grown(blur, |w| w.push(if coarse { 8 } else { 7 }, region));
                     }
+                    let outer = self.within;
+                    self.within = opts.region.as_ref().map(region_box).or(outer);
                     self.grown(drawn, |w| w.ops(children));
+                    self.within = outer;
                 }
                 Op::NoiseLayers { opts, shape } => {
                     let max_blur = opts.layers.iter().map(|l| l.blur).fold(0.0f32, f32::max);
@@ -347,6 +367,30 @@ impl Walk {
                     let whole = Some(self.whole());
                     self.push(11, whole);
                     self.push(6, whole);
+                }
+                Op::Tile { opts, children } => {
+                    // The tile's own work, all of it in every strip that shows some of it.
+                    let within = Some(self.within.unwrap_or(self.whole()));
+                    let size = (opts.width, opts.height);
+                    let own = Work::of_ops(children, size, (0.0, 0.0), self.turbo);
+                    for (i, v) in own.strip((0, opts.height)).into_iter().enumerate().skip(1) {
+                        if i < AREAS.start {
+                            self.counts[i] += v;
+                        } else if v > 0.0 {
+                            let v = if AREAS.contains(&i) { v * 1e6 } else { v };
+                            self.push_count(i as u8, within, v);
+                        }
+                    }
+                    // Repeating it: about a grain's blit, or 16 samples a pixel.
+                    let t = &opts.transform;
+                    let blit = t[..4] == [1.0, 0.0, 0.0, 1.0];
+                    // On the rows kept only: not the target's own guard rows.
+                    let guard = f64::from(crate::render::STRIP_GUARD);
+                    self.grown(-guard, |w| {
+                        for _ in 0..if blit { 1 } else { BICUBIC_GRAINS } {
+                            w.push(11, within);
+                        }
+                    });
                 }
                 Op::External { bounds, .. } => {
                     self.push(6, Some(region_box(bounds)));
@@ -503,6 +547,9 @@ fn bounds(pts: impl Iterator<Item = (f64, f64)>) -> Option<Box2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Quality;
+    use crate::builder::SceneBuilder;
+    use crate::cmd::{DrawOpts, GroupOpts, Paint};
 
     #[test]
     fn counts_and_areas() {
@@ -552,6 +599,55 @@ mod tests {
             let canvas: f64 = strips.iter().map(|f| f[4]).sum();
             assert!(canvas > whole[4] - 1e-9);
         }
+    }
+
+    /// A tile counts its own work once per strip and its repeats over the group's region, more
+    /// when it is resampled.
+    #[test]
+    fn a_tile_counts_its_body_once() {
+        let at = |m: [f32; 6]| {
+            let mut b = SceneBuilder::new(100, 100);
+            let opts = GroupOpts {
+                region: Some(Region {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 100.0,
+                    h: 20.0,
+                }),
+                ..GroupOpts::default()
+            };
+            let tile = cmd::TileOpts {
+                width: 10,
+                height: 10,
+                transform: m,
+                opacity: 1.0,
+            };
+            b.group(opts, None, |b| {
+                b.tile(tile, |b| {
+                    b.fill(
+                        Shape::Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            w: 10.0,
+                            h: 10.0,
+                            rx: 0.0,
+                        },
+                        Paint::Solid([1.0; 4]),
+                        DrawOpts::default(),
+                    )
+                })
+            });
+            b.finish()
+        };
+        let f = features(&at([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), Quality::Fast).unwrap();
+        assert_eq!((f[1], f[2]), (1.0, 5.0));
+        assert!((f[5] - 100e-6).abs() < 1e-12 && (f[11] - 2000e-6).abs() < 1e-12);
+        let turned = features(&at([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), Quality::Fast).unwrap();
+        assert!((turned[11] / f[11] - BICUBIC_GRAINS as f64).abs() < 1e-9);
+        // A strip clear of the region (and the guard rows) neither draws nor repeats it.
+        let k2 = strip_features(&at([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), 4, 1, Quality::Fast).unwrap();
+        let last = k2.last().unwrap();
+        assert_eq!((last[5], last[11]), (0.0, 0.0));
     }
 
     #[test]

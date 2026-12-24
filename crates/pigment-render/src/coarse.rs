@@ -1026,7 +1026,7 @@ pub(crate) fn smooth(op: &Op, user: geom::Transform, ctx: &Ctx) -> bool {
                 }
             }
         }
-        Op::Stroke { .. } | Op::Grain(_) | Op::External { .. } => false,
+        Op::Stroke { .. } | Op::Grain(_) | Op::Tile { .. } | Op::External { .. } => false,
         Op::Group {
             opts,
             mask,

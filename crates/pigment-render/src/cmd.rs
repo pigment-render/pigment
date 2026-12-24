@@ -14,7 +14,7 @@ use std::fmt;
 pub const MAGIC: [u8; 4] = *b"PGM1";
 /// Largest width or height accepted, in pixels.
 pub const MAX_SIZE: u32 = 8192;
-/// Most containers (group body, mask body, noise shape body) open at once.
+/// Most containers (group body, mask body, noise shape body, tile body) open at once.
 pub const MAX_DEPTH: usize = 256;
 /// Most octaves a noise source may ask for; the renderer refuses a scene with more
 /// (`Error::Invalid`). Skia's limit: past it Chrome draws no noise.
@@ -36,6 +36,8 @@ pub mod op {
     pub const GRAIN: u8 = 13;
     pub const END_SHAPE: u8 = 14;
     pub const EXTERNAL: u8 = 15;
+    pub const BEGIN_TILE: u8 = 16;
+    pub const END_TILE: u8 = 17;
 }
 
 /// 2D affine transform `[a, b, c, d, e, f]` in SVG order: `x' = a x + c y + e`, `y' = b x + d y + f`.
@@ -250,6 +252,59 @@ pub struct GrainOpts {
     pub opacity: f32,
 }
 
+/// Largest area of a tile ([`TileOpts`]), in pixels; the renderer refuses a scene with a larger one
+/// (`Error::Invalid`).
+pub const MAX_TILE_PIXELS: u32 = 1 << 24;
+
+/// A picture drawn once and repeated over the whole canvas: SVG's `pattern` paint, as resvg does
+/// it. `width` x `height` pixels, drawn by the tile's body with its origin at the tile's corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TileOpts {
+    pub width: u32,
+    pub height: u32,
+    /// Tile pixels to user space.
+    pub transform: Matrix,
+    pub opacity: f32,
+}
+
+impl TileOpts {
+    /// The tile resvg makes for a pattern whose tile is `rect` (`x`, `y`, `w`, `h` in pattern
+    /// space), `pattern` its `patternTransform` and `shape` the painted shape's transform to the
+    /// device, with the scale its content is drawn at; `None` when resvg paints nothing (a tile
+    /// under half a pixel) or the tile has a side over [`MAX_SIZE`]. In resvg's f32 steps: whether
+    /// the tile lands unscaled, so is sampled at its nearest pixel, turns on their rounding.
+    pub fn for_pattern(
+        shape: &Matrix,
+        pattern: &Matrix,
+        [x, y, w, h]: [f32; 4],
+    ) -> Option<(TileOpts, [f32; 2])> {
+        let (shape, pattern) = (
+            crate::draw::transform(shape),
+            crate::draw::transform(pattern),
+        );
+        let (sx, sy) = shape.pre_concat(pattern).get_scale();
+        let (tw, th) = ((w * sx).round(), (h * sy).round());
+        let side = 1.0..=MAX_SIZE as f32;
+        if !(side.contains(&tw) && side.contains(&th)) {
+            return None;
+        }
+        let t = pattern
+            .pre_concat(crate::geom::Transform::from_translate(x, y))
+            .pre_scale(1.0 / sx, 1.0 / sy)
+            .post_concat(shape);
+        let opts = TileOpts {
+            width: tw as u32,
+            height: th as u32,
+            transform: [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty],
+            opacity: 1.0,
+        };
+        opts.transform
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some((opts, [sx, sy]))
+    }
+}
+
 /// One node of the scene tree, in paint order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
@@ -276,6 +331,11 @@ pub enum Op {
         shape: Vec<Op>,
     },
     Grain(GrainOpts),
+    /// `children` draw the tile. Externals are not allowed in it.
+    Tile {
+        opts: TileOpts,
+        children: Vec<Op>,
+    },
     /// `bounds` are integral, non-negative device pixels inside the canvas (checked on decode).
     External {
         slot: u32,
@@ -395,6 +455,35 @@ pub fn decode(bytes: &[u8]) -> Result<Scene, DecodeError> {
                 });
                 continue;
             }
+            op::BEGIN_TILE => {
+                check_depth(&stack, at)?;
+                let opts = TileOpts {
+                    width: r.size()?,
+                    height: r.size()?,
+                    transform: r.matrix()?,
+                    opacity: r.f32()?,
+                };
+                stack.push(Frame {
+                    open: Open::Tile(opts),
+                    ops: Vec::new(),
+                });
+                continue;
+            }
+            op::END_TILE => match stack.pop() {
+                Some(Frame {
+                    open: Open::Tile(opts),
+                    ops,
+                }) => Op::Tile {
+                    opts,
+                    children: ops,
+                },
+                _ => {
+                    return Err(DecodeError {
+                        offset: at,
+                        reason: "unbalanced",
+                    });
+                }
+            },
             op::END_MASK => match stack.pop() {
                 Some(Frame {
                     open: Open::Mask(opts),
@@ -550,6 +639,8 @@ enum Open {
     Body(GroupOpts, Option<Vec<Op>>),
     /// A noise layers shape body.
     Shape(NoiseLayersOpts),
+    /// A tile's body.
+    Tile(TileOpts),
 }
 
 struct Frame {

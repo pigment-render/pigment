@@ -45,7 +45,8 @@ use std::fmt;
 use crate::geom;
 
 use crate::cmd::{
-    DecodeError, DrawOpts, GroupOpts, MAX_NOISE_DEPTH, MAX_OCTAVES, Op, Paint, Region, Shape,
+    DecodeError, DrawOpts, GroupOpts, MAX_NOISE_DEPTH, MAX_OCTAVES, MAX_TILE_PIXELS, Op, Paint,
+    Region, Shape, TileOpts,
 };
 use crate::encode::{
     EncodeError, EncodeMode, SpeedPng, SpeedStrip, StripError, encode_png, encode_strip,
@@ -490,6 +491,21 @@ impl<'a, 'e> Ctx<'a, 'e> {
     }
 }
 
+/// The context a tile's body is drawn in: a canvas of the tile's size, whole in a strip render.
+pub(crate) fn tile_ctx<'a>(opts: &TileOpts, ctx: &Ctx) -> Ctx<'a, 'a> {
+    Ctx {
+        quality: ctx.quality,
+        turbo: ctx.turbo,
+        externals: &[],
+        width: opts.width,
+        height: opts.height,
+        anchor: (0.0, 0.0),
+        bail: std::cell::Cell::new(false),
+        window: None,
+        cut: std::cell::Cell::new(false),
+    }
+}
+
 /// A pixmap and where it sits: its pixel (0, 0) is device pixel (`ox`, `oy`). With `scale` above
 /// 1 it is a cell grid (Fast's coarse frame, `crate::coarse`): pixel (i, j) is the cell of
 /// `scale` x `scale` device pixels from device (`ox + i scale`, `oy + j scale`), and holds the
@@ -754,6 +770,7 @@ pub(crate) fn draw_ops(
                 effects::noise_layers(opts, shape, tgt, user, ctx, pool)?
             }
             Op::Grain(opts) => effects::grain(opts, tgt, user, ctx, pool)?,
+            Op::Tile { opts, children } => effects::tile(opts, children, tgt, user, ctx, pool)?,
         }
     }
     Ok(())
@@ -1036,7 +1053,9 @@ pub(crate) fn content_bounds(ops: &[Op], user: geom::Transform, ctx: &Ctx) -> Op
                 let r = opts.region;
                 geom::Rect::from_xywh(r.x, r.y, r.w, r.h).and_then(|r| r.transform(user))
             }
-            Op::Grain(_) => geom::Rect::from_xywh(0.0, 0.0, ctx.width as f32, ctx.height as f32),
+            Op::Grain(_) | Op::Tile { .. } => {
+                geom::Rect::from_xywh(0.0, 0.0, ctx.width as f32, ctx.height as f32)
+            }
         };
         if let Some(r) = r {
             acc = Some(match acc {
@@ -1164,6 +1183,13 @@ fn check_in(ops: &[Op], ctx: &Ctx, noise: usize) -> Result<(), Error> {
                     return Err(NOISE);
                 }
                 check_in(shape, ctx, noise + 1)?
+            }
+            Op::Tile { opts, children } => {
+                if opts.width * opts.height > MAX_TILE_PIXELS {
+                    return Err(Error::Invalid("tile over 16777216 pixels"));
+                }
+                // With no externals: one in a tile is an error.
+                check_in(children, &tile_ctx(opts, ctx), noise)?;
             }
             Op::Grain(g) if g.source.octaves > MAX_OCTAVES => return Err(NOISE),
             Op::Fill { .. } | Op::Stroke { .. } | Op::Grain(_) => {}

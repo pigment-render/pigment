@@ -19,7 +19,7 @@ converts. What the reader does not support is skipped and listed in `Converted::
 lossy list (`strict: true` in `@pigment/render/svg` rejects on it, code "unsupported", so a host
 can fall back). `Converted::warnings` holds those and also notes that lose nothing a browser
 would draw: invalid values skipped as the spec skips them, unknown elements, missing `use`
-targets and reference cycles, a filter region under rotation taken as its bounding box. It does
+targets and reference cycles, an anisotropic blur averaged. It does
 not panic, on any resvg test, any truncation of a document (`tests/robust.rs`), or the mutation
 fuzzer's documents (`tests/fuzz.rs`: the fixtures and a Seedwall-like document, mutated byte by
 byte and by structure, each converted and rendered in Fast, Exact and Turbo and as a strip;
@@ -83,7 +83,9 @@ opt-level `z` to fit (the renderer, at full speed, is most of the build; built f
 about 1.5x slower). The cost is in the read: reading an SVG takes up to 0.5 ms more on the
 generators the guard admits. The font crate stays at full speed (at `z` it read terminal 3x slower).
 
-The budget is now 345,000: the faster film grain and general patterns add about 2 KB each.
+The budget is now 360,000 (the owner's call), for patterns drawn once and repeated: the build is
+348,050 bytes. CI measures with GNU gzip; macOS's own reads about 1,200 bytes lower, so the script
+takes `ggzip` or `GZIP_CMD` there.
 
 **Speed.** Reading terminal (61 lines of JetBrains Mono) takes about 0.7 ms natively, 1.7 ms in
 WASM. Each lookup keeps the set of glyphs a match can start at (built once per face, on its first
@@ -248,27 +250,34 @@ Turbo, rendered from commands, each the fastest of 3 runs: `STAT=min`, which loa
 cannot inflate) and written to `packages/render/src/svg-cost-model.ts`. The features depend on the
 quality (Turbo blurs on the grid what Fast does not). The fit is an expectile regression
 (non-negative, leaning over the measured times at 0.9): its margin, the 95th percentile of
-measured over predicted, is 2.13 in Turbo and 1.73 in Fast (fitted with Seedwall's fonts registered, so
+measured over predicted, is 2.09 in Turbo and 1.73 in Fast (fitted with Seedwall's fonts registered, so
 text is drawn and priced). Held out by generator (fitted without
 it, with the others' margin), 10% of a generator's strips run over the prediction; most by under
 1.5 times, Turbo's grid blurs (jyotirlinga, nebula, frutiger-aero, aurora) by up to 3.5, halftone by
 up to 1.8. The read is fitted apart, on the KB of SVG and of commands and the number of draws (margin
-2.31; the reader is built for size, so its time follows the elements as much as the bytes). The script also writes each generator's own
+2.21; the reader is built for size, so its time follows the elements as much as the bytes). The script also writes each generator's own
 margin (the 95th percentile of its measured over predicted, times 1.25) to
 `bench/out/seedwall-margins.json`, for a host that serves known generators to pass as `margin`.
 `bench/seedwall-guard.mjs` lists what the guard admits per generator (`--per-generator` with those
 margins); `--measure` renders the planned strips and reads the SVG and prints their time: every
-admitted plan measured under its budget (the costliest strip 6.4 ms of 7).
+admitted plan measured under its budget (the costliest strip 6.3 ms of 7).
 
 What it admits (Workers Free: 10 ms with 0.7 headroom, so 7 ms of Cloudflare CPU per strip, at
 2.7 times local):
 
 | Margin | Strips allowed | Turbo 1200x630 | Turbo 1080p | Fast 1200x630 | Fast 1080p |
 |---|---|---|---|---|---|
-| the model's | 16 | 10 of 37 | 4 of 37 | 11 of 37 | 10 of 37 |
-| the model's | 34 (all 32-row bands of 1080p) | 10 of 37 | 9 of 37 | 12 of 37 | 10 of 37 |
-| each generator's own | 16 | 13 of 37 | 11 of 37 | 14 of 37 | 11 of 37 |
+| the model's | 16 | 10 of 37 | 3 of 37 | 11 of 37 | 9 of 37 |
+| the model's | 34 (all 32-row bands of 1080p) | 10 of 37 | 10 of 37 | 12 of 37 | 10 of 37 |
+| each generator's own | 16 | 14 of 37 | 11 of 37 | 14 of 37 | 11 of 37 |
 | each generator's own | 34 | 14 of 37 | 12 of 37 | 14 of 37 | 12 of 37 |
+
+pixel-dither is among them at 1200x630 (7 strips in Turbo, 5 in Fast; the costliest measured 2.5 and
+3.1 ms) since its tiles are drawn once: repeated as geometry they made about 40,000 draws, whose read
+alone took 20 to 36 ms. It reads in about 1 ms now, and at 1080p it needs 12 strips with
+its own margin, or 34 in Turbo and 17 in Fast with the model's. A
+tile that does not land unscaled is resampled at 16 pixels each (about 28 ms per megapixel), which
+the cost model counts as 26 times a plain repeat; no Seedwall generator has one.
 
 The rest are over the budget even in the most strips. Measured from commands in WASM, flow-field,
 seed-head, dhruva and sudarshan fit (1.1 to 2.1 ms local at 1200x630 in 16 strips) but the margin
@@ -294,16 +303,19 @@ once, would cut terminal's read (shaping is about a quarter of it, outlines a se
 | Gradients | `linearGradient`, `radialGradient` (fx, fy), `gradientUnits`, `gradientTransform`, `spreadMethod`, stops (offset, colour, opacity), `href` inheritance with cycle checks |
 | Clipping and masks | `clipPath` (both units, `clip-rule`, transforms, nested `clip-path`), `mask` (both units, `maskContentUnits`, luminance) |
 | Filters | `feGaussianBlur`; `feTurbulence`; `feColorMatrix` before a blur; the turbulence graph Seedwall's nebula uses; filter units, regions and `primitiveUnits` |
-| Patterns | one case: a user-space tile holding a rect filtered by `feTurbulence` (and an optional `feColorMatrix`), which is film grain |
+| Patterns | `pattern` fills and strokes: `patternUnits`, `patternContentUnits`, `viewBox` and `preserveAspectRatio`, `patternTransform`, `href` inheritance, patterns inside patterns (see Patterns); film grain (a tile holding a turbulence-filtered rect) as Pigment's `Grain` op |
 | Text | Latin `text`, `tspan` and `a` with the fonts passed in (see Text) |
 
 Not supported, each listed in `unsupported`: text without a font passed in (and what Text, above,
-lists), `image`, `marker` and the `marker-*` properties, `pattern`
-in general, `foreignObject`, filter primitives other than the ones above, filter functions such
+lists), `image`, `marker` and the `marker-*` properties, a pattern
+whose tile is over 8192 pixels a side or 16 megapixels, `foreignObject`, filter primitives other than the ones above, filter functions such
 as `blur(2)`, filter primitive subregions, `fr` on radial gradients, `context-fill`/`context-stroke`, `paint-order`,
 `mix-blend-mode` and `isolation`, `mask-type: alpha`, and `stroke-miterlimit` other than 4.
 Approximated, each a note in `warnings` only: `shape-rendering` (always antialiased), anisotropic
-or one-axis blur (averaged), and filter and mask regions under rotation (their bounding box).
+or one-axis blur (averaged), and mask regions under rotation (their bounding box). A filter region
+under rotation or skew is its device bounding box, as in resvg 0.41, which filters in device space
+too: an isotropic blur in a rotated group matches resvg byte for byte in Exact
+(`svg-filter-transform.test.ts`).
 
 ## How SVG maps onto Pigment
 
@@ -324,6 +336,15 @@ or one-axis blur (averaged), and filter and mask regions under rotation (their b
   filtered content. A lone `feTurbulence` is the one-layer case.
 - **Film grain**: a `pattern` fill whose tile is a turbulence-filtered rect becomes Pigment's
   `Grain` op over the filled shape.
+- **Patterns** (any other): Pigment's `Tile` op, as resvg does it. The tile's content is drawn once
+  into `round(width x sx)` by `round(height x sy)` pixels (sx and sy: tiny-skia's scale of the
+  shape's transform times `patternTransform`) and repeated over the canvas, inside a group masked by
+  the shape (none for a rect over the whole canvas). Content past the tile is cut, whatever
+  `overflow` says, and a tile under half a pixel paints nothing. A tile that lands unscaled and
+  unrotated is sampled at its nearest pixel, any other bicubically; both match tiny-skia's pattern
+  byte for byte (`crates/pigment-render/tests/tile.rs`). `TileOpts::for_pattern` works in resvg's f32
+  steps, since their rounding decides which. A strip draws the whole tile, then its own rows.
+  `svg-pattern.test.ts` holds 22 cases to resvg-js, rotated, skewed and blurred ones included.
 - **Gradients** are resolved through `href` chains to Pigment linear or radial paints with the
   gradient transform folded in. A gradient that cannot be drawn (no stops, an empty bounding box)
   uses the paint's fallback, as resvg does.
