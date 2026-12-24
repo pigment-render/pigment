@@ -24,17 +24,17 @@ Seedwall's nebula wallpaper, drawn and saved as PNG. Each time is the median of 
 
 | Engine | 1080p | 4K | Looks the same as resvg |
 |---|---|---|---|
-| resvg, native | 552.4 ms | 2279.6 ms | reference |
-| resvg, WebAssembly | 1704.7 ms | 6996.2 ms | reference |
-| **Pigment, WebAssembly, Fast** | **31.1 ms** | **107.3 ms** | yes (53.7 dB, worst pixel 5 off) |
-| Pigment, WebAssembly, Exact | 658.0 ms | 2691.1 ms | yes (61.7 dB, worst pixel 4 off) |
-| Pigment, WebAssembly, Turbo (opt in) | 16.8 ms | 59.8 ms | yes (53.7 dB, worst pixel 4 off) |
+| resvg, native | 537.4 ms | 2297.0 ms | reference |
+| resvg, WebAssembly | 1676.0 ms | 7055.8 ms | reference |
+| **Pigment, WebAssembly, Fast** | **26.5 ms** | **93.5 ms** | yes (53.7 dB, worst pixel 5 off) |
+| Pigment, WebAssembly, Exact | 503.9 ms | 2084.0 ms | yes (61.7 dB, worst pixel 4 off) |
+| Pigment, WebAssembly, Turbo (opt in) | 8.6 ms | 27.7 ms | yes (53.5 dB, worst pixel 7 off) |
 
-Times are draw plus PNG encode (Pigment's "speed" setting). Fast is about 55x faster than resvg in WebAssembly and about 18x faster than native resvg at 1080p (measured on a quiet machine). Exact is the careful reference mode and is slower than native resvg today. Pigment's fastest PNG setting writes larger files (5.9 MB against 2.7 MB at 1080p).
+Times are draw plus PNG encode (Pigment's "speed" setting). Fast is about 63x faster than resvg in WebAssembly and about 20x faster than native resvg at 1080p. Exact is the careful reference mode, and it takes about as long as native resvg. Pigment's fastest PNG setting writes larger files (5.9 MB against 2.7 MB at 1080p). With the "small" setting the files are the same size as resvg's, Fast takes 36.6 ms, and it is about 46x and 15x faster.
 
-An opt-in Turbo mode (`quality: "turbo"`) also puts noise layers (the nebula's gas) on Fast's coarse grid: nebula draws and encodes in 16.8 ms instead of Fast's 31.1 at 1080p, still within the bar. It is not held to Fast's no-regression rule, so check it against resvg on your own scenes before shipping it; its benchmark rows are reported, not gated.
+An opt-in Turbo mode (`quality: "turbo"`) also puts noise layers (the nebula's gas) on Fast's coarse grid: nebula draws and encodes in 8.6 ms instead of Fast's 26.5 at 1080p, still within the bar. It is not held to Fast's no-regression rule, so check it against resvg on your own scenes before shipping it; its benchmark rows are reported, not gated.
 
-Every Pigment row meets the quality bar on all five scenes at both sizes. The full results, with every scene and both PNG settings, are in [`docs/benchmark.md`](docs/benchmark.md). To run it yourself: `node bench/run.mjs`. Numbers depend on the machine, so rerun before quoting them.
+Every Fast and Exact row meets the quality bar on all five scenes at both sizes. Turbo misses it on the OG card scene. The full results, with every scene and both PNG settings, are in [`docs/benchmark.md`](docs/benchmark.md). To run it yourself: `node bench/run.mjs`. Numbers depend on the machine, so rerun before quoting them.
 
 Stage 1 aims for 5 ms on nebula 1080p in WebAssembly. Progress, round by round, is in [`docs/perf-log.md`](docs/perf-log.md).
 
