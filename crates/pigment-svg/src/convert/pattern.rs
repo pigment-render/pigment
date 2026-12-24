@@ -18,7 +18,7 @@
 use pigment_render::builder::SceneBuilder;
 use pigment_render::cmd::{GroupOpts, Paint, Shape};
 
-use super::{Converter, Rect, Style, view_box_tf};
+use super::{Converter, Rect, view_box_tf};
 use crate::values::{self, Tf, Unit};
 use crate::xml::NodeId;
 
@@ -48,26 +48,10 @@ impl Converter<'_, '_> {
             self.note("pattern that paints with itself skipped");
             return;
         }
-        // The href chain, cycle-safe; a link to anything but a pattern ends it (usvg drops the
-        // pattern then).
-        let mut chain = vec![pid];
-        let mut cur = pid;
-        while let Some(h) = doc
-            .attr(cur, "href")
-            .or_else(|| doc.attr(cur, "xlink:href"))
-        {
-            let Some(&next) = h.trim().strip_prefix('#').and_then(|h| self.ids.get(h)) else {
-                break;
-            };
-            if chain.contains(&next) {
-                break;
-            }
-            if doc.name(next) != "pattern" {
-                return;
-            }
-            chain.push(next);
-            cur = next;
-        }
+        // A link to anything but a pattern drops the pattern, as in usvg.
+        let (chain, true) = self.href_chain(pid, &["pattern"]) else {
+            return;
+        };
         let attr = |name: &str| chain.iter().find_map(|&p| doc.attr(p, name));
         let Some(content) = chain
             .iter()
@@ -85,59 +69,28 @@ impl Converter<'_, '_> {
         }
         let pstyle = self.style_of(pid);
         let fs = pstyle.font_size;
-        let num = |c: &Self, name: &str, horizontal: bool| -> f64 {
-            let l = attr(name).and_then(values::length);
-            if bbox_units {
-                let v = match l {
-                    None => 0.0,
-                    Some(l) if l.unit == Unit::Percent => l.value / 100.0,
-                    Some(l) => c.abs_len(l, fs),
-                };
-                let bb = bb.unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));
-                if horizontal {
-                    bb.x0 + v * bb.w()
-                } else {
-                    bb.y0 + v * bb.h()
-                }
-            } else {
-                l.map_or(0.0, |l| {
-                    c.len(
-                        l,
-                        if horizontal {
-                            super::Dir::X
-                        } else {
-                            super::Dir::Y
-                        },
-                        fs,
-                    )
-                })
+        // Without a bounding box, only user-space lengths are read (the return above).
+        let ubb = bb.unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));
+        let len = |name: &str, dir: super::Dir, side: f64| -> f64 {
+            match attr(name).and_then(values::length) {
+                None => 0.0,
+                Some(l) if !bbox_units => self.len(l, dir, fs),
+                Some(l) if l.unit == Unit::Percent => l.value / 100.0 * side,
+                Some(l) => self.abs_len(l, fs) * side,
             }
         };
-        let size = |c: &Self, name: &str, horizontal: bool| -> f64 {
-            let Some(l) = attr(name).and_then(values::length) else {
-                return 0.0;
-            };
-            if bbox_units {
-                let v = match l.unit {
-                    Unit::Percent => l.value / 100.0,
-                    _ => c.abs_len(l, fs),
-                };
-                let bb = bb.unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));
-                v * if horizontal { bb.w() } else { bb.h() }
-            } else {
-                c.len(
-                    l,
-                    if horizontal {
-                        super::Dir::X
-                    } else {
-                        super::Dir::Y
-                    },
-                    fs,
-                )
-            }
-        };
-        let (x, y) = (num(self, "x", true), num(self, "y", false));
-        let (w, h) = (size(self, "width", true), size(self, "height", false));
+        let (mut x, w) = (
+            len("x", super::Dir::X, ubb.w()),
+            len("width", super::Dir::X, ubb.w()),
+        );
+        let (mut y, h) = (
+            len("y", super::Dir::Y, ubb.h()),
+            len("height", super::Dir::Y, ubb.h()),
+        );
+        if bbox_units {
+            x += ubb.x0;
+            y += ubb.y0;
+        }
         if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() && x.is_finite() && y.is_finite())
         {
             return;
@@ -158,10 +111,7 @@ impl Converter<'_, '_> {
         let (tw, th) = (px / sx, py / sy);
         let inner = match view_box {
             Some(vb) => view_box_tf(vb, attr("preserveAspectRatio").unwrap_or("xMidYMid"), w, h),
-            None if content_bbox => {
-                let bb = bb.unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));
-                Tf::scale(bb.w(), bb.h())
-            }
+            None if content_bbox => Tf::scale(ubb.w(), ubb.h()),
             None => Tf::IDENTITY,
         };
         // The device area the shape can paint, cut to the canvas, back in pattern space.
@@ -240,19 +190,15 @@ impl Converter<'_, '_> {
                             b.fill(rect.clone(), Paint::Solid([1.0; 4]), ropts)
                         };
                         b.group(GroupOpts::default(), Some(&m), |b| {
-                            self.pattern_content(b, content, &cstyle, tile)
+                            self.children(b, content, &cstyle, tile)
                         });
                     } else {
-                        self.pattern_content(b, content, &cstyle, tile);
+                        self.children(b, content, &cstyle, tile);
                     }
                 }
             }
         });
         self.patterns.pop();
-    }
-
-    fn pattern_content(&mut self, b: &mut SceneBuilder, content: NodeId, style: &Style, tf: Tf) {
-        self.children(b, content, style, tf);
     }
 }
 

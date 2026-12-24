@@ -861,6 +861,35 @@ impl<'d, 'a> Converter<'d, 'a> {
         self.abs_len(l, font_size)
     }
 
+    fn href(&self, id: NodeId) -> Option<&'d str> {
+        let doc = self.doc;
+        doc.attr(id, "href").or_else(|| doc.attr(id, "xlink:href"))
+    }
+
+    /// The element of this document that `id`'s `href` names.
+    fn href_target(&self, id: NodeId) -> Option<NodeId> {
+        let name = self.href(id)?.trim().strip_prefix('#')?;
+        self.ids.get(name).copied()
+    }
+
+    /// `id` and the elements its `href`s lead to, cycle-safe, up to the first one not named in
+    /// `names`; false if such an element ended it.
+    fn href_chain(&self, id: NodeId, names: &[&str]) -> (Vec<NodeId>, bool) {
+        let mut chain = vec![id];
+        let mut cur = id;
+        while let Some(next) = self.href_target(cur) {
+            if chain.contains(&next) {
+                break;
+            }
+            if !names.contains(&self.doc.name(next)) {
+                return (chain, false);
+            }
+            chain.push(next);
+            cur = next;
+        }
+        (chain, true)
+    }
+
     /// An attribute as a length in user units, or `default` when absent or invalid.
     fn attr_len(&mut self, id: NodeId, name: &str, dir: Dir, fs: f64, default: f64) -> f64 {
         match self.doc.attr(id, name) {
@@ -1048,12 +1077,8 @@ impl<'d, 'a> Converter<'d, 'a> {
 
     fn use_element(&mut self, b: &mut SceneBuilder, id: NodeId, style: &Style, ctm: Tf) {
         let doc = self.doc;
-        let href = doc.attr(id, "href").or_else(|| doc.attr(id, "xlink:href"));
-        let Some(target) = href
-            .and_then(|h| h.trim().strip_prefix('#'))
-            .and_then(|h| self.ids.get(h).copied())
-        else {
-            if href.is_some() {
+        let Some(target) = self.href_target(id) else {
+            if self.href(id).is_some() {
                 self.note("`use` references a missing or external element");
             }
             return;
@@ -1722,24 +1747,7 @@ impl<'d, 'a> Converter<'d, 'a> {
         bbox: Option<Rect>,
     ) -> Result<Option<Paint>, ()> {
         let doc = self.doc;
-        // The href chain, cycle-safe.
-        let mut chain = vec![id];
-        let mut cur = id;
-        while let Some(h) = doc
-            .attr(cur, "href")
-            .or_else(|| doc.attr(cur, "xlink:href"))
-        {
-            let Some(&next) = h.trim().strip_prefix('#').and_then(|h| self.ids.get(h)) else {
-                break;
-            };
-            if chain.contains(&next)
-                || !matches!(doc.name(next), "linearGradient" | "radialGradient")
-            {
-                break;
-            }
-            chain.push(next);
-            cur = next;
-        }
+        let (chain, _) = self.href_chain(id, &["linearGradient", "radialGradient"]);
         let Some(stops_from) = chain
             .iter()
             .copied()
@@ -1902,10 +1910,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                 let fs = style.font_size;
                 let x = self.attr_len(id, "x", Dir::X, fs, 0.0);
                 let y = self.attr_len(id, "y", Dir::Y, fs, 0.0);
-                let href = doc
-                    .attr(id, "href")
-                    .or_else(|| doc.attr(id, "xlink:href"))?;
-                let t = *self.ids.get(href.trim().strip_prefix('#')?)?;
+                let t = self.href_target(id)?;
                 if is_ancestor(doc, t, id) {
                     return None;
                 }
@@ -2543,10 +2548,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                 let fs = style.font_size;
                 let x = self.attr_len(id, "x", Dir::X, fs, 0.0);
                 let y = self.attr_len(id, "y", Dir::Y, fs, 0.0);
-                let href = doc.attr(id, "href").or_else(|| doc.attr(id, "xlink:href"));
-                if let Some(&t) = href
-                    .and_then(|h| h.trim().strip_prefix('#'))
-                    .and_then(|h| self.ids.get(h))
+                if let Some(t) = self.href_target(id)
                     && matches!(
                         doc.name(t),
                         "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
