@@ -1,14 +1,11 @@
-//! `pattern` paint: the tile's content drawn again at every tile position the painted shape
-//! reaches, inside a group masked by the shape. Pigment has no image paint, so the tile is
-//! repeated as geometry rather than as pixels.
+//! `pattern` paint: the tile's content drawn once and repeated (`pigment_render::cmd::TileOpts`),
+//! inside a group masked by the shape.
 //!
 //! The tile follows resvg 0.41 (Seedwall's rasteriser), which renders the tile into a pixmap of
 //! `round(width x sx)` by `round(height x sy)` pixels (sx, sy: the scale of the path's transform
-//! times `patternTransform`, as tiny-skia measures it) and repeats that pixmap. So the period in
-//! pattern space is `round(width x sx) / sx`, not quite `width`, and the content is clipped to
-//! that period. resvg samples the pixmap bicubically unless the device transform is a translation
-//! (then nearest, which this matches exactly); a rotated or scaled pattern differs from resvg
-//! along the tile's pixel edges only.
+//! times `patternTransform`, as tiny-skia measures it) and repeats that pixmap: so the period in
+//! pattern space is `round(width x sx) / sx`, not quite `width`, and the content is cut to it,
+//! whatever `overflow` says.
 //!
 //! usvg's rules: `patternUnits` (default objectBoundingBox) for x, y, width and height,
 //! `patternContentUnits` (default userSpaceOnUse; ignored with a `viewBox`), `viewBox` with
@@ -16,22 +13,16 @@
 //! the `href` chain. A pattern with no size or no content paints nothing.
 
 use pigment_render::builder::SceneBuilder;
-use pigment_render::cmd::{GroupOpts, Paint, Shape};
+use pigment_render::cmd::{GroupOpts, MAX_TILE_PIXELS, Region, TileOpts};
 
-use super::{Converter, Rect, view_box_tf};
+use super::{CONTAINER_LIMIT, Converter, Rect, view_box_tf};
 use crate::values::{self, Tf, Unit};
 use crate::xml::NodeId;
-
-/// The most tiles one painted shape draws: more is listed as unsupported and skipped.
-const MAX_TILES: usize = 20_000;
-
-/// The tile content's bounds may exceed the tile by this much (in tile units) without a clip.
-const CLIP_SLACK: f64 = 1e-6;
 
 impl Converter<'_, '_> {
     /// Paints the shape `mask` draws (in device space, as it would be drawn) with pattern `pid`:
     /// `area` is the painted region in the user space `ctm` maps to the device (the shape's
-    /// bounds, grown by the stroke), `bbox` the object bounding box.
+    /// bounds, grown by the stroke), `bbox` the object bounding box. No `mask`: the whole canvas.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn pattern(
         &mut self,
@@ -41,7 +32,7 @@ impl Converter<'_, '_> {
         bbox: Option<Rect>,
         area: Rect,
         ctm: Tf,
-        mask: &dyn Fn(&mut SceneBuilder),
+        mask: Option<&dyn Fn(&mut SceneBuilder)>,
     ) {
         let doc = self.doc;
         if self.patterns.contains(&pid) {
@@ -100,21 +91,25 @@ impl Converter<'_, '_> {
             .and_then(values::transform)
             .filter(|t| t.det() != 0.0 && t.det().is_finite())
             .unwrap_or(Tf::IDENTITY);
+        // Half a pixel is the least resvg rounds up to a tile.
         let base = ctm.mul(&pt);
-        // tiny-skia's Transform::get_scale.
-        let [a, bb_, c, d, _, _] = base.0;
-        let (sx, sy) = (a.hypot(c), bb_.hypot(d));
-        let (px, py) = ((w * sx).round(), (h * sy).round());
-        if !(px >= 1.0 && py >= 1.0 && sx > 0.0 && sy > 0.0) {
+        let (sx, sy) = (base.0[0].hypot(base.0[2]), base.0[1].hypot(base.0[3]));
+        if !(w * sx >= 0.5 && h * sy >= 0.5) {
             return;
         }
-        let (tw, th) = (px / sx, py / sy);
+        let rect = [x, y, w, h].map(|v| v as f32);
+        let Some((tile, scale)) = TileOpts::for_pattern(&ctm.to_matrix(), &pt.to_matrix(), rect)
+            .filter(|(t, _)| t.width * t.height <= MAX_TILE_PIXELS)
+        else {
+            self.warn("unsupported pattern: a tile over 8192 pixels a side or 16 megapixels");
+            return;
+        };
         let inner = match view_box {
             Some(vb) => view_box_tf(vb, attr("preserveAspectRatio").unwrap_or("xMidYMid"), w, h),
             None if content_bbox => Tf::scale(ubb.w(), ubb.h()),
             None => Tf::IDENTITY,
         };
-        // The device area the shape can paint, cut to the canvas, back in pattern space.
+        // The device area the shape can paint, cut to the canvas.
         let (cw, ch) = (f64::from(b.width()), f64::from(b.height()));
         let dev = area.transformed(&ctm);
         let (dx0, dy0, dx1, dy1) = (
@@ -126,96 +121,44 @@ impl Converter<'_, '_> {
         if !(dx0 < dx1 && dy0 < dy1) {
             return;
         }
-        let Some(inv) = invert(&base) else {
-            return;
-        };
-        let back = Rect::new(dx0, dy0, dx1 - dx0, dy1 - dy0).transformed(&inv);
-        let (i0, i1) = (((back.x0 - x) / tw).floor(), ((back.x1 - x) / tw).ceil());
-        let (j0, j1) = (((back.y0 - y) / th).floor(), ((back.y1 - y) / th).ceil());
-        let tiles = (i1 - i0).max(0.0) * (j1 - j0).max(0.0);
-        if !tiles.is_finite() || tiles > MAX_TILES as f64 {
-            self.warn(format!(
-                "unsupported pattern: over {MAX_TILES} tiles to paint one shape"
-            ));
+        // A group, its mask body and the tile.
+        if self.containers + 3 > CONTAINER_LIMIT {
+            self.warn("patterns nest too deep; the innermost are dropped");
             return;
         }
-        if tiles == 0.0 {
-            return;
-        }
-        // The content needs the tile's clip only where it reaches past the tile.
-        self.patterns.push(pid);
-        let mut reach: Option<Rect> = None;
-        for k in doc.children(content) {
-            if doc.is_element(k)
-                && let Some(r) = self.bbox(k, inner, 0)
-            {
-                reach = Some(Rect::union(reach, r));
-            }
-        }
-        let clip = attr("overflow").is_none_or(|o| !matches!(o.trim(), "visible" | "auto"))
-            && reach.is_some_and(|r| {
-                r.x0 < -CLIP_SLACK
-                    || r.y0 < -CLIP_SLACK
-                    || r.x1 > tw + CLIP_SLACK
-                    || r.y1 > th + CLIP_SLACK
-            });
-        let opts = GroupOpts {
-            opacity: opacity as f32,
-            ..GroupOpts::default()
-        };
-        let (i0, i1, j0, j1) = (i0 as i64, i1 as i64, j0 as i64, j1 as i64);
         let cstyle = if content == pid {
             pstyle
         } else {
             self.style_of(content)
         };
-        b.group(opts, Some(mask), |b| {
-            for j in j0..j1 {
-                for i in i0..i1 {
-                    let at = base.mul(&Tf::translate(x + i as f64 * tw, y + j as f64 * th));
-                    let tile = at.mul(&inner);
-                    if clip {
-                        let rect = Shape::Rect {
-                            x: 0.0,
-                            y: 0.0,
-                            w: tw as f32,
-                            h: th as f32,
-                            rx: 0.0,
-                        };
-                        let ropts = pigment_render::cmd::DrawOpts {
-                            opacity: 1.0,
-                            transform: Some(at.to_matrix()),
-                        };
-                        let m = move |b: &mut SceneBuilder| {
-                            b.fill(rect.clone(), Paint::Solid([1.0; 4]), ropts)
-                        };
-                        b.group(GroupOpts::default(), Some(&m), |b| {
-                            self.children(b, content, &cstyle, tile)
-                        });
-                    } else {
-                        self.children(b, content, &cstyle, tile);
-                    }
-                }
-            }
-        });
+        let tile = TileOpts {
+            opacity: opacity as f32,
+            ..tile
+        };
+        let tf = Tf::scale(f64::from(scale[0]), f64::from(scale[1])).mul(&inner);
+        self.patterns.push(pid);
+        self.containers += 3;
+        let mut draw = |b: &mut SceneBuilder| {
+            b.tile(tile, |b| self.children(b, content, &cstyle, tf));
+        };
+        if mask.is_some() {
+            // The layer holds the shape only, with a pixel for its antialiasing.
+            let (x0, y0) = ((dx0 - 1.0).floor().max(0.0), (dy0 - 1.0).floor().max(0.0));
+            let (x1, y1) = ((dx1 + 1.0).ceil().min(cw), (dy1 + 1.0).ceil().min(ch));
+            let opts = GroupOpts {
+                region: Some(Region {
+                    x: x0 as f32,
+                    y: y0 as f32,
+                    w: (x1 - x0) as f32,
+                    h: (y1 - y0) as f32,
+                }),
+                ..GroupOpts::default()
+            };
+            b.group(opts, mask, draw);
+        } else {
+            draw(b);
+        }
+        self.containers -= 3;
         self.patterns.pop();
     }
-}
-
-/// The inverse of an affine transform, if it has one.
-fn invert(t: &Tf) -> Option<Tf> {
-    let [a, b, c, d, e, f] = t.0;
-    let det = a * d - b * c;
-    if det == 0.0 || !det.is_finite() {
-        return None;
-    }
-    let r = 1.0 / det;
-    Some(Tf([
-        d * r,
-        -b * r,
-        -c * r,
-        a * r,
-        (c * f - d * e) * r,
-        (b * e - a * f) * r,
-    ]))
 }

@@ -1468,7 +1468,9 @@ impl<'d, 'a> Converter<'d, 'a> {
                     let m = shape.clone();
                     let mask =
                         move |b: &mut SceneBuilder| b.fill(m.clone(), Paint::Solid([1.0; 4]), opts);
-                    self.pattern(b, pid, style.fill_opacity * fold, bbox, area, ctm, &mask);
+                    let mask: Option<&dyn Fn(&mut SceneBuilder)> =
+                        (!covers(b, &shape, ctm)).then_some(&mask);
+                    self.pattern(b, pid, style.fill_opacity * fold, bbox, area, ctm, mask);
                 }
             } else if let Some(p) = self.paint(&style.fill, style.fill_opacity, style, bbox) {
                 if finite_draw(&shape, &p, &opts, None) {
@@ -1516,7 +1518,15 @@ impl<'d, 'a> Converter<'d, 'a> {
                     let mask = move |b: &mut SceneBuilder| {
                         b.stroke(m.clone(), Paint::Solid([1.0; 4]), ss.clone(), o)
                     };
-                    self.pattern(b, pid, style.stroke_opacity * fold, bbox, area, ctm, &mask);
+                    self.pattern(
+                        b,
+                        pid,
+                        style.stroke_opacity * fold,
+                        bbox,
+                        area,
+                        ctm,
+                        Some(&mask),
+                    );
                 }
             } else if let Some(p) = self.paint(&style.stroke, style.stroke_opacity, style, bbox) {
                 if finite_draw(&shape, &p, &opts, Some(&stroke_style)) {
@@ -1642,27 +1652,6 @@ impl<'d, 'a> Converter<'d, 'a> {
             self.note("non-finite geometry skipped");
             return;
         }
-        let (w, h) = (f64::from(b.width()), f64::from(b.height()));
-        // A rect over the whole canvas needs no mask.
-        let covers = match *shape {
-            Shape::Rect {
-                x,
-                y,
-                w: rw,
-                h: rh,
-                rx,
-            } => {
-                let r = Rect::new(f64::from(x), f64::from(y), f64::from(rw), f64::from(rh));
-                let d = r.transformed(&ctm);
-                rx <= 0.0
-                    && ctm.is_axis_aligned()
-                    && d.x0 <= 0.0
-                    && d.y0 <= 0.0
-                    && d.x1 >= w
-                    && d.y1 >= h
-            }
-            _ => false,
-        };
         let draw = |b: &mut SceneBuilder| {
             if ctm.is_identity() {
                 b.grain(g);
@@ -1677,7 +1666,7 @@ impl<'d, 'a> Converter<'d, 'a> {
                 );
             }
         };
-        if covers {
+        if covers(b, shape, ctm) {
             draw(b);
             return;
         }
@@ -2862,6 +2851,20 @@ fn finite_noise(n: &NoiseLayersOpts) -> bool {
         && n.layers
             .iter()
             .all(|l| finite(&l.matrix) && finite(&[l.opacity, l.blur]))
+}
+
+/// Whether `shape` is a rect over the whole canvas: painting the canvas then needs no mask.
+fn covers(b: &SceneBuilder, shape: &Shape, ctm: Tf) -> bool {
+    let Shape::Rect { x, y, w, h, rx } = *shape else {
+        return false;
+    };
+    let d = Rect::new(f64::from(x), f64::from(y), f64::from(w), f64::from(h)).transformed(&ctm);
+    rx <= 0.0
+        && ctm.is_axis_aligned()
+        && d.x0 <= 0.0
+        && d.y0 <= 0.0
+        && d.x1 >= f64::from(b.width())
+        && d.y1 >= f64::from(b.height())
 }
 
 fn finite_grain(g: &GrainOpts) -> bool {

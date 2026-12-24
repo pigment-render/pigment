@@ -8,7 +8,7 @@
 
 use crate::cmd::{
     ColorMatrix, ColorSpace, DrawOpts, GrainOpts, GroupOpts, MAGIC, Matrix, NoiseLayersOpts,
-    NoiseSource, Paint, Region, Segment, Shape, Spread, Stop, StrokeStyle, op,
+    NoiseSource, Paint, Region, Segment, Shape, Spread, Stop, StrokeStyle, TileOpts, op,
 };
 
 pub struct SceneBuilder {
@@ -137,6 +137,23 @@ impl SceneBuilder {
         self.f32(opts.tile_h);
         self.color_space(opts.color_space);
         self.f32(opts.opacity);
+    }
+
+    /// A tile drawn by `body` and repeated over the canvas. While `body` runs, the builder's size
+    /// is the tile's.
+    pub fn tile(&mut self, opts: TileOpts, body: impl FnOnce(&mut SceneBuilder)) {
+        self.u8(op::BEGIN_TILE);
+        self.u32(opts.width);
+        self.u32(opts.height);
+        for v in opts.transform {
+            self.f32(v);
+        }
+        self.f32(opts.opacity);
+        let size = (self.width, self.height);
+        (self.width, self.height) = (opts.width, opts.height);
+        body(self);
+        (self.width, self.height) = size;
+        self.u8(op::END_TILE);
     }
 
     /// Host drawn content inside `bounds` (integral device pixels). Returns its slot: externals

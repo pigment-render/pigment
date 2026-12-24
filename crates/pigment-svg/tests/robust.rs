@@ -257,7 +257,7 @@ fn doctype_subset_text_with_multibyte_characters() {
 }
 
 #[test]
-fn patterns_that_paint_with_each_other_or_tile_too_finely_terminate() {
+fn patterns_that_paint_with_each_other_or_tile_finely_terminate() {
     // A paints with B, B with A: each paints the other once, then stops.
     let svg = format!(
         r##"<svg {NS} width="200" height="200">
@@ -266,12 +266,39 @@ fn patterns_that_paint_with_each_other_or_tile_too_finely_terminate() {
         <rect width="200" height="200" fill="url(#a)"/></svg>"##
     );
     convert(&svg).unwrap();
-    // A one-pixel tile over a 2000 px square is four million tiles: listed and skipped. (A tile
-    // under half a pixel rounds to an empty pixmap in resvg and paints nothing, here too.)
-    let w = warnings(&format!(
+    // A one-pixel tile is drawn once, however often it repeats.
+    let svg = format!(
         r##"<svg {NS} width="2000" height="2000">
-        <pattern id="p" patternUnits="userSpaceOnUse" width="0.6" height="0.6"><rect width="0.3" height="0.3"/></pattern>
+        <pattern id="p" patternUnits="userSpaceOnUse" width="0.6" height="0.6"><rect width="0.6" height="0.6"/></pattern>
         <rect width="2000" height="2000" fill="url(#p)"/></svg>"##
+    );
+    let c = convert(&svg).unwrap();
+    assert!(c.unsupported.is_empty() && c.commands.len() < 500);
+    render(&c.commands, Quality::Fast, &[]).unwrap();
+    // A tile too big to draw is listed and skipped.
+    let w = warnings(&format!(
+        r##"<svg {NS} width="20" height="20">
+        <pattern id="p" patternUnits="userSpaceOnUse" width="9000" height="9"><rect width="5" height="5"/></pattern>
+        <rect width="20" height="20" fill="url(#p)"/></svg>"##
     ));
-    assert!(w.iter().any(|x| x.contains("tiles")), "{w:?}");
+    assert!(w.iter().any(|x| x.contains("tile")), "{w:?}");
+}
+
+/// Patterns nested past Pigment's containers: the innermost are dropped, and the rest render on
+/// a small stack.
+#[test]
+fn patterns_nested_deeply_convert_and_render() {
+    let mut defs = String::new();
+    for i in 0..200 {
+        defs += &format!(
+            r##"<pattern id="p{i}" patternUnits="userSpaceOnUse" width="10" height="10"><circle cx="5" cy="5" r="5" fill="url(#p{})"/></pattern>"##,
+            i + 1
+        );
+    }
+    let svg = format!(
+        r##"<svg {NS} width="20" height="20">{defs}<circle cx="9" cy="9" r="9" fill="url(#p0)"/></svg>"##
+    );
+    let c = convert(&svg).unwrap();
+    assert!(c.unsupported.iter().any(|u| u.contains("nest")));
+    render(&c.commands, Quality::Fast, &[]).unwrap();
 }

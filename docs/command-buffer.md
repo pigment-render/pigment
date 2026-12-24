@@ -66,8 +66,10 @@ Each op is a `u8` code followed by its fields, in exactly the order listed.
 | Grain | 13 | `source`, `colorMatrix matrix`, `f32 tile_w`, `f32 tile_h`, `colorSpace`, `f32 opacity` |
 | EndShape | 14 | none |
 | External | 15 | `u32 slot`, `region bounds` |
+| BeginTile | 16 | `u32 width`, `u32 height` (1 to 8192), `matrix transform`, `f32 opacity`; then the tile's body (ops) closed by EndTile |
+| EndTile | 17 | none |
 
-Codes 4, 6 to 9 and 16 to 255 are unused and rejected.
+Codes 4, 6 to 9 and 18 to 255 are unused and rejected.
 
 ### Enumerations
 
@@ -205,6 +207,7 @@ pub enum Op {
     Group { opts: GroupOpts, mask: Option<Vec<Op>>, children: Vec<Op> },
     NoiseLayers { opts: NoiseLayersOpts, shape: Vec<Op> },
     Grain(GrainOpts),
+    Tile { opts: TileOpts, children: Vec<Op> },
     External { slot: u32, bounds: Region },
 }
 ```
@@ -257,6 +260,12 @@ through to the renderer, which handles them:
   Skia's limit), or `noise_layers` nested more than 16 deep in each other's shape bodies
   (`cmd::MAX_NOISE_DEPTH`, counted through groups and masks), makes `render` return
   `Error::Invalid` before drawing anything.
+- A tile's body is drawn once, on a `width` x `height` canvas of its own, and repeated over the
+  whole output canvas; `transform` takes tile pixels to user space. It is sampled as resvg samples a
+  pattern: the nearest pixel when it lands unscaled and unrotated, bicubically otherwise. A tile over
+  16,777,216 pixels (`cmd::MAX_TILE_PIXELS`) makes `render` return `Error::Invalid`, and an external
+  inside a tile `Error::External`. pigment-svg writes this op for `pattern`; the JS canvas has no
+  call for it.
 - Other degenerate values (zero blur, a transform together with blur) are the renderer's to
   handle: it draws nothing or returns its own error.
 
