@@ -1,13 +1,33 @@
 {
   "name": "@pigment/render",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
   "description": "Pigment: a fast renderer for generated images. Draw through one Canvas contract, get SVG or PNG.",
   "license": "MIT",
+  "author": "Suryansh Chaudhary",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pigment-render/pigment.git",
+    "directory": "packages/render"
+  },
+  "homepage": "https://github.com/pigment-render/pigment#readme",
+  "bugs": {
+    "url": "https://github.com/pigment-render/pigment/issues"
+  },
+  "keywords": [
+    "png",
+    "svg",
+    "renderer",
+    "wasm",
+    "webassembly",
+    "rasterizer",
+    "cloudflare-workers",
+    "generative-art"
+  ],
   "type": "module",
   "engines": {
     "node": ">=22"
   },
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -28,7 +48,9 @@
     "./svg": {
       "types": "./dist/svg.d.ts",
       "default": "./dist/svg.js"
-    }
+    },
+    "./wasm/*": "./wasm/*",
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
@@ -38,12 +60,19 @@
     "wasm/web",
     "wasm/node",
     "wasm/nebula",
-    "wasm/svg"
+    "wasm/svg",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY.md"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit -p . && tsc --noEmit -p tsconfig.build.json && tsc --noEmit -p tsconfig.test.json && tsc --noEmit -p ../../docs/contract-check"
+    "typecheck": "tsc --noEmit -p . && tsc --noEmit -p tsconfig.build.json && tsc --noEmit -p tsconfig.test.json && tsc --noEmit -p ../../docs/contract-check",
+    "prepack": "sh ../../scripts/build-wasm.sh && npm run build && cp ../../LICENSE ../../THIRD_PARTY.md ."
   },
   "devDependencies": {
     "@resvg/resvg-js": "^2.6.2",
