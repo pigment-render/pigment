@@ -10,3 +10,5 @@ packages/render/wasm/svg/
 packages/render/dist/
 bench/cloudflare/.local.json
 bench/cloudflare/.wrangler/
+packages/render/LICENSE
+packages/render/THIRD_PARTY.md

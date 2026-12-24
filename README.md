@@ -10,7 +10,7 @@ It is built for [Seedwall](https://seedwall.suryansh.work)'s wallpaper generator
 
 ## Status
 
-Stage 1, in progress. Nothing is published yet.
+Published on npm as [`@pigment/render`](https://www.npmjs.com/package/@pigment/render) (0.x: the API may still change). Install with `npm install @pigment/render`; usage is in [`packages/render/README.md`](packages/render/README.md).
 
 - `packages/render/src/canvas.ts`: the drawing contract every adapter and caller codes against.
 - `docs/contract-check/nebula.draw.ts`: Seedwall's nebula wallpaper drawn through that contract only, as proof that it covers everything nebula draws.
