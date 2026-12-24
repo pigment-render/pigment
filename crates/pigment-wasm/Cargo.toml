@@ -15,10 +15,15 @@ profile = ["pigment-render/profile"]
 # Seedwall's nebula built in WASM: pg_nebula (nebulaFlat in the glue). The separate nebula build
 # of scripts/build-wasm.sh (packages/render/wasm/nebula/); the default build leaves it out.
 nebula = ["pigment-render/nebula"]
+# Pigment's SVG reader (pigment-svg) built in WASM: pg_svg (svgFlat in the glue). The separate svg
+# build of scripts/build-wasm.sh (packages/render/wasm/svg/, `@pigment/render/svg`); the default
+# build leaves it out.
+svg = ["dep:pigment-svg"]
 
 [dependencies]
 pigment-render = { path = "../pigment-render" }
+pigment-svg = { path = "../pigment-svg", optional = true }
 
 [dev-dependencies]
 # The crate's tests cover the nebula exports too.
-pigment-wasm = { path = ".", features = ["nebula"] }
+pigment-wasm = { path = ".", features = ["nebula", "svg"] }

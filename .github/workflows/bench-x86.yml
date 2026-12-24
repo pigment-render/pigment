@@ -34,7 +34,7 @@ jobs:
       # requires of .ts files need tsx's full loader (`node --import tsx`).
       - uses: actions/checkout@v4
         with:
-          repository: Suryansh-Codes2209/Seedwall
+          repository: pigment-render/Seedwall
           path: seedwall-src
       - name: Put Seedwall beside the checkout
         run: mv "$GITHUB_WORKSPACE/seedwall-src" "$GITHUB_WORKSPACE/../Seedwall" && ls "$GITHUB_WORKSPACE/../Seedwall/src/generators/shared"

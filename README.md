@@ -15,6 +15,7 @@ Stage 1, in progress. Nothing is published yet.
 - `packages/render/src/canvas.ts`: the drawing contract every adapter and caller codes against.
 - `docs/contract-check/nebula.draw.ts`: Seedwall's nebula wallpaper drawn through that contract only, as proof that it covers everything nebula draws.
 - `docs/design.md` and `docs/plans/stage-1.md`: the design and the plan.
+- `docs/plans/stage-2.md`: every Seedwall generator as a PNG on Workers Free, with measured per-generator results. `@pigment/render/svg` renders SVG text to PNG with Pigment's own SVG reader.
 - No runtime dependencies: the Rust crates use std and alloc only. tiny-skia and resvg are test oracles (dev-dependencies). `scripts/check-deps.sh` checks this.
 
 ## Benchmark

@@ -6,6 +6,8 @@
 # It also builds the nebula variant (feature `nebula`: the same renderer plus Seedwall's nebula
 # generator, `pg_nebula`) into packages/render/wasm/nebula/{web,node}/, in its own target folder,
 # for `@pigment/render/nebula`; the default build has none of the nebula code.
+# And the svg variant (feature `svg`: the renderer plus pigment-svg, `pg_svg`) into
+# packages/render/wasm/svg/{web,node}/, for `@pigment/render/svg` (SVG text in, PNG out).
 # `--profile` instead builds the Node build with the `profile` feature (per-stage times, for
 # bench/perf.mjs) into packages/render/wasm/profile/, in its own target folder.
 set -e
@@ -73,3 +75,14 @@ cp "$NOUT/web/pigment_wasm_bg.wasm" "$NOUT/node/pigment_wasm_bg.wasm"
 cat "$JS/glue.js" "$JS/web.js" > "$NOUT/web/pigment_wasm.js"
 node_glue "$NOUT/node"
 ls -l "$NOUT/web/pigment_wasm_bg.wasm"
+# The svg variant.
+RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_DIR=target/svg build -p pigment-wasm \
+  --features svg --profile wasm-release --target wasm32-unknown-unknown
+SOUT="$OUT/svg"
+rm -rf "$SOUT"
+mkdir -p "$SOUT/web" "$SOUT/node"
+opt target/svg/wasm32-unknown-unknown/wasm-release/pigment_wasm.wasm "$SOUT/web/pigment_wasm_bg.wasm"
+cp "$SOUT/web/pigment_wasm_bg.wasm" "$SOUT/node/pigment_wasm_bg.wasm"
+cat "$JS/glue.js" "$JS/web.js" > "$SOUT/web/pigment_wasm.js"
+node_glue "$SOUT/node"
+ls -l "$SOUT/web/pigment_wasm_bg.wasm"

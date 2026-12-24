@@ -2,8 +2,9 @@
 
 `crates/pigment-svg` reads SVG text and writes a Pigment command buffer, which
 `pigment_render::render` draws. It is a proof of concept for the zero-dependency plan: its own XML
-tokenizer, its own CSS, value and path parsers, and no rendering of its own. It is native Rust only
-and does not ship in the WASM.
+tokenizer, its own CSS, value and path parsers, and no rendering of its own. It ships in the svg
+WASM build (`pigment-wasm` feature `svg`, `@pigment/render/svg`: `renderSvg(svgText)`), not in the
+default or nebula builds.
 
 ```rust
 let c = pigment_svg::convert(&svg_text)?;          // Result<Converted, pigment_svg::Error>

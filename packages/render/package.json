@@ -24,6 +24,10 @@
     "./nebula": {
       "types": "./dist/nebula.d.ts",
       "default": "./dist/nebula.js"
+    },
+    "./svg": {
+      "types": "./dist/svg.d.ts",
+      "default": "./dist/svg.js"
     }
   },
   "files": [
@@ -33,7 +37,8 @@
     "wasm/externals.mjs",
     "wasm/web",
     "wasm/node",
-    "wasm/nebula"
+    "wasm/nebula",
+    "wasm/svg"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
