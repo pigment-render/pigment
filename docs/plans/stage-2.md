@@ -15,7 +15,7 @@ Milestone 1 is done in this PR:
 - `bench/seedwall.mjs`: every generator's default SVG at 1920x1080 and 1200x630, with warnings, local times and PSNR against resvg. Results go to `bench/out/seedwall.json`; `--write-plan` puts the table below into this file.
 - Tests: `crates/pigment-wasm` (the export and its errors, through linear memory) and `packages/render/test/svg.test.ts` (bar against resvg in Fast and Exact; PNG, RGBA, stitched strips and the default build agree; warnings; malformed input; the root entry cannot reach the svg build).
 
-The svg build is 740 KB raw, 305 KB gzip. That is over the 256 KB limit the other builds keep, so `scripts/check-wasm-size.sh` gives it its own limit of 320 KB for now (milestone 8). The text PR raised it to 340 KB (the owner's call): the shaper and the layout add about 20 KB gzip, and building the renderer for size instead would make renders about 1.5x slower.
+The svg build is 740 KB raw, 305 KB gzip. That is over the 256 KB limit the other builds keep, so `scripts/check-wasm-size.sh` gives it its own limit of 320 KB for now (milestone 8). The text PR raised it to 340 KB (the owner's call): the shaper and the layout add about 20 KB gzip, and building the renderer for size instead would make renders about 1.5x slower. The grain PR raised it to 345 KB (the owner's call) for the faster grain and general patterns, about 2 KB each.
 
 ### Per-generator results
 

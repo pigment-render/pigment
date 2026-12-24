@@ -83,6 +83,8 @@ opt-level `z` to fit (the renderer, at full speed, is most of the build; built f
 about 1.5x slower). The cost is in the read: reading an SVG takes up to 0.5 ms more on the
 generators the guard admits. The font crate stays at full speed (at `z` it read terminal 3x slower).
 
+The budget is now 345,000: the faster film grain and general patterns add about 2 KB each.
+
 **Speed.** Reading terminal (61 lines of JetBrains Mono) takes about 0.7 ms natively, 1.7 ms in
 WASM. Each lookup keeps the set of glyphs a match can start at (built once per face, on its first
 shaping), so the shaper skips the font's other lookups at each glyph: JetBrains Mono's 139
